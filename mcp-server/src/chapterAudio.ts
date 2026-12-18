@@ -21,6 +21,8 @@ export interface AttachChapterAudioInput {
   downloadToServer?: boolean;
   audioBase64?: string;
   serverFilePath?: string;
+  cloudAudioPath?: string;
+  fileSizeBytes?: number;
   mimeType?: string;
   durationMs?: number;
   voiceLabel?: string;
@@ -319,12 +321,21 @@ export async function attachChapterAudio(
       const guessed = guessAudioExt(mimeType, audioUrl);
       mimeType = guessed.mime;
     }
+  } else if (input.cloudAudioPath && input.cloudAudioPath.trim()) {
+    // Zero-download direct binding for audio already synthesized into Google Drive (e.g. by Colab)
+    const cleanCloud = input.cloudAudioPath.trim().replace(/^\/+/, "");
+    const guessed = guessAudioExt(mimeType, cleanCloud);
+    mimeType = guessed.mime;
+    cloudAudioPath = cleanCloud;
+    localAudioPath = path.join(audioDir, path.basename(cleanCloud));
+    fileSizeBytes = input.fileSizeBytes;
+    cloudUploaded = true;
   } else {
-    throw new Error("必须提供 audioUrl、audioBase64 或 serverFilePath 三者之一");
+    throw new Error("必须提供 audioUrl、audioBase64、serverFilePath 或 cloudAudioPath 之一");
   }
 
-  // Mirror to Google Drive if configured
-  if (localAudioPath) {
+  // Mirror to Google Drive if configured (skip if already bound directly from Drive)
+  if (localAudioPath && !cloudUploaded) {
     const up = await cloudStorage.uploadRelativeFile(localAudioPath);
     if (up.uploaded && up.cloudPath) {
       cloudAudioPath = up.cloudPath;
@@ -408,4 +419,95 @@ export async function attachChapterAudio(
     bodyCoverageRatio,
     warnings,
   };
+}
+
+export interface SyncDriveAudioResult {
+  scannedFiles: number;
+  boundChapters: number;
+  skippedChapters: number;
+  unmatchedFiles: number;
+  errors: string[];
+}
+
+/**
+ * Scans Google Drive `audio/<safeBookId>/ch_00000.ogg` (+ optional `ch_00000.cues.json`)
+ * written by Colab batch workers and registers them into store.json without downloading audio bytes.
+ */
+export async function syncDriveAudioForBooks(
+  store: JsonStore,
+  scanner: LocalLibraryScanner,
+  cloudStorage: CloudStorageManager,
+  booksDir: string,
+  bookIdFilter?: string
+): Promise<SyncDriveAudioResult> {
+  const remoteFiles = await cloudStorage.listRemoteFiles("audio");
+  const fileSet = new Set(remoteFiles);
+  const bookBySafeId = new Map<string, string>();
+  for (const b of store.getAllBooks()) {
+    bookBySafeId.set(safeDirSegment(b.id), b.id);
+    bookBySafeId.set(b.id, b.id);
+  }
+
+  let scannedFiles = 0;
+  let boundChapters = 0;
+  let skippedChapters = 0;
+  let unmatchedFiles = 0;
+  const errors: string[] = [];
+
+  const audioPattern = /^audio\/([^/]+)\/ch_(\d+)\.(ogg|opus|mp3|m4a|wav)$/i;
+
+  for (const relPath of remoteFiles) {
+    const m = relPath.match(audioPattern);
+    if (!m) continue;
+    scannedFiles++;
+
+    const dirSegment = m[1];
+    const chapterIndex = parseInt(m[2], 10);
+    const bookId = bookBySafeId.get(dirSegment);
+    if (!bookId) {
+      unmatchedFiles++;
+      continue;
+    }
+    if (bookIdFilter && bookId !== bookIdFilter) {
+      continue;
+    }
+
+    const baseNoExt = relPath.replace(/\.[^.]+$/, "");
+    const cuesPath = `${baseNoExt}.cues.json`;
+    const existing = store.getChapterAudio(bookId, chapterIndex);
+
+    let cuesMeta: any = null;
+    if (fileSet.has(cuesPath)) {
+      cuesMeta = await cloudStorage.readRemoteJson(cuesPath);
+    }
+
+    if (
+      existing &&
+      existing.cloudAudioPath === relPath &&
+      (!cuesMeta?.spokenTextHash || existing.spokenTextHash === cuesMeta.spokenTextHash) &&
+      (!cuesMeta?.cues?.length || (existing.alignmentCues?.length ?? 0) > 0)
+    ) {
+      skippedChapters++;
+      continue;
+    }
+
+    try {
+      await attachChapterAudio(store, scanner, cloudStorage, booksDir, {
+        bookId,
+        chapterIndex,
+        chapterTitle: typeof cuesMeta?.chapterTitle === "string" ? cuesMeta.chapterTitle : undefined,
+        cloudAudioPath: relPath,
+        mimeType: typeof cuesMeta?.mimeType === "string" ? cuesMeta.mimeType : "audio/ogg",
+        durationMs: typeof cuesMeta?.durationMs === "number" ? cuesMeta.durationMs : undefined,
+        fileSizeBytes: typeof cuesMeta?.fileSizeBytes === "number" ? cuesMeta.fileSizeBytes : undefined,
+        voiceLabel: typeof cuesMeta?.voiceLabel === "string" ? cuesMeta.voiceLabel : "云端精制音轨(Colab)",
+        cues: Array.isArray(cuesMeta?.cues) ? cuesMeta.cues : undefined,
+      });
+      boundChapters++;
+    } catch (err: any) {
+      errors.push(`${relPath}: ${err?.message ?? String(err)}`);
+    }
+  }
+
+  return { scannedFiles, boundChapters, skippedChapters, unmatchedFiles, errors };
 }

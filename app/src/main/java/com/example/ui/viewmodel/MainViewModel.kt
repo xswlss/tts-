@@ -12,7 +12,9 @@ import com.example.data.local.BookEntity
 import com.example.data.local.ReadingActivitySessionEntity
 import com.example.data.local.TotalStatsSummary
 import com.example.data.local.TtsEngineType
+import com.example.data.network.AudioSynthJobDto
 import com.example.data.network.ClientDownloadTaskDto
+import com.example.data.network.CreateAudioJobResponse
 import com.example.data.network.McpHealthResponse
 import com.example.data.parser.ImportProgress
 import com.example.data.update.AppReleaseInfo
@@ -118,6 +120,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _mcpState = MutableStateFlow(McpUiState())
     val mcpState: StateFlow<McpUiState> = _mcpState.asStateFlow()
+
+    private val _audioJobs = MutableStateFlow<List<AudioSynthJobDto>>(emptyList())
+    val audioJobs: StateFlow<List<AudioSynthJobDto>> = _audioJobs.asStateFlow()
+
+    private val _colabNotebookUrl = MutableStateFlow("")
+    val colabNotebookUrl: StateFlow<String> = _colabNotebookUrl.asStateFlow()
+
+    private val _isLoadingAudioJobs = MutableStateFlow(false)
+    val isLoadingAudioJobs: StateFlow<Boolean> = _isLoadingAudioJobs.asStateFlow()
+
+    private val _isCreatingAudioJob = MutableStateFlow(false)
+    val isCreatingAudioJob: StateFlow<Boolean> = _isCreatingAudioJob.asStateFlow()
 
     private val _updateState = MutableStateFlow(AppUpdateUiState())
     val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
@@ -921,6 +935,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _updateState.update { it.copy(showDialog = false) }
         } else {
             _snackbarMessage.value = "无法打开系统浏览器，请手动访问更新发布页"
+        }
+    }
+
+    fun refreshAudioJobs(refreshFromDrive: Boolean = true) {
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            if (p.mcpServerUrl.isBlank() || p.deviceId.isBlank() || p.deviceToken.isBlank()) return@launch
+            _isLoadingAudioJobs.value = true
+            repository.mcpClient
+                .fetchAudioJobs(p.mcpServerUrl, p.deviceId, p.deviceToken, refreshFromDrive)
+                .onSuccess { resp ->
+                    _audioJobs.value = resp.jobs
+                    if (resp.colabNotebookUrl.isNotBlank()) {
+                        _colabNotebookUrl.value = resp.colabNotebookUrl
+                    }
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "刷新音频制作队列失败"
+                }
+            _isLoadingAudioJobs.value = false
+        }
+    }
+
+    fun saveColabNotebookUrl(url: String) {
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            repository.mcpClient
+                .saveColabNotebookUrl(p.mcpServerUrl, p.deviceId, p.deviceToken, url)
+                .onSuccess { saved ->
+                    _colabNotebookUrl.value = saved
+                    _snackbarMessage.value = "Colab 运行链接已保存"
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "保存 Colab 链接失败"
+                }
+        }
+    }
+
+    fun createAudioJob(
+        bookId: String,
+        chapterStart: Int,
+        chapterEnd: Int,
+        onResult: (Result<CreateAudioJobResponse>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            _isCreatingAudioJob.value = true
+            val res = repository.mcpClient.createAudioJob(
+                baseUrl = p.mcpServerUrl,
+                deviceId = p.deviceId,
+                deviceToken = p.deviceToken,
+                bookId = bookId,
+                chapterStart = chapterStart,
+                chapterEnd = chapterEnd
+            )
+            res.onSuccess { created ->
+                if (created.colabNotebookUrl.isNotBlank()) {
+                    _colabNotebookUrl.value = created.colabNotebookUrl
+                }
+                created.job?.let { newJob ->
+                    _audioJobs.value = listOf(newJob) + _audioJobs.value.filterNot { it.jobId == newJob.jobId }
+                }
+                _snackbarMessage.value = if (created.uploadedToDrive) {
+                    "已入队并推送至 Google Drive，正在应用内打开 Colab..."
+                } else {
+                    "已创建任务（请确认服务端 rclone 已连接 Google Drive）"
+                }
+            }.onFailure { err ->
+                _snackbarMessage.value = err.message ?: "创建音频制作任务失败"
+            }
+            _isCreatingAudioJob.value = false
+            onResult(res)
         }
     }
 }

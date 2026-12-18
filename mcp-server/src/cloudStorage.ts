@@ -245,6 +245,127 @@ export class CloudStorageManager {
     }
   }
 
+  async listRemoteFiles(relSubdir: string): Promise<string[]> {
+    const configured = await this.isConfigured();
+    if (!configured) return [];
+    const target = this.remoteTarget(relSubdir);
+    try {
+      const { stdout } = await execFileAsync(
+        "rclone",
+        ["lsf", "-R", "--files-only", target],
+        { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }
+      );
+      const cleanSub = relSubdir.replace(/^\/+|\/+$/g, "");
+      return stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((rel) => (cleanSub ? `${cleanSub}/${rel}` : rel));
+    } catch {
+      return [];
+    }
+  }
+
+  async readRemoteJson<T = any>(relPath: string): Promise<T | null> {
+    const configured = await this.isConfigured();
+    if (!configured) return null;
+    try {
+      const { stdout } = await execFileAsync(
+        "rclone",
+        ["cat", this.remoteTarget(relPath)],
+        { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }
+      );
+      return JSON.parse(stdout) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  touchLocalFileAccess(localPath: string): void {
+    try {
+      const now = new Date();
+      fs.utimesSync(localPath, now, now);
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Evicts cached local chapter audio files (.ogg/.opus/.mp3/.m4a/.wav) that are safely backed up
+   * on Google Drive, enforcing both TTL (default 7d) and total cache budget (LOCAL_CACHE_MAX_MB).
+   */
+  pruneAudioCache(
+    store: JsonStore,
+    ttlDays = Number(process.env.AUDIO_CACHE_TTL_DAYS ?? 7)
+  ): { evictedAudioCount: number; freedBytes: number; remainingAudioBytes: number } {
+    const now = Date.now();
+    const ttlMs = Math.max(1, Number.isFinite(ttlDays) ? ttlDays : 7) * 24 * 3600 * 1000;
+    const entries: Array<{ filePath: string; bytes: number; lastUsed: number }> = [];
+    let totalAudioBytes = 0;
+
+    for (const book of store.getAllBooks()) {
+      for (const rec of store.listChapterAudioForBook(book.id)) {
+        if (!rec.cloudAudioPath || !rec.localAudioPath) continue;
+        if (!fs.existsSync(rec.localAudioPath)) continue;
+        try {
+          const st = fs.statSync(rec.localAudioPath);
+          const lastUsed = Math.max(st.atimeMs || 0, st.mtimeMs || 0);
+          totalAudioBytes += st.size;
+          entries.push({ filePath: rec.localAudioPath, bytes: st.size, lastUsed });
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    let evictedAudioCount = 0;
+    let freedBytes = 0;
+
+    // Pass 1: TTL expiry
+    const survivors: typeof entries = [];
+    for (const item of entries) {
+      if (now - item.lastUsed > ttlMs) {
+        try {
+          fs.unlinkSync(item.filePath);
+          totalAudioBytes -= item.bytes;
+          freedBytes += item.bytes;
+          evictedAudioCount++;
+        } catch {
+          survivors.push(item);
+        }
+      } else {
+        survivors.push(item);
+      }
+    }
+
+    // Pass 2: LRU size cap (keep within maxCacheBytes)
+    if (totalAudioBytes > this.maxCacheBytes) {
+      survivors.sort((a, b) => a.lastUsed - b.lastUsed);
+      for (const item of survivors) {
+        if (totalAudioBytes <= this.maxCacheBytes) break;
+        try {
+          fs.unlinkSync(item.filePath);
+          totalAudioBytes -= item.bytes;
+          freedBytes += item.bytes;
+          evictedAudioCount++;
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (evictedAudioCount > 0) {
+      console.log(
+        `[CloudStorage] Pruned ${evictedAudioCount} cached audio file(s), freed ${(freedBytes / 1024 / 1024).toFixed(2)} MB`
+      );
+    }
+    return {
+      evictedAudioCount,
+      freedBytes,
+      remainingAudioBytes: Math.max(0, totalAudioBytes),
+    };
+  }
+
   async deleteRelativeFile(cloudPath: string | undefined): Promise<void> {
     if (!cloudPath) return;
     const configured = await this.isConfigured();
@@ -311,7 +432,12 @@ export class CloudStorageManager {
       );
     }
 
-    return { evictedCount, currentBytes: Math.max(0, totalBytes), maxBytes: this.maxCacheBytes };
+    const audioPrune = this.pruneAudioCache(store);
+    return {
+      evictedCount: evictedCount + audioPrune.evictedAudioCount,
+      currentBytes: Math.max(0, totalBytes) + audioPrune.remainingAudioBytes,
+      maxBytes: this.maxCacheBytes,
+    };
   }
 
   async migrateAllLocalToCloud(

@@ -33,6 +33,38 @@ data class StorageStatsDto(
     val cloudBackedBooks: Int = 0
 )
 
+data class AudioSynthJobDto(
+    val jobId: String = "",
+    val bookId: String = "",
+    val bookTitle: String = "",
+    val chapterStart: Int = 0,
+    val chapterEnd: Int = 0,
+    val voiceId: String = "sweet_girl_v1",
+    val voiceLabel: String = "甜美少女音(CosyVoice2)",
+    val status: String = "pending",
+    val totalChapters: Int = 0,
+    val completedChapters: Int = 0,
+    val currentChapterIndex: Int? = null,
+    val currentChapterTitle: String? = null,
+    val lastHeartbeatAt: Long? = null,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val error: String? = null
+)
+
+data class AudioJobsListResponse(
+    val ok: Boolean = false,
+    val colabNotebookUrl: String = "",
+    val jobs: List<AudioSynthJobDto> = emptyList()
+)
+
+data class CreateAudioJobResponse(
+    val ok: Boolean = false,
+    val job: AudioSynthJobDto? = null,
+    val uploadedToDrive: Boolean = false,
+    val colabNotebookUrl: String = ""
+)
+
 data class McpHealthResponse(
     val ok: Boolean = false,
     val serverName: String = "",
@@ -755,6 +787,88 @@ class McpApiClient {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    suspend fun fetchAudioJobs(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        refreshFromDrive: Boolean = true
+    ): Result<AudioJobsListResponse> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先在「云端连接」绑定服务端"))
+        }
+        runCatching {
+            val path = if (refreshFromDrive) "/api/audio/jobs?refresh=1" else "/api/audio/jobs"
+            val req = buildRequest(baseUrl, path, deviceId, deviceToken)
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "获取音频制作队列失败")
+                gson.fromJson(bodyStr, AudioJobsListResponse::class.java) ?: AudioJobsListResponse()
+            }
+        }
+    }
+
+    suspend fun createAudioJob(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String,
+        chapterStart: Int,
+        chapterEnd: Int,
+        voiceLabel: String = "甜美少女音(CosyVoice2)"
+    ): Result<CreateAudioJobResponse> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先在「云端连接」绑定服务端"))
+        }
+        runCatching {
+            val payload = mapOf(
+                "bookId" to bookId,
+                "chapterStart" to chapterStart,
+                "chapterEnd" to chapterEnd,
+                "voiceLabel" to voiceLabel
+            )
+            val req = buildRequest(
+                baseUrl,
+                "/api/audio/jobs",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(payload)
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "提交音频制作任务失败")
+                gson.fromJson(bodyStr, CreateAudioJobResponse::class.java) ?: CreateAudioJobResponse()
+            }
+        }
+    }
+
+    suspend fun saveColabNotebookUrl(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        colabNotebookUrl: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先在「云端连接」绑定服务端"))
+        }
+        runCatching {
+            val req = buildRequest(
+                baseUrl,
+                "/api/audio/colab-config",
+                deviceId,
+                deviceToken,
+                method = "PUT",
+                jsonBody = gson.toJson(mapOf("colabNotebookUrl" to colabNotebookUrl.trim()))
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "保存 Colab 链接失败")
+                val obj = gson.fromJson(bodyStr, JsonObject::class.java)
+                obj?.get("colabNotebookUrl")?.asString.orEmpty()
             }
         }
     }

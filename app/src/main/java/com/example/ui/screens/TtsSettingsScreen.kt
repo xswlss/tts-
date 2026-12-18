@@ -66,6 +66,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.CustomTtsPresets
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
+import com.example.ui.components.ColabAudioStudioCard
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
 import kotlin.math.roundToInt
@@ -303,6 +304,11 @@ fun TtsSettingsScreen(
                         }
                     }
                 }
+            }
+
+            // 1.5 Colab Cloud Audio Studio Card (In-App Custom Tabs Launcher + Anti-CU-Burn Heartbeat Monitor)
+            item {
+                ColabAudioStudioCard(viewModel = viewModel)
             }
 
             // 2. Real-time TTS Engine Selection Card

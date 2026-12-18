@@ -11,7 +11,8 @@ import { CloudStorageManager } from "./cloudStorage.js";
 import { AppUpdateManager } from "./appUpdate.js";
 import { createAudiobookMcpServer } from "./mcpTools.js";
 import { pushBookText } from "./downloader.js";
-import { attachChapterAudio } from "./chapterAudio.js";
+import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
+import { AudioJobManager } from "./audioJobs.js";
 import { BookRecord, ClientDownloadTaskStatus, DeviceApprovalStatus } from "./types.js";
 
 const PORT = Number(process.env.PORT ?? 3456);
@@ -28,6 +29,7 @@ const GITHUB_TOKEN = (process.env.GITHUB_TOKEN ?? "").trim();
 const store = new JsonStore(DATA_DIR);
 const scanner = new LocalLibraryScanner(BOOKS_DIR, CHAPTER_REGEX);
 const cloudStorage = new CloudStorageManager(BOOKS_DIR, GDRIVE_RCLONE_REMOTE, LOCAL_CACHE_MAX_MB);
+const audioJobs = new AudioJobManager(DATA_DIR, cloudStorage, process.env.COLAB_NOTEBOOK_URL ?? "");
 const appUpdate = new AppUpdateManager(GITHUB_UPDATE_REPO, GITHUB_TOKEN);
 scanner.scanDirectory(store);
 appUpdate.startBackgroundWatcher();
@@ -494,6 +496,10 @@ app.get("/api/books/:id/chapter/:index/audio/stream", deviceAuthMiddleware, asyn
 
     const localFile = await cloudStorage.ensureRelativeFileLocal(rec.localAudioPath, rec.cloudAudioPath);
     if (localFile && fs.existsSync(localFile)) {
+      cloudStorage.touchLocalFileAccess(localFile);
+      setImmediate(() => {
+        try { cloudStorage.pruneAudioCache(store); } catch { /* ignore */ }
+      });
       const stat = fs.statSync(localFile);
       const total = stat.size;
       res.setHeader("Content-Type", rec.mimeType || "audio/mpeg");
@@ -567,6 +573,8 @@ app.post("/api/books/:id/chapter/:index/audio", mcpAuthMiddleware, async (req: R
       downloadToServer: req.body?.downloadToServer !== false,
       audioBase64: typeof req.body?.audioBase64 === "string" ? req.body.audioBase64 : undefined,
       serverFilePath: typeof req.body?.serverFilePath === "string" ? req.body.serverFilePath : undefined,
+      cloudAudioPath: typeof req.body?.cloudAudioPath === "string" ? req.body.cloudAudioPath : undefined,
+      fileSizeBytes: typeof req.body?.fileSizeBytes === "number" ? req.body.fileSizeBytes : undefined,
       mimeType: typeof req.body?.mimeType === "string" ? req.body.mimeType : undefined,
       durationMs: typeof req.body?.durationMs === "number" ? req.body.durationMs : undefined,
       voiceLabel: typeof req.body?.voiceLabel === "string" ? req.body.voiceLabel : undefined,
@@ -808,6 +816,134 @@ adminApp.post("/storage/prune", (_req: Request, res: Response) => {
   const result = cloudStorage.pruneLocalCache(store);
   res.json({ ok: true, ...result });
 });
+
+let driveAudioSyncInFlight = false;
+async function runDriveAudioSync(bookId?: string) {
+  if (driveAudioSyncInFlight) {
+    return { skipped: true, reason: "sync already in progress" };
+  }
+  driveAudioSyncInFlight = true;
+  try {
+    return await syncDriveAudioForBooks(store, scanner, cloudStorage, BOOKS_DIR, bookId);
+  } finally {
+    driveAudioSyncInFlight = false;
+  }
+}
+
+// ==================== Audio Synthesis Job Queue & Colab Launcher APIs ====================
+app.get("/api/audio/colab-config", deviceAuthMiddleware, (_req: Request, res: Response) => {
+  res.json({ ok: true, colabNotebookUrl: audioJobs.getColabNotebookUrl() });
+});
+
+app.put("/api/audio/colab-config", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const url = typeof req.body?.colabNotebookUrl === "string" ? req.body.colabNotebookUrl.trim() : "";
+  const saved = audioJobs.setColabNotebookUrl(url);
+  res.json({ ok: true, colabNotebookUrl: saved });
+});
+
+app.get("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    if (String(req.query.refresh ?? "") === "1") {
+      await audioJobs.refreshJobsFromDrive();
+    }
+    res.json({
+      ok: true,
+      colabNotebookUrl: audioJobs.getColabNotebookUrl(),
+      jobs: audioJobs.listJobs(30),
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = typeof req.body?.bookId === "string" ? req.body.bookId.trim() : "";
+    const book = store.getBook(bookId);
+    if (!book) {
+      res.status(404).json({ ok: false, error: `未找到书籍 bookId=${bookId}` });
+      return;
+    }
+    // Ensure book text is uploaded to Google Drive before Colab runs
+    if (!book.cloudFilePath && book.localFilePath && fs.existsSync(book.localFilePath)) {
+      await cloudStorage.uploadBookFiles(book, store);
+    }
+    const latestBook = store.getBook(bookId) ?? book;
+    const chapterStart = Number(req.body?.chapterStart ?? 0);
+    const maxIdx = Math.max(0, (latestBook.totalChapters || 1) - 1);
+    const defaultEnd = Math.min(maxIdx, chapterStart + 9);
+    const chapterEnd = Math.min(maxIdx, Number(req.body?.chapterEnd ?? defaultEnd));
+
+    const result = await audioJobs.createJob({
+      bookId: latestBook.id,
+      bookTitle: latestBook.title,
+      cloudFilePath: latestBook.cloudFilePath,
+      cloudChaptersJsonPath: latestBook.cloudChaptersJsonPath,
+      chapterStart,
+      chapterEnd,
+      voiceId: typeof req.body?.voiceId === "string" ? req.body.voiceId : undefined,
+      voiceLabel: typeof req.body?.voiceLabel === "string" ? req.body.voiceLabel : undefined,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+// Colab worker heartbeat callback (updates progress & triggers instant Drive audio sync)
+app.post("/api/audio/jobs/:jobId/heartbeat", mcpAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const jobId = decodeURIComponent(String(req.params.jobId));
+    const updated = audioJobs.updateFromHeartbeat(jobId, {
+      status: req.body?.status,
+      completedChapters: typeof req.body?.completedChapters === "number" ? req.body.completedChapters : undefined,
+      currentChapterIndex: typeof req.body?.currentChapterIndex === "number" ? req.body.currentChapterIndex : undefined,
+      currentChapterTitle: typeof req.body?.currentChapterTitle === "string" ? req.body.currentChapterTitle : undefined,
+      error: typeof req.body?.error === "string" ? req.body.error : undefined,
+    });
+    if (!updated) {
+      res.status(404).json({ ok: false, error: "Job not found" });
+      return;
+    }
+    if (req.body?.triggerSync === true || updated.status === "completed") {
+      runDriveAudioSync(updated.bookId).catch(() => {});
+    }
+    res.json({ ok: true, job: updated });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+app.post("/api/audio/sync-drive", mcpAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = typeof req.body?.bookId === "string" ? req.body.bookId.trim() : undefined;
+    const result = await runDriveAudioSync(bookId || undefined);
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+adminApp.post("/audio/sync-drive", async (req: Request, res: Response) => {
+  try {
+    const bookId = typeof req.body?.bookId === "string" ? req.body.bookId.trim() : undefined;
+    const result = await runDriveAudioSync(bookId || undefined);
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+// Background auto-discovery of Colab-rendered Drive audio + audio cache LRU pruning (every 15 min)
+setInterval(() => {
+  audioJobs.refreshJobsFromDrive().catch(() => {});
+  runDriveAudioSync().catch((err) => console.error("[DriveAudioSync] background error:", err?.message ?? err));
+  try {
+    cloudStorage.pruneAudioCache(store);
+  } catch {
+    // ignore
+  }
+}, 15 * 60 * 1000).unref();
 
 adminApp.get("/update/latest", async (_req: Request, res: Response) => {
   try {
