@@ -10,17 +10,15 @@ import androidx.room.RoomDatabase
         BookEntity::class,
         ChapterEntity::class,
         BookmarkEntity::class,
-        BookSourceEntity::class,
         ReadingStatsEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun bookDao(): BookDao
     abstract fun chapterDao(): ChapterDao
     abstract fun bookmarkDao(): BookmarkDao
-    abstract fun bookSourceDao(): BookSourceDao
     abstract fun readingStatsDao(): ReadingStatsDao
 
     companion object {

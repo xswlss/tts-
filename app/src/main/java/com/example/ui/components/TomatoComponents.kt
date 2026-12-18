@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Pause
@@ -393,6 +394,13 @@ fun FloatingMiniAudioBar(
     }
 }
 
+fun sourceBadgeLabel(sourceType: String): String = when (sourceType) {
+    "LOCAL_TXT", "LOCAL_EPUB" -> "本地"
+    "AI_URL" -> "AI下载"
+    "AI_TEXT" -> "AI直传"
+    else -> "服务端"
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun BookDetailAiSheet(
@@ -400,6 +408,7 @@ fun BookDetailAiSheet(
     onDismiss: () -> Unit,
     onReadNow: () -> Unit,
     onListenNow: () -> Unit,
+    onDownloadOffline: (() -> Unit)? = null,
     onSaveAiReview: (tags: List<String>, summary: String, warnings: String, rating: Float) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -430,7 +439,7 @@ fun BookDetailAiSheet(
                     coverUrl = book.coverUrl,
                     colorSeed = book.coverColorSeed,
                     wordCount = book.totalWordCount,
-                    sourceBadge = if (book.isLocal) "本地" else "远程",
+                    sourceBadge = sourceBadgeLabel(book.sourceType),
                     modifier = Modifier.width(88.dp)
                 )
                 Spacer(Modifier.width(14.dp))
@@ -639,6 +648,22 @@ fun BookDetailAiSheet(
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Spacer(Modifier.height(14.dp))
+
+            if (!book.isLocal && onDownloadOffline != null) {
+                OutlinedButton(
+                    onClick = onDownloadOffline,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .testTag("sheet_download_offline_button"),
+                    shape = RoundedCornerShape(22.dp)
+                ) {
+                    Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("一键整本离线下载到手机")
+                }
+                Spacer(Modifier.height(10.dp))
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

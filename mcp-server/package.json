@@ -1,12 +1,12 @@
 {
   "name": "ai-free-audiobook-mcp-server",
-  "version": "1.0.0",
-  "description": "AI 自由听书配套 Node.js TypeScript Streamable HTTP MCP 混合书源服务端",
+  "version": "2.1.0",
+  "description": "AI 自由听书配套 Node.js TypeScript Streamable HTTP MCP 服务端（纯 AI 投喂、双模式下载与自动分章）",
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node --env-file-if-exists=.env dist/index.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import android.content.Context
+import android.os.Build
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -11,7 +12,10 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.security.SecureRandom
+import java.util.UUID
 
 private val Context.appDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "ai_free_audiobook_prefs"
@@ -28,7 +32,7 @@ data class AppPreferences(
     val readerPageTurnMode: PageTurnMode = PageTurnMode.VERTICAL_SCROLL,
     val txtChapterRegex: String = DEFAULT_TXT_CHAPTER_REGEX,
     val preCacheChapterCount: Int = 5,
-    // TTS settings (Default: Android System TTS per confirmed preference)
+    // TTS settings (Default: Android System TTS)
     val ttsEngineType: TtsEngineType = TtsEngineType.SYSTEM_TTS,
     val ttsSpeechRate: Float = 1.0f,
     val neuralVoiceId: String = "zh-CN-XiaoxiaoNeural",
@@ -37,16 +41,35 @@ data class AppPreferences(
     val azureRegion: String = "eastasia",
     val edgeProxyUrl: String = "",
     val edgeProxyApiKey: String = "",
-    // MCP settings
+    // Cloud server & per-device approval credentials
     val mcpServerUrl: String = "",
     val mcpAuthToken: String = "",
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val claimSecret: String = "",
+    val deviceToken: String = "",
+    val deviceApprovalStatus: String = "unregistered", // unregistered | pending | approved | rejected | revoked
+    val pairingCode: String = "",
     val lastMcpSyncTime: Long = 0L
 ) {
+    val isCloudApproved: Boolean
+        get() = mcpServerUrl.isNotBlank() &&
+            deviceApprovalStatus == "approved" &&
+            deviceId.isNotBlank() &&
+            deviceToken.isNotBlank()
+
     companion object {
         const val DEFAULT_TXT_CHAPTER_REGEX =
             "^\\s*第[零一二三四五六七八九十百千万0-9]+[章回节卷集部篇].*$"
     }
 }
+
+data class DeviceIdentity(
+    val deviceId: String,
+    val claimSecret: String,
+    val deviceName: String,
+    val model: String
+)
 
 class UserPreferencesRepository(private val context: Context) {
 
@@ -72,10 +95,17 @@ class UserPreferencesRepository(private val context: Context) {
 
         val MCP_URL = stringPreferencesKey("mcp_server_url")
         val MCP_TOKEN = stringPreferencesKey("mcp_auth_token")
+        val DEVICE_ID = stringPreferencesKey("cloud_device_id")
+        val DEVICE_NAME = stringPreferencesKey("cloud_device_name")
+        val CLAIM_SECRET = stringPreferencesKey("cloud_claim_secret")
+        val DEVICE_TOKEN = stringPreferencesKey("cloud_device_token")
+        val DEVICE_STATUS = stringPreferencesKey("cloud_device_status")
+        val PAIRING_CODE = stringPreferencesKey("cloud_pairing_code")
         val LAST_MCP_SYNC = longPreferencesKey("last_mcp_sync")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.appDataStore.data.map { prefs ->
+        val defaultModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android 手机" }
         AppPreferences(
             darkMode = prefs[Keys.DARK_MODE] ?: false,
             bookshelfGridMode = prefs[Keys.BOOKSHELF_GRID] ?: true,
@@ -102,8 +132,66 @@ class UserPreferencesRepository(private val context: Context) {
             edgeProxyApiKey = prefs[Keys.EDGE_PROXY_KEY] ?: "",
             mcpServerUrl = prefs[Keys.MCP_URL] ?: "",
             mcpAuthToken = prefs[Keys.MCP_TOKEN] ?: "",
+            deviceId = prefs[Keys.DEVICE_ID] ?: "",
+            deviceName = prefs[Keys.DEVICE_NAME]?.takeIf { it.isNotBlank() } ?: defaultModel,
+            claimSecret = prefs[Keys.CLAIM_SECRET] ?: "",
+            deviceToken = prefs[Keys.DEVICE_TOKEN] ?: "",
+            deviceApprovalStatus = prefs[Keys.DEVICE_STATUS] ?: "unregistered",
+            pairingCode = prefs[Keys.PAIRING_CODE] ?: "",
             lastMcpSyncTime = prefs[Keys.LAST_MCP_SYNC] ?: 0L
         )
+    }
+
+    suspend fun ensureDeviceIdentity(customName: String? = null): DeviceIdentity {
+        val current = preferencesFlow.first()
+        val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }
+        val resolvedId = current.deviceId.ifBlank { "and_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
+        val resolvedSecret = current.claimSecret.ifBlank { generateRandomSecret(32) }
+        val resolvedName = customName?.trim()?.takeIf { it.isNotBlank() }
+            ?: current.deviceName.takeIf { it.isNotBlank() }
+            ?: model
+
+        if (resolvedId != current.deviceId || resolvedSecret != current.claimSecret || resolvedName != current.deviceName) {
+            context.appDataStore.edit { prefs ->
+                prefs[Keys.DEVICE_ID] = resolvedId
+                prefs[Keys.CLAIM_SECRET] = resolvedSecret
+                prefs[Keys.DEVICE_NAME] = resolvedName
+            }
+        }
+        return DeviceIdentity(resolvedId, resolvedSecret, resolvedName, model)
+    }
+
+    suspend fun saveDevicePending(serverUrl: String, deviceName: String, pairingCode: String) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.MCP_URL] = serverUrl.trim().trimEnd('/')
+            if (deviceName.isNotBlank()) prefs[Keys.DEVICE_NAME] = deviceName.trim()
+            prefs[Keys.DEVICE_STATUS] = "pending"
+            prefs[Keys.PAIRING_CODE] = pairingCode
+            prefs[Keys.DEVICE_TOKEN] = ""
+        }
+    }
+
+    suspend fun saveDeviceApproved(serverUrl: String? = null, deviceToken: String) {
+        context.appDataStore.edit { prefs ->
+            if (!serverUrl.isNullOrBlank()) prefs[Keys.MCP_URL] = serverUrl.trim().trimEnd('/')
+            prefs[Keys.DEVICE_STATUS] = "approved"
+            prefs[Keys.DEVICE_TOKEN] = deviceToken.trim()
+        }
+    }
+
+    suspend fun saveDeviceRevoked(status: String = "revoked") {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.DEVICE_STATUS] = status
+            prefs[Keys.DEVICE_TOKEN] = ""
+        }
+    }
+
+    suspend fun disconnectCloud() {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.DEVICE_STATUS] = "unregistered"
+            prefs[Keys.DEVICE_TOKEN] = ""
+            prefs[Keys.PAIRING_CODE] = ""
+        }
     }
 
     suspend fun setDarkMode(enabled: Boolean) {
@@ -159,16 +247,26 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun updateMcpConfig(serverUrl: String, authToken: String) {
+    suspend fun updateMcpConfig(serverUrl: String, authToken: String = "") {
         context.appDataStore.edit { prefs ->
             prefs[Keys.MCP_URL] = serverUrl.trim().trimEnd('/')
-            prefs[Keys.MCP_TOKEN] = authToken.trim()
+            if (authToken.isNotBlank()) {
+                prefs[Keys.MCP_TOKEN] = authToken.trim()
+            }
         }
     }
 
     suspend fun updateLastMcpSyncTime(timestamp: Long) {
         context.appDataStore.edit { prefs ->
             prefs[Keys.LAST_MCP_SYNC] = timestamp
+        }
+    }
+
+    private fun generateRandomSecret(len: Int): String {
+        val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        val rnd = SecureRandom()
+        return buildString(len) {
+            repeat(len) { append(chars[rnd.nextInt(chars.length)]) }
         }
     }
 }

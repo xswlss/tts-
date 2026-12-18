@@ -97,10 +97,16 @@ interface ChapterDao {
         wordCount: Int
     )
 
-    @Query("UPDATE chapters SET content = NULL, isCached = 0 WHERE bookId IN (SELECT id FROM books WHERE sourceType IN ('REMOTE_SOURCE', 'REMOTE_LOCAL'))")
+    @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
+    suspend fun getAllChaptersOnce(bookId: String): List<ChapterEntity>
+
+    @Query("SELECT COUNT(*) FROM chapters WHERE bookId = :bookId AND isCached = 1")
+    suspend fun getCachedChapterCount(bookId: String): Int
+
+    @Query("UPDATE chapters SET content = NULL, isCached = 0 WHERE bookId IN (SELECT id FROM books WHERE sourceType IN ('REMOTE_LOCAL', 'AI_URL', 'AI_TEXT'))")
     suspend fun clearRemoteChapterCaches()
 
-    @Query("SELECT COALESCE(SUM(LENGTH(content)), 0) FROM chapters WHERE bookId IN (SELECT id FROM books WHERE sourceType IN ('REMOTE_SOURCE', 'REMOTE_LOCAL')) AND isCached = 1")
+    @Query("SELECT COALESCE(SUM(LENGTH(content)), 0) FROM chapters WHERE bookId IN (SELECT id FROM books WHERE sourceType IN ('REMOTE_LOCAL', 'AI_URL', 'AI_TEXT')) AND isCached = 1")
     suspend fun getRemoteCacheBytes(): Long
 
     @Query("DELETE FROM chapters WHERE bookId = :bookId")
@@ -117,30 +123,6 @@ interface BookmarkDao {
 
     @Query("DELETE FROM bookmarks WHERE id = :id")
     suspend fun deleteBookmarkById(id: Long)
-}
-
-@Dao
-interface BookSourceDao {
-    @Query("SELECT * FROM book_sources ORDER BY weight DESC, updatedAt DESC")
-    fun observeAllSources(): Flow<List<BookSourceEntity>>
-
-    @Query("SELECT * FROM book_sources WHERE enabled = 1 ORDER BY weight DESC, updatedAt DESC")
-    suspend fun getEnabledSourcesOnce(): List<BookSourceEntity>
-
-    @Query("SELECT * FROM book_sources ORDER BY weight DESC, updatedAt DESC")
-    suspend fun getAllSourcesOnce(): List<BookSourceEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSource(source: BookSourceEntity)
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSources(sources: List<BookSourceEntity>)
-
-    @Query("UPDATE book_sources SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
-    suspend fun setEnabled(id: String, enabled: Boolean, updatedAt: Long = System.currentTimeMillis())
-
-    @Query("DELETE FROM book_sources WHERE id = :id")
-    suspend fun deleteSourceById(id: String)
 }
 
 @Dao

@@ -1,0 +1,589 @@
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
+import AdmZip from "adm-zip";
+import { BookRecord } from "./types.js";
+import { JsonStore } from "./store.js";
+import { LocalLibraryScanner } from "./scanner.js";
+import { CloudStorageManager } from "./cloudStorage.js";
+
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100 MB
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+const MAX_REDIRECTS = 5;
+
+function isPrivateIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split(".").map(Number);
+    if (parts[0] === 10) return true; // 10.0.0.0/8
+    if (parts[0] === 127) return true; // 127.0.0.0/8
+    if (parts[0] === 0) return true; // 0.0.0.0/8
+    if (parts[0] === 169 && parts[1] === 254) return true; // link-local / cloud metadata
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true; // 172.16.0.0/12
+    if (parts[0] === 192 && parts[1] === 168) return true; // 192.168.0.0/16
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true; // CGNAT
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === "::1" || lower === "::") return true;
+    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA
+    if (lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) {
+      return true; // link-local
+    }
+    if (lower.startsWith("::ffff:")) {
+      const mapped = lower.slice(7);
+      if (net.isIPv4(mapped)) return isPrivateIp(mapped);
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`无效的下载链接: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`仅支持 http/https 下载链接，当前协议: ${parsed.protocol}`);
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (!hostname || hostname.toLowerCase() === "localhost") {
+    throw new Error("禁止访问本地/回环地址");
+  }
+  if (net.isIP(hostname)) {
+    if (isPrivateIp(hostname)) {
+      throw new Error(`禁止访问内网或保留 IP 地址: ${hostname}`);
+    }
+    return parsed;
+  }
+  const addrs = await dns.lookup(hostname, { all: true });
+  if (!addrs.length) {
+    throw new Error(`无法解析域名: ${hostname}`);
+  }
+  for (const a of addrs) {
+    if (isPrivateIp(a.address)) {
+      throw new Error(`域名 ${hostname} 解析到内网地址 (${a.address})，已拒绝访问`);
+    }
+  }
+  return parsed;
+}
+
+function isZipBuffer(buf: Buffer): boolean {
+  return buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05);
+}
+
+function looksLikeHtmlPage(text: string): boolean {
+  const head = text.slice(0, 2048).trim().toLowerCase();
+  if (
+    head.startsWith("<!doctype html") ||
+    head.startsWith("<html") ||
+    head.includes("<head>") ||
+    (head.includes("<title>") && head.includes("<body"))
+  ) {
+    return true;
+  }
+  if (head.includes("cloudflare") && head.includes("challenge")) return true;
+  return false;
+}
+
+function extractFilenameFromHeader(contentDisposition: string | null, urlObj: URL): string {
+  if (contentDisposition) {
+    const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;\r\n]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1].replace(/["']/g, "")).trim();
+      } catch {
+        // fallback
+      }
+    }
+    const plainMatch = contentDisposition.match(/filename="?([^";\r\n]+)"?/i);
+    if (plainMatch?.[1]) {
+      return plainMatch[1].trim();
+    }
+  }
+  const lastSeg = urlObj.pathname.split("/").filter(Boolean).pop() ?? "";
+  try {
+    return decodeURIComponent(lastSeg);
+  } catch {
+    return lastSeg;
+  }
+}
+
+function sanitizeFileSlug(name: string): string {
+  const cleaned = name.replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
+  return cleaned.slice(0, 60) || "novel";
+}
+
+async function fetchBinaryWithRedirects(
+  rawUrl: string,
+  customHeaders?: Record<string, string>
+): Promise<{ buffer: Buffer; finalUrl: URL; contentType: string; contentDisposition: string | null }> {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const urlObj = await assertSafePublicUrl(currentUrl);
+    const resp = await fetch(urlObj.toString(), {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "*/*",
+        ...(customHeaders ?? {}),
+      },
+      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get("location");
+      if (!loc) {
+        throw new Error(`HTTP ${resp.status} 重定向缺少 Location 头`);
+      }
+      currentUrl = new URL(loc, urlObj).toString();
+      continue;
+    }
+
+    if (!resp.ok) {
+      throw new Error(`下载失败: HTTP ${resp.status} ${resp.statusText}`);
+    }
+
+    const contentLength = Number(resp.headers.get("content-length") ?? 0);
+    if (contentLength > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`文件过大 (${Math.round(contentLength / 1024 / 1024)}MB)，超过上限 100MB`);
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const reader = resp.body?.getReader();
+    if (!reader) {
+      throw new Error("响应体为空");
+    }
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_DOWNLOAD_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error("下载体积超过上限 100MB");
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+
+    const buffer = Buffer.concat(chunks, total);
+    if (buffer.length === 0) {
+      throw new Error("下载内容为空 (0 bytes)");
+    }
+
+    return {
+      buffer,
+      finalUrl: urlObj,
+      contentType: (resp.headers.get("content-type") ?? "").toLowerCase(),
+      contentDisposition: resp.headers.get("content-disposition"),
+    };
+  }
+  throw new Error(`重定向次数超过上限 (${MAX_REDIRECTS})`);
+}
+
+export interface ImportUrlParams {
+  url: string;
+  bookId?: string;
+  title?: string;
+  author?: string;
+  description?: string;
+  category?: string;
+  coverUrl?: string | null;
+  headers?: Record<string, string>;
+  aiTags?: string[];
+  aiReviewSummary?: string;
+  aiWarningNotes?: string;
+  aiRating?: number;
+  chapterRegex?: string;
+}
+
+export async function importBookFromUrl(
+  store: JsonStore,
+  scanner: LocalLibraryScanner,
+  params: ImportUrlParams,
+  cloudStorage?: CloudStorageManager
+): Promise<{
+  book: BookRecord;
+  detectedFormat: "txt" | "epub";
+  fileSize: number;
+  cloudUploaded: boolean;
+}> {
+  const { buffer, finalUrl, contentType, contentDisposition } = await fetchBinaryWithRedirects(
+    params.url,
+    params.headers
+  );
+
+  const downloadsDir = path.join(scanner.getBooksDir(), "ai-downloads");
+  fs.mkdirSync(downloadsDir, { recursive: true });
+
+  const headerFilename = extractFilenameFromHeader(contentDisposition, finalUrl);
+  const guessedBaseTitle =
+    params.title?.trim() ||
+    (headerFilename ? path.basename(headerFilename, path.extname(headerFilename)) : "") ||
+    `AI下载小说_${Date.now()}`;
+
+  const bookId =
+    params.bookId?.trim() ||
+    `ai_url_${crypto.createHash("md5").update(params.url.trim()).digest("hex").slice(0, 12)}`;
+
+  let finalExt: "txt" | "epub" = "txt";
+  let payloadBuffer = buffer;
+
+  if (isZipBuffer(buffer)) {
+    const zip = new AdmZip(buffer);
+    const entries = zip.getEntries().filter((e) => !e.isDirectory);
+    const isEpub = entries.some(
+      (e) =>
+        e.entryName.replace(/\\/g, "/").toLowerCase() === "meta-inf/container.xml" ||
+        e.entryName.toLowerCase().endsWith(".opf")
+    );
+    if (isEpub) {
+      finalExt = "epub";
+    } else {
+      // ZIP archive containing TXT or EPUB novel file — pick largest valid entry
+      const candidateEpub = entries
+        .filter((e) => e.entryName.toLowerCase().endsWith(".epub"))
+        .sort((a, b) => b.header.size - a.header.size)[0];
+      const candidateTxt = entries
+        .filter((e) => e.entryName.toLowerCase().endsWith(".txt"))
+        .sort((a, b) => b.header.size - a.header.size)[0];
+      if (candidateEpub) {
+        finalExt = "epub";
+        payloadBuffer = candidateEpub.getData();
+      } else if (candidateTxt) {
+        finalExt = "txt";
+        payloadBuffer = candidateTxt.getData();
+      } else {
+        throw new Error("下载的是 ZIP 压缩包，但内部未找到 .txt 或 .epub 小说文件");
+      }
+    }
+  } else {
+    const decodedSample = scanner.decodeBufferAuto(buffer.subarray(0, Math.min(buffer.length, 4096)));
+    if (contentType.includes("text/html") || looksLikeHtmlPage(decodedSample)) {
+      throw new Error(
+        "下载链接返回的是 HTML 网页（可能是防盗链、404 页面、网盘跳转页或人机验证），而非小说 TXT/EPUB 直链"
+      );
+    }
+    if (
+      contentType.includes("application/pdf") ||
+      contentType.includes("image/") ||
+      contentType.includes("video/")
+    ) {
+      throw new Error(`不支持的文件类型: ${contentType}`);
+    }
+    finalExt = "txt";
+  }
+
+  const fileSlug = sanitizeFileSlug(`${bookId}_${guessedBaseTitle}`);
+  const savedFilePath = path.join(downloadsDir, `${fileSlug}.${finalExt}`);
+
+  if (finalExt === "txt") {
+    // Normalize to clean UTF-8 on disk
+    const decodedText = scanner.decodeBufferAuto(payloadBuffer);
+    if (decodedText.replace(/\s+/g, "").length < 20) {
+      throw new Error("下载的 TXT 文件有效正文字数过少（不足 20 字），疑似无效链接");
+    }
+    fs.writeFileSync(savedFilePath, decodedText, "utf-8");
+  } else {
+    fs.writeFileSync(savedFilePath, payloadBuffer);
+  }
+
+  scanner.invalidateCache(savedFilePath);
+  const parsed = scanner.parseBookFile(savedFilePath, undefined, params.chapterRegex);
+  if (parsed.chapters.length === 0 || parsed.totalWordCount === 0) {
+    try {
+      fs.unlinkSync(savedFilePath);
+    } catch {
+      // ignore
+    }
+    throw new Error("文件下载成功但未能解析出有效章节正文");
+  }
+
+  const existing = store.getBook(bookId);
+  const now = Date.now();
+  const record: BookRecord = {
+    id: bookId,
+    title: params.title?.trim() || parsed.title || guessedBaseTitle,
+    author:
+      params.author?.trim() ||
+      (parsed.author && !parsed.author.startsWith("服务端本地") ? parsed.author : "佚名"),
+    coverUrl: params.coverUrl !== undefined ? params.coverUrl : (existing?.coverUrl ?? null),
+    description: params.description?.trim() || parsed.description,
+    sourceType: "AI_URL",
+    sourceId: "ai_mcp",
+    remoteBookUrl: params.url.trim(),
+    localFilePath: savedFilePath,
+    chaptersJsonPath: undefined,
+    totalWordCount: parsed.totalWordCount,
+    totalChapters: parsed.chapters.length,
+    currentChapterIndex: existing?.currentChapterIndex ?? 0,
+    currentParagraphIndex: existing?.currentParagraphIndex ?? 0,
+    scrollOffset: existing?.scrollOffset ?? 0,
+    lastReadTime: existing?.lastReadTime ?? now,
+    updatedAt: now,
+    aiTags: params.aiTags ?? existing?.aiTags ?? [],
+    aiReviewSummary: params.aiReviewSummary ?? existing?.aiReviewSummary ?? "",
+    aiWarningNotes: params.aiWarningNotes ?? existing?.aiWarningNotes ?? "",
+    aiRating: params.aiRating ?? existing?.aiRating ?? 0,
+    aiUpdatedAt:
+      params.aiTags || params.aiReviewSummary || params.aiWarningNotes || params.aiRating
+        ? now
+        : (existing?.aiUpdatedAt ?? 0),
+    category: params.category?.trim() || existing?.category || "AI 下载",
+  };
+
+  const saved = store.upsertBook(record, {
+    forceOverwriteMeta: true,
+    allowResurrect: true,
+    emitReason: existing ? "book_updated" : "book_added",
+  })!;
+
+  let cloudUploaded = false;
+  if (cloudStorage) {
+    const up = await cloudStorage.uploadBookFiles(saved, store);
+    cloudUploaded = up.uploaded;
+  }
+
+  return {
+    book: store.getBook(saved.id) ?? saved,
+    detectedFormat: finalExt,
+    fileSize: payloadBuffer.length,
+    cloudUploaded,
+  };
+}
+
+export interface PushBookTextParams {
+  bookId?: string;
+  mode?: "create" | "append" | "replace";
+  title?: string;
+  author?: string;
+  description?: string;
+  category?: string;
+  coverUrl?: string | null;
+  content?: string;
+  chapters?: Array<{ title: string; content: string }>;
+  chapterRegex?: string;
+  aiTags?: string[];
+  aiReviewSummary?: string;
+  aiWarningNotes?: string;
+  aiRating?: number;
+}
+
+export async function pushBookText(
+  store: JsonStore,
+  scanner: LocalLibraryScanner,
+  params: PushBookTextParams,
+  cloudStorage?: CloudStorageManager
+): Promise<{
+  book: BookRecord;
+  recentChapters: Array<{ index: number; title: string; wordCount: number }>;
+  cloudUploaded: boolean;
+}> {
+  const hasRawContent = typeof params.content === "string" && params.content.trim().length > 0;
+  const hasStructuredChapters = Array.isArray(params.chapters) && params.chapters.length > 0;
+  if (!hasRawContent && !hasStructuredChapters) {
+    throw new Error("请至少提供 content（纯文本正文）或 chapters（结构化章节数组）");
+  }
+
+  const textsDir = path.join(scanner.getBooksDir(), "ai-texts");
+  fs.mkdirSync(textsDir, { recursive: true });
+
+  const requestedBookId = params.bookId?.trim();
+  const existing = requestedBookId ? store.getBook(requestedBookId) : undefined;
+  const effectiveMode: "create" | "append" | "replace" =
+    params.mode ?? (existing ? "append" : "create");
+
+  // If appending to a book whose local cache was evicted to Google Drive, hydrate it first
+  if (existing && effectiveMode === "append" && cloudStorage) {
+    await cloudStorage.ensureBookLocal(existing, store);
+  }
+
+  const bookId =
+    requestedBookId || `ai_txt_${crypto.randomBytes(6).toString("hex")}`;
+  const bookTitle = params.title?.trim() || existing?.title || "AI 投喂小说";
+  const bookAuthor = params.author?.trim() || existing?.author || "佚名";
+
+  const txtFilePath =
+    existing?.localFilePath && existing.localFilePath.endsWith(".txt")
+      ? existing.localFilePath
+      : path.join(textsDir, `${sanitizeFileSlug(bookId)}.txt`);
+
+  let chaptersJsonPath: string | undefined = existing?.chaptersJsonPath;
+
+  if (hasStructuredChapters) {
+    chaptersJsonPath = chaptersJsonPath ?? path.join(textsDir, `${sanitizeFileSlug(bookId)}.chapters.json`);
+    let existingChapters: Array<{ title: string; content: string }> = [];
+
+    if (effectiveMode === "append") {
+      if (fs.existsSync(chaptersJsonPath)) {
+        const prev = JSON.parse(fs.readFileSync(chaptersJsonPath, "utf-8")) as {
+          chapters?: Array<{ title: string; content: string }>;
+        };
+        existingChapters = prev.chapters ?? [];
+      } else if (existing?.localFilePath && fs.existsSync(existing.localFilePath)) {
+        // Migrate previously raw-text book into structured chapters seamlessly
+        const prevParsed = scanner.parseBookFile(existing.localFilePath);
+        existingChapters = prevParsed.chapters.map((c) => ({ title: c.title, content: c.content }));
+      }
+    }
+
+    const mergedChapters = [
+      ...existingChapters,
+      ...params.chapters!
+        .map((c, idx) => ({
+          title: String(c.title || `第 ${existingChapters.length + idx + 1} 章`).trim(),
+          content: String(c.content ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim(),
+        }))
+        .filter((c) => c.content.length > 0),
+    ];
+
+    if (mergedChapters.length === 0) {
+      throw new Error("chapters 中没有有效正文内容");
+    }
+
+    fs.writeFileSync(
+      chaptersJsonPath,
+      JSON.stringify(
+        {
+          title: bookTitle,
+          author: bookAuthor,
+          description: params.description?.trim() || existing?.description || "",
+          chapters: mergedChapters,
+        },
+        null,
+        2
+      ),
+      "utf-8"
+    );
+
+    // Also keep a readable UTF-8 .txt backup copy on disk
+    const readableTxt = mergedChapters.map((c) => `${c.title}\n\n${c.content}`).join("\n\n");
+    fs.writeFileSync(txtFilePath, readableTxt, "utf-8");
+    scanner.invalidateCache(chaptersJsonPath);
+    scanner.invalidateCache(txtFilePath);
+  } else {
+    // Raw text mode: auto-parse chapters with chapterRegex
+    const cleanIncoming = params.content!.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+
+    if (effectiveMode === "append" && chaptersJsonPath && fs.existsSync(chaptersJsonPath)) {
+      // Book already uses structured JSON: parse incoming raw text and append parsed chapters
+      const parsedChunk = scanner.parseTxtText(
+        cleanIncoming,
+        bookTitle,
+        params.chapterRegex ? scanner.compileRegex(params.chapterRegex) : undefined
+      );
+      const prev = JSON.parse(fs.readFileSync(chaptersJsonPath, "utf-8")) as {
+        title?: string;
+        author?: string;
+        description?: string;
+        chapters?: Array<{ title: string; content: string }>;
+      };
+      const merged = [
+        ...(prev.chapters ?? []),
+        ...parsedChunk.chapters.map((c) => ({ title: c.title, content: c.content })),
+      ];
+      fs.writeFileSync(
+        chaptersJsonPath,
+        JSON.stringify(
+          {
+            title: bookTitle,
+            author: bookAuthor,
+            description: params.description?.trim() || prev.description || "",
+            chapters: merged,
+          },
+          null,
+          2
+        ),
+        "utf-8"
+      );
+      const readableTxt = merged.map((c) => `${c.title}\n\n${c.content}`).join("\n\n");
+      fs.writeFileSync(txtFilePath, readableTxt, "utf-8");
+      scanner.invalidateCache(chaptersJsonPath);
+      scanner.invalidateCache(txtFilePath);
+    } else {
+      // Remove stale chaptersJsonPath if replacing with raw text
+      if (effectiveMode === "replace" && chaptersJsonPath && fs.existsSync(chaptersJsonPath)) {
+        try {
+          fs.unlinkSync(chaptersJsonPath);
+        } catch {
+          // ignore
+        }
+        chaptersJsonPath = undefined;
+      }
+
+      if (effectiveMode === "append" && fs.existsSync(txtFilePath)) {
+        fs.appendFileSync(txtFilePath, `\n\n${cleanIncoming}`, "utf-8");
+      } else {
+        fs.writeFileSync(txtFilePath, cleanIncoming, "utf-8");
+      }
+      scanner.invalidateCache(txtFilePath);
+    }
+  }
+
+  const parsed = scanner.parseBookFile(txtFilePath, chaptersJsonPath, params.chapterRegex);
+  if (parsed.chapters.length === 0) {
+    throw new Error("未能从推送的文本中解析出任何有效内容");
+  }
+
+  const now = Date.now();
+  const record: BookRecord = {
+    id: bookId,
+    title: bookTitle,
+    author: bookAuthor,
+    coverUrl: params.coverUrl !== undefined ? params.coverUrl : (existing?.coverUrl ?? null),
+    description:
+      params.description?.trim() ||
+      existing?.description ||
+      `AI 直传文本，共 ${parsed.chapters.length} 章，约 ${parsed.totalWordCount} 字`,
+    sourceType: "AI_TEXT",
+    sourceId: "ai_mcp",
+    remoteBookUrl: existing?.remoteBookUrl ?? null,
+    localFilePath: txtFilePath,
+    chaptersJsonPath,
+    totalWordCount: parsed.totalWordCount,
+    totalChapters: parsed.chapters.length,
+    currentChapterIndex: existing?.currentChapterIndex ?? 0,
+    currentParagraphIndex: existing?.currentParagraphIndex ?? 0,
+    scrollOffset: existing?.scrollOffset ?? 0,
+    lastReadTime: existing?.lastReadTime ?? now,
+    updatedAt: now,
+    aiTags: params.aiTags ?? existing?.aiTags ?? [],
+    aiReviewSummary: params.aiReviewSummary ?? existing?.aiReviewSummary ?? "",
+    aiWarningNotes: params.aiWarningNotes ?? existing?.aiWarningNotes ?? "",
+    aiRating: params.aiRating ?? existing?.aiRating ?? 0,
+    aiUpdatedAt:
+      params.aiTags || params.aiReviewSummary || params.aiWarningNotes || params.aiRating
+        ? now
+        : (existing?.aiUpdatedAt ?? 0),
+    category: params.category?.trim() || existing?.category || "AI 投喂",
+  };
+
+  const saved = store.upsertBook(record, {
+    forceOverwriteMeta: true,
+    allowResurrect: true,
+    emitReason: existing ? "book_updated" : "book_added",
+  })!;
+
+  let cloudUploaded = false;
+  if (cloudStorage) {
+    const up = await cloudStorage.uploadBookFiles(saved, store);
+    cloudUploaded = up.uploaded;
+  }
+
+  const recentChapters = parsed.chapters.slice(-5).map((c) => ({
+    index: c.index,
+    title: c.title,
+    wordCount: c.wordCount,
+  }));
+
+  return { book: store.getBook(saved.id) ?? saved, recentChapters, cloudUploaded };
+}

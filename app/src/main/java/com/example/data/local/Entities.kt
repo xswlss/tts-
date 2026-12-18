@@ -8,8 +8,9 @@ import androidx.room.PrimaryKey
 enum class BookSourceType(val label: String) {
     LOCAL_TXT("本地 TXT"),
     LOCAL_EPUB("本地 EPUB"),
-    REMOTE_LOCAL("服务端本地"),
-    REMOTE_SOURCE("在线书源")
+    REMOTE_LOCAL("服务端书库"),
+    AI_URL("AI 下载"),
+    AI_TEXT("AI 直传")
 }
 
 enum class ReaderThemeMode(
@@ -176,30 +177,6 @@ data class BookmarkEntity(
     val paragraphIndex: Int,
     val excerpt: String,
     val createdAt: Long = System.currentTimeMillis()
-)
-
-@Entity(tableName = "book_sources")
-data class BookSourceEntity(
-    @PrimaryKey val id: String,
-    val name: String,
-    val groupName: String = "默认分组",
-    val baseUrl: String,
-    val enabled: Boolean = true,
-    val searchUrl: String = "",
-    val searchListRule: String = "",
-    val searchTitleRule: String = "",
-    val searchAuthorRule: String = "",
-    val searchBookUrlRule: String = "",
-    val searchCoverRule: String = "",
-    val searchIntroRule: String = "",
-    val searchWordCountRule: String = "",
-    val tocListRule: String = "",
-    val tocTitleRule: String = "",
-    val tocUrlRule: String = "",
-    val contentRule: String = "",
-    val headersJson: String = "{}",
-    val weight: Int = 0,
-    val updatedAt: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "reading_stats")

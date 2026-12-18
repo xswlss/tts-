@@ -1,49 +1,61 @@
 package com.example.data.network
 
 import com.example.data.local.BookEntity
-import com.example.data.local.BookSourceEntity
-import com.example.data.local.BookSourceType
-import com.example.data.local.ChapterEntity
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.jsoup.Jsoup
-import java.net.URI
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
+
+class DeviceNotApprovedException(
+    val deviceStatus: String,
+    override val message: String
+) : Exception(message)
+
+data class StorageStatsDto(
+    val enabled: Boolean = false,
+    val configured: Boolean = false,
+    val remote: String = "",
+    val localCacheBytes: Long = 0L,
+    val localCacheMaxBytes: Long = 0L,
+    val totalBooks: Int = 0,
+    val cloudBackedBooks: Int = 0
+)
 
 data class McpHealthResponse(
     val ok: Boolean = false,
     val serverName: String = "",
     val version: String = "",
     val localBooksCount: Int = 0,
-    val sourcesCount: Int = 0,
-    val mcpEndpoint: String = "/mcp"
+    val pendingTasksCount: Int = 0,
+    val revision: Long = 0L,
+    val mcpEndpoint: String = "/mcp",
+    val storage: StorageStatsDto? = null
 )
 
-data class DiscoverBookItem(
-    val id: String,
-    val title: String,
-    val author: String = "佚名",
-    val coverUrl: String? = null,
-    val description: String = "",
-    val category: String = "热门网文",
-    val wordCount: Long = 0L,
-    val sourceId: String = "mcp_local",
-    val sourceName: String = "服务端书库",
-    val sourceType: String = BookSourceType.REMOTE_LOCAL.name,
-    val remoteBookUrl: String? = null,
-    val aiTags: List<String> = emptyList(),
-    val aiReviewSummary: String = "",
-    val aiWarningNotes: String = "",
-    val aiRating: Float = 0f
+data class DeviceRequestResponse(
+    val ok: Boolean = false,
+    val status: String = "pending",
+    val pairingCode: String = "",
+    val message: String = ""
+)
+
+data class DeviceStatusResponse(
+    val ok: Boolean = false,
+    val status: String = "unregistered",
+    val pairingCode: String = "",
+    val deviceToken: String? = null
 )
 
 data class RemoteChapterSummary(
@@ -60,9 +72,25 @@ data class RemoteChapterContent(
     val wordCount: Int = 0
 )
 
-data class SyncPayload(
-    val books: List<SyncBookDto>,
-    val sources: List<BookSourceEntity>
+data class ClientDownloadTaskDto(
+    val id: String,
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val title: String = "",
+    val author: String = "佚名",
+    val description: String = "",
+    val category: String = "AI 投喂",
+    val coverUrl: String? = null,
+    val aiTags: List<String> = emptyList(),
+    val aiReviewSummary: String = "",
+    val aiWarningNotes: String = "",
+    val aiRating: Float = 0f,
+    val status: String = "pending",
+    val bookId: String? = null,
+    val error: String? = null,
+    val serverError: String? = null,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
 )
 
 data class SyncBookDto(
@@ -80,6 +108,7 @@ data class SyncBookDto(
     val currentParagraphIndex: Int,
     val scrollOffset: Int,
     val lastReadTime: Long,
+    val updatedAt: Long = lastReadTime,
     val aiTags: List<String>,
     val aiReviewSummary: String,
     val aiWarningNotes: String,
@@ -88,12 +117,26 @@ data class SyncBookDto(
     val category: String
 )
 
+data class SyncPayload(
+    val books: List<SyncBookDto>,
+    val deletedBookIds: List<String> = emptyList()
+)
+
 data class SyncResultResponse(
     val ok: Boolean = false,
+    val revision: Long = 0L,
     val syncedBooks: Int = 0,
-    val syncedSources: Int = 0,
     val books: List<SyncBookDto> = emptyList(),
-    val sources: List<BookSourceEntity> = emptyList()
+    val deletedBookIds: List<String> = emptyList(),
+    val pendingTasks: List<ClientDownloadTaskDto> = emptyList()
+)
+
+data class McpLiveEvent(
+    val event: String,
+    val revision: Long = 0L,
+    val reason: String = "",
+    val bookId: String? = null,
+    val taskId: String? = null
 )
 
 class McpApiClient {
@@ -101,8 +144,21 @@ class McpApiClient {
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val downloadClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private val sseClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -110,17 +166,22 @@ class McpApiClient {
     private fun buildRequest(
         baseUrl: String,
         path: String,
-        token: String,
+        deviceId: String = "",
+        deviceToken: String = "",
         method: String = "GET",
-        jsonBody: String? = null
+        jsonBody: String? = null,
+        accept: String = "application/json"
     ): Request {
         val cleanBase = baseUrl.trim().trimEnd('/')
         val url = if (path.startsWith("http")) path else "$cleanBase$path"
         val builder = Request.Builder()
             .url(url)
-            .header("Accept", "application/json")
-        if (token.isNotBlank()) {
-            builder.header("Authorization", "Bearer ${token.trim()}")
+            .header("Accept", accept)
+        if (deviceId.isNotBlank()) {
+            builder.header("X-Device-Id", deviceId.trim())
+        }
+        if (deviceToken.isNotBlank()) {
+            builder.header("Authorization", "Bearer ${deviceToken.trim()}")
         }
         when (method) {
             "POST" -> builder.post((jsonBody ?: "{}").toRequestBody(jsonMediaType))
@@ -131,112 +192,148 @@ class McpApiClient {
         return builder.build()
     }
 
-    suspend fun testConnection(baseUrl: String, token: String): Result<McpHealthResponse> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                require(baseUrl.isNotBlank()) { "请先填写 MCP 服务端地址" }
-                val req = buildRequest(baseUrl, "/api/health", token)
-                httpClient.newCall(req).execute().use { resp ->
-                    val bodyStr = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        error("连接失败 (HTTP ${resp.code}): ${bodyStr.take(120)}")
-                    }
-                    gson.fromJson(bodyStr, McpHealthResponse::class.java)
-                        ?: error("服务端返回格式异常")
-                }
+    private fun checkErrorResponse(code: Int, bodyStr: String, fallbackMsg: String) {
+        if (code == 403) {
+            val obj = runCatching { gson.fromJson(bodyStr, JsonObject::class.java) }.getOrNull()
+            if (obj?.get("code")?.asString == "DEVICE_NOT_APPROVED") {
+                val status = obj.get("deviceStatus")?.asString ?: "revoked"
+                val msg = obj.get("error")?.asString ?: "当前设备尚未获服务器管理员同意，仅可使用本地功能"
+                throw DeviceNotApprovedException(status, msg)
             }
         }
+        error("$fallbackMsg (HTTP $code): ${bodyStr.take(120)}")
+    }
 
-    suspend fun triggerRescan(baseUrl: String, token: String): Result<String> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                require(baseUrl.isNotBlank()) { "请先填写 MCP 服务端地址" }
-                val req = buildRequest(baseUrl, "/api/scan", token, method = "POST")
-                httpClient.newCall(req).execute().use { resp ->
-                    val bodyStr = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        error("重扫失败 (HTTP ${resp.code})")
-                    }
-                    val obj = runCatching { gson.fromJson(bodyStr, JsonObject::class.java) }.getOrNull()
-                    val scanned = obj?.get("localBooksCount")?.asInt ?: 0
-                    "服务端书库重扫完成，发现 $scanned 本本地书籍"
-                }
-            }
-        }
-
-    suspend fun syncWithServer(
+    // ==================== Device Approval Pairing API ====================
+    suspend fun requestDeviceAccess(
         baseUrl: String,
-        token: String,
-        localBooks: List<BookEntity>,
-        localSources: List<BookSourceEntity>
-    ): Result<SyncResultResponse> = withContext(Dispatchers.IO) {
+        deviceId: String,
+        deviceName: String,
+        model: String,
+        appVersion: String,
+        claimSecret: String
+    ): Result<DeviceRequestResponse> = withContext(Dispatchers.IO) {
         runCatching {
-            require(baseUrl.isNotBlank()) { "请先配置 MCP 服务器地址" }
-            val payload = SyncPayload(
-                books = localBooks.map { it.toSyncDto(gson) },
-                sources = localSources
+            require(baseUrl.isNotBlank()) { "请先填写服务器地址" }
+            val body = gson.toJson(
+                mapOf(
+                    "deviceId" to deviceId,
+                    "deviceName" to deviceName,
+                    "model" to model,
+                    "appVersion" to appVersion,
+                    "claimSecret" to claimSecret
+                )
             )
-            val req = buildRequest(baseUrl, "/api/sync", token, method = "POST", jsonBody = gson.toJson(payload))
+            val req = buildRequest(baseUrl, "/api/devices/request", method = "POST", jsonBody = body)
             httpClient.newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    error("同步失败 (HTTP ${resp.code}): ${bodyStr.take(120)}")
+                    error("提交接入申请失败 (HTTP ${resp.code}): ${bodyStr.take(120)}")
                 }
+                gson.fromJson(bodyStr, DeviceRequestResponse::class.java)
+                    ?: error("服务端响应解析失败")
+            }
+        }
+    }
+
+    suspend fun checkDeviceStatus(
+        baseUrl: String,
+        deviceId: String,
+        claimSecret: String
+    ): Result<DeviceStatusResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(baseUrl.isNotBlank()) { "未配置服务器地址" }
+            val body = gson.toJson(mapOf("deviceId" to deviceId, "claimSecret" to claimSecret))
+            val req = buildRequest(baseUrl, "/api/devices/status", method = "POST", jsonBody = body)
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error("查询审批状态失败 (HTTP ${resp.code})")
+                }
+                gson.fromJson(bodyStr, DeviceStatusResponse::class.java)
+                    ?: error("状态响应解析失败")
+            }
+        }
+    }
+
+    // ==================== Protected Cloud Book API ====================
+    suspend fun testConnection(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String
+    ): Result<McpHealthResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(baseUrl.isNotBlank()) { "请先填写服务器地址" }
+            val req = buildRequest(baseUrl, "/api/health", deviceId, deviceToken)
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "连接失败")
+                gson.fromJson(bodyStr, McpHealthResponse::class.java)
+                    ?: error("服务端返回格式异常")
+            }
+        }
+    }
+
+    suspend fun triggerRescan(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(baseUrl.isNotBlank()) { "请先填写服务器地址" }
+            val req = buildRequest(baseUrl, "/api/scan", deviceId, deviceToken, method = "POST")
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "重扫失败")
+                val obj = runCatching { gson.fromJson(bodyStr, JsonObject::class.java) }.getOrNull()
+                val scanned = obj?.get("localBooksCount")?.asInt ?: 0
+                "服务端书库重扫完成，当前共 $scanned 本书籍"
+            }
+        }
+    }
+
+    suspend fun syncWithServer(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        localBooks: List<BookEntity>,
+        deletedBookIds: List<String> = emptyList()
+    ): Result<SyncResultResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(baseUrl.isNotBlank()) { "请先配置服务器地址" }
+            val payload = SyncPayload(
+                books = localBooks.map { it.toSyncDto(gson) },
+                deletedBookIds = deletedBookIds
+            )
+            val req = buildRequest(
+                baseUrl,
+                "/api/sync",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(payload)
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "同步失败")
                 gson.fromJson(bodyStr, SyncResultResponse::class.java)
                     ?: error("同步响应解析失败")
             }
         }
     }
 
-    suspend fun fetchDiscoverBooks(
-        baseUrl: String,
-        token: String,
-        query: String = "",
-        minWords: Long = 0L,
-        tag: String = ""
-    ): Result<List<DiscoverBookItem>> = withContext(Dispatchers.IO) {
-        runCatching {
-            require(baseUrl.isNotBlank()) { "未配置 MCP 服务端" }
-            val q = URLEncoder.encode(query, "UTF-8")
-            val t = URLEncoder.encode(tag, "UTF-8")
-            val endpoint = if (query.isNotBlank()) {
-                "/api/search?q=$q&minWords=$minWords&tag=$t"
-            } else {
-                "/api/discover?minWords=$minWords&tag=$t"
-            }
-            val req = buildRequest(baseUrl, endpoint, token)
-            httpClient.newCall(req).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    error("获取书城数据失败 (HTTP ${resp.code})")
-                }
-                val json = gson.fromJson(bodyStr, JsonObject::class.java)
-                val arr = json.getAsJsonArray("books") ?: return@runCatching emptyList()
-                val type = object : TypeToken<List<DiscoverBookItem>>() {}.type
-                gson.fromJson<List<DiscoverBookItem>>(arr, type) ?: emptyList()
-            }
-        }
-    }
-
     suspend fun fetchRemoteChapters(
         baseUrl: String,
-        token: String,
-        bookId: String,
-        sourceId: String?,
-        bookUrl: String?
+        deviceId: String,
+        deviceToken: String,
+        bookId: String
     ): Result<List<RemoteChapterSummary>> = withContext(Dispatchers.IO) {
         runCatching {
             val encodedId = URLEncoder.encode(bookId, "UTF-8")
-            val params = buildString {
-                append("?sourceId=").append(URLEncoder.encode(sourceId.orEmpty(), "UTF-8"))
-                if (!bookUrl.isNullOrBlank()) {
-                    append("&bookUrl=").append(URLEncoder.encode(bookUrl, "UTF-8"))
-                }
-            }
-            val req = buildRequest(baseUrl, "/api/books/$encodedId/chapters$params", token)
+            val req = buildRequest(baseUrl, "/api/books/$encodedId/chapters", deviceId, deviceToken)
             httpClient.newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("获取目录失败 (HTTP ${resp.code})")
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "获取目录失败")
                 val json = gson.fromJson(bodyStr, JsonObject::class.java)
                 val arr = json.getAsJsonArray("chapters") ?: return@runCatching emptyList()
                 val type = object : TypeToken<List<RemoteChapterSummary>>() {}.type
@@ -245,26 +342,46 @@ class McpApiClient {
         }
     }
 
+    suspend fun fetchRemoteChaptersBatch(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String,
+        from: Int,
+        limit: Int = 50
+    ): Result<List<RemoteChapterContent>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encodedId = URLEncoder.encode(bookId, "UTF-8")
+            val req = buildRequest(
+                baseUrl,
+                "/api/books/$encodedId/chapters/batch?from=$from&limit=$limit",
+                deviceId,
+                deviceToken
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "批量拉取章节失败")
+                val json = gson.fromJson(bodyStr, JsonObject::class.java)
+                val arr = json.getAsJsonArray("chapters") ?: return@runCatching emptyList()
+                val type = object : TypeToken<List<RemoteChapterContent>>() {}.type
+                gson.fromJson<List<RemoteChapterContent>>(arr, type) ?: emptyList()
+            }
+        }
+    }
+
     suspend fun fetchRemoteChapterContent(
         baseUrl: String,
-        token: String,
+        deviceId: String,
+        deviceToken: String,
         bookId: String,
-        chapterIndex: Int,
-        sourceId: String?,
-        chapterUrl: String?
+        chapterIndex: Int
     ): Result<RemoteChapterContent> = withContext(Dispatchers.IO) {
         runCatching {
             val encodedId = URLEncoder.encode(bookId, "UTF-8")
-            val params = buildString {
-                append("?sourceId=").append(URLEncoder.encode(sourceId.orEmpty(), "UTF-8"))
-                if (!chapterUrl.isNullOrBlank()) {
-                    append("&chapterUrl=").append(URLEncoder.encode(chapterUrl, "UTF-8"))
-                }
-            }
-            val req = buildRequest(baseUrl, "/api/books/$encodedId/chapter/$chapterIndex$params", token)
+            val req = buildRequest(baseUrl, "/api/books/$encodedId/chapter/$chapterIndex", deviceId, deviceToken)
             httpClient.newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("拉取正文失败 (HTTP ${resp.code})")
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "拉取正文失败")
                 gson.fromJson(bodyStr, RemoteChapterContent::class.java)
                     ?: error("章节正文解析失败")
             }
@@ -273,13 +390,14 @@ class McpApiClient {
 
     suspend fun pushProgressToMcp(
         baseUrl: String,
-        token: String,
+        deviceId: String,
+        deviceToken: String,
         bookId: String,
         chapterIndex: Int,
         paragraphIndex: Int,
         scrollOffset: Int
     ) = withContext(Dispatchers.IO) {
-        if (baseUrl.isBlank()) return@withContext
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) return@withContext
         runCatching {
             val encodedId = URLEncoder.encode(bookId, "UTF-8")
             val body = gson.toJson(
@@ -290,138 +408,268 @@ class McpApiClient {
                     "lastReadTime" to System.currentTimeMillis()
                 )
             )
-            val req = buildRequest(baseUrl, "/api/books/$encodedId/progress", token, method = "POST", jsonBody = body)
+            val req = buildRequest(
+                baseUrl,
+                "/api/books/$encodedId/progress",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = body
+            )
             httpClient.newCall(req).execute().close()
         }
     }
 
-    // Direct client-side CSS selector book source scraping (for local sources when MCP server isn't connected)
-    suspend fun searchLocalCssSource(
-        source: BookSourceEntity,
-        keyword: String
-    ): List<DiscoverBookItem> = withContext(Dispatchers.IO) {
-        if (source.searchUrl.isBlank() || source.searchListRule.isBlank()) return@withContext emptyList()
+    suspend fun pushAiReviewToMcp(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String,
+        tags: List<String>,
+        summary: String,
+        warnings: String,
+        rating: Float
+    ) = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) return@withContext
         runCatching {
-            val encodedKey = URLEncoder.encode(keyword, "UTF-8")
-            val targetUrl = source.searchUrl
-                .replace("{{key}}", encodedKey)
-                .replace("{key}", encodedKey)
-            val fullUrl = resolveUrl(source.baseUrl, targetUrl)
-            val html = fetchHtml(fullUrl, source.headersJson)
-            val doc = Jsoup.parse(html, fullUrl)
-            doc.select(source.searchListRule).take(20).mapNotNull { el ->
-                val title = extractRule(el, source.searchTitleRule)
-                if (title.isBlank()) return@mapNotNull null
-                val author = extractRule(el, source.searchAuthorRule).ifBlank { "未知作者" }
-                val rawBookUrl = extractRule(el, source.searchBookUrlRule)
-                val bookUrl = if (rawBookUrl.isNotBlank()) resolveUrl(fullUrl, rawBookUrl) else fullUrl
-                val rawCover = extractRule(el, source.searchCoverRule)
-                val cover = if (rawCover.isNotBlank()) resolveUrl(fullUrl, rawCover) else null
-                val intro = extractRule(el, source.searchIntroRule)
-                val wcText = extractRule(el, source.searchWordCountRule)
-                DiscoverBookItem(
-                    id = "src_${source.id}_${abs(bookUrl.hashCode())}",
-                    title = title,
-                    author = author,
-                    coverUrl = cover,
-                    description = intro,
-                    category = source.groupName.ifBlank { "书源搜索" },
-                    wordCount = parseWordCount(wcText),
-                    sourceId = source.id,
-                    sourceName = source.name,
-                    sourceType = BookSourceType.REMOTE_SOURCE.name,
-                    remoteBookUrl = bookUrl
+            val encodedId = URLEncoder.encode(bookId, "UTF-8")
+            val body = gson.toJson(
+                mapOf(
+                    "aiTags" to tags,
+                    "aiReviewSummary" to summary,
+                    "aiWarningNotes" to warnings,
+                    "aiRating" to rating
                 )
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    suspend fun fetchLocalCssChapters(
-        source: BookSourceEntity,
-        bookUrl: String
-    ): List<RemoteChapterSummary> = withContext(Dispatchers.IO) {
-        if (source.tocListRule.isBlank()) return@withContext emptyList()
-        runCatching {
-            val html = fetchHtml(bookUrl, source.headersJson)
-            val doc = Jsoup.parse(html, bookUrl)
-            doc.select(source.tocListRule).mapIndexedNotNull { idx, el ->
-                val title = extractRule(el, source.tocTitleRule.ifBlank { "text" })
-                if (title.isBlank()) return@mapIndexedNotNull null
-                val href = extractRule(el, source.tocUrlRule.ifBlank { "attr:href" })
-                val chapterUrl = if (href.isNotBlank()) resolveUrl(bookUrl, href) else null
-                RemoteChapterSummary(index = idx, title = title, url = chapterUrl)
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    suspend fun fetchLocalCssChapterContent(
-        source: BookSourceEntity,
-        chapterUrl: String
-    ): String? = withContext(Dispatchers.IO) {
-        if (source.contentRule.isBlank()) return@withContext null
-        runCatching {
-            val html = fetchHtml(chapterUrl, source.headersJson)
-            val doc = Jsoup.parse(html, chapterUrl)
-            val node = doc.selectFirst(source.contentRule) ?: return@runCatching null
-            node.select("script, style, ins").remove()
-            node.html()
-                .replace(Regex("(?i)<br\\s*/?>"), "\n")
-                .replace(Regex("(?i)</p>"), "\n")
-                .let { Jsoup.parse(it).wholeText() }
-                .lines()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString("\n")
-        }.getOrNull()
-    }
-
-    private fun fetchHtml(url: String, headersJson: String): String {
-        val builder = Request.Builder()
-            .url(url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
             )
+            val req = buildRequest(
+                baseUrl,
+                "/api/books/$encodedId/ai-review",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = body
+            )
+            httpClient.newCall(req).execute().close()
+        }
+    }
+
+    suspend fun deleteRemoteBook(baseUrl: String, deviceId: String, deviceToken: String, bookId: String) =
+        withContext(Dispatchers.IO) {
+            if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) return@withContext
+            runCatching {
+                val encodedId = URLEncoder.encode(bookId, "UTF-8")
+                val req = buildRequest(baseUrl, "/api/books/$encodedId", deviceId, deviceToken, method = "DELETE")
+                httpClient.newCall(req).execute().close()
+            }
+        }
+
+    suspend fun fetchDownloadTasks(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String
+    ): Result<List<ClientDownloadTaskDto>> = withContext(Dispatchers.IO) {
         runCatching {
-            val mapType = object : TypeToken<Map<String, String>>() {}.type
-            val headers: Map<String, String> = gson.fromJson(headersJson, mapType) ?: emptyMap()
+            require(baseUrl.isNotBlank()) { "未配置服务器地址" }
+            val req = buildRequest(baseUrl, "/api/tasks?status=all", deviceId, deviceToken)
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "获取下载队列失败")
+                val json = gson.fromJson(bodyStr, JsonObject::class.java)
+                val arr = json.getAsJsonArray("tasks") ?: return@runCatching emptyList()
+                val type = object : TypeToken<List<ClientDownloadTaskDto>>() {}.type
+                gson.fromJson<List<ClientDownloadTaskDto>>(arr, type) ?: emptyList()
+            }
+        }
+    }
+
+    suspend fun reportTaskStatus(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        taskId: String,
+        status: String,
+        error: String? = null,
+        bookId: String? = null
+    ) = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) return@withContext
+        runCatching {
+            val encodedId = URLEncoder.encode(taskId, "UTF-8")
+            val map = HashMap<String, Any>()
+            map["status"] = status
+            if (error != null) map["error"] = error
+            if (bookId != null) map["bookId"] = bookId
+            val req = buildRequest(
+                baseUrl,
+                "/api/tasks/$encodedId/status",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(map)
+            )
+            httpClient.newCall(req).execute().close()
+        }
+    }
+
+    suspend fun completeTask(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        taskId: String,
+        book: SyncBookDto,
+        chapters: List<Map<String, String>>? = null
+    ) = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) return@withContext
+        runCatching {
+            val encodedId = URLEncoder.encode(taskId, "UTF-8")
+            val payload = HashMap<String, Any>()
+            payload["book"] = book
+            if (!chapters.isNullOrEmpty()) {
+                payload["chapters"] = chapters
+            }
+            val req = buildRequest(
+                baseUrl,
+                "/api/tasks/$encodedId/complete",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(payload)
+            )
+            httpClient.newCall(req).execute().close()
+        }
+    }
+
+    suspend fun downloadTaskFile(
+        url: String,
+        headers: Map<String, String>,
+        destFile: File
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val builder = Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
+                )
             headers.forEach { (k, v) -> builder.header(k, v) }
-        }
-        httpClient.newCall(builder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            return resp.body?.string().orEmpty()
+
+            downloadClient.newCall(builder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("手机端下载失败 (HTTP ${resp.code})")
+                }
+                val contentLength = resp.body?.contentLength() ?: -1L
+                val maxBytes = 100L * 1024L * 1024L
+                if (contentLength > maxBytes) {
+                    error("下载文件超过 100MB 上限")
+                }
+                val stream = resp.body?.byteStream() ?: error("下载响应体为空")
+                var total = 0L
+                destFile.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) error("下载体积超过 100MB 上限")
+                        out.write(buf, 0, n)
+                    }
+                }
+                if (total <= 0L) error("下载内容为空 (0 bytes)")
+                guessDownloadFileName(resp.header("Content-Disposition"), url)
+            }
         }
     }
 
-    private fun extractRule(element: org.jsoup.nodes.Element, rule: String): String {
-        if (rule.isBlank()) return ""
-        val parts = rule.split("@", limit = 2)
-        val selector = parts[0].trim()
-        val attrPart = parts.getOrNull(1)?.trim().orEmpty()
-
-        val target = when {
-            selector.isEmpty() || selector == "self" || selector == "text" -> element
-            selector.startsWith("attr:") -> element
-            else -> element.selectFirst(selector) ?: return ""
-        }
-        return when {
-            selector.startsWith("attr:") -> target.attr(selector.removePrefix("attr:")).trim()
-            attrPart.equals("href", true) -> target.attr("abs:href").ifBlank { target.attr("href") }.trim()
-            attrPart.equals("src", true) -> target.attr("abs:src").ifBlank { target.attr("src") }.trim()
-            attrPart.isNotEmpty() && !attrPart.equals("text", true) -> target.attr(attrPart).trim()
-            else -> target.text().trim()
+    fun listenEventStreamBlocking(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        onCallCreated: (Call) -> Unit,
+        onConnected: () -> Unit,
+        onRevoked: () -> Unit,
+        onAppUpdate: (String) -> Unit = {},
+        onEvent: (McpLiveEvent) -> Unit
+    ) {
+        val req = buildRequest(
+            baseUrl,
+            "/api/events",
+            deviceId,
+            deviceToken,
+            accept = "text/event-stream"
+        )
+        val call = sseClient.newCall(req)
+        onCallCreated(call)
+        call.execute().use { resp ->
+            if (resp.code == 403) {
+                onRevoked()
+                return
+            }
+            if (!resp.isSuccessful) {
+                error("SSE 连接失败 (HTTP ${resp.code})")
+            }
+            onConnected()
+            val bodyStream = resp.body?.byteStream() ?: return
+            BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)).use { reader ->
+                var currentEvent = "message"
+                val dataBuf = StringBuilder()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.startsWith(":") -> Unit
+                        line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
+                        line.startsWith("data:") -> {
+                            if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                            dataBuf.append(line.removePrefix("data:").trim())
+                        }
+                        line.isEmpty() -> {
+                            if (dataBuf.isNotEmpty()) {
+                                val raw = dataBuf.toString()
+                                dataBuf.setLength(0)
+                                if (currentEvent == "revoked") {
+                                    onRevoked()
+                                    return
+                                }
+                                if (currentEvent == "app_update") {
+                                    onAppUpdate(raw)
+                                    currentEvent = "message"
+                                    continue
+                                }
+                                val parsed = runCatching {
+                                    val obj = gson.fromJson(raw, JsonObject::class.java)
+                                    McpLiveEvent(
+                                        event = currentEvent,
+                                        revision = obj?.get("revision")?.asLong ?: 0L,
+                                        reason = obj?.get("reason")?.asString.orEmpty(),
+                                        bookId = obj?.get("bookId")?.takeIf { !it.isJsonNull }?.asString,
+                                        taskId = obj?.get("taskId")?.takeIf { !it.isJsonNull }?.asString
+                                    )
+                                }.getOrNull()
+                                if (parsed != null) {
+                                    onEvent(parsed)
+                                }
+                                currentEvent = "message"
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    private fun resolveUrl(baseUrl: String, relative: String): String {
-        if (relative.startsWith("http://") || relative.startsWith("https://")) return relative
-        return runCatching { URI(baseUrl).resolve(relative).toString() }.getOrElse { relative }
-    }
-
-    private fun parseWordCount(raw: String): Long {
-        if (raw.isBlank()) return 0L
-        val num = Regex("[0-9]+(\\.[0-9]+)?").find(raw)?.value?.toDoubleOrNull() ?: return 0L
-        return if (raw.contains("万")) (num * 10_000).toLong() else num.toLong()
+    private fun guessDownloadFileName(contentDisposition: String?, url: String): String {
+        if (!contentDisposition.isNullOrBlank()) {
+            val utf8 = Regex("filename\\*=UTF-8''([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
+                .find(contentDisposition)?.groupValues?.getOrNull(1)
+            if (!utf8.isNullOrBlank()) {
+                return runCatching { URLDecoder.decode(utf8.trim('"', '\''), "UTF-8") }.getOrDefault(utf8)
+            }
+            val plain = Regex("filename=\"?([^\";\\r\\n]+)\"?", RegexOption.IGNORE_CASE)
+                .find(contentDisposition)?.groupValues?.getOrNull(1)
+            if (!plain.isNullOrBlank()) return plain.trim()
+        }
+        val pathPart = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+        return runCatching { URLDecoder.decode(pathPart, "UTF-8") }
+            .getOrDefault(pathPart)
+            .ifBlank { "ai_download.txt" }
     }
 }
 
@@ -446,6 +694,7 @@ fun BookEntity.toSyncDto(gson: Gson): SyncBookDto {
         currentParagraphIndex = currentParagraphIndex,
         scrollOffset = scrollOffset,
         lastReadTime = lastReadTime,
+        updatedAt = lastReadTime,
         aiTags = tags,
         aiReviewSummary = aiReviewSummary,
         aiWarningNotes = aiWarningNotes,
@@ -461,63 +710,4 @@ fun parseAiTags(aiTagsJson: String, gson: Gson = Gson()): List<String> {
         val type = object : TypeToken<List<String>>() {}.type
         gson.fromJson<List<String>>(aiTagsJson, type) ?: emptyList()
     }.getOrDefault(emptyList())
-}
-
-fun parseBookSourcesJson(jsonStr: String, gson: Gson = Gson()): List<BookSourceEntity> {
-    val trimmed = jsonStr.trim()
-    if (trimmed.isEmpty()) return emptyList()
-    val result = mutableListOf<BookSourceEntity>()
-    val elements = if (trimmed.startsWith("[")) {
-        gson.fromJson(trimmed, com.google.gson.JsonArray::class.java).toList()
-    } else {
-        listOf(gson.fromJson(trimmed, JsonObject::class.java))
-    }
-    for (el in elements) {
-        if (!el.isJsonObject) continue
-        val obj = el.asJsonObject
-        // Support both native format and Legado-compatible basic JSON fields
-        val baseUrl = obj.str("baseUrl", "bookSourceUrl")
-        val name = obj.str("name", "bookSourceName")
-        if (name.isBlank() || baseUrl.isBlank()) continue
-
-        val ruleSearch = obj.getAsJsonObject("ruleSearch")
-        val ruleToc = obj.getAsJsonObject("ruleToc")
-        val ruleContent = obj.getAsJsonObject("ruleContent")
-
-        val id = obj.str("id").ifBlank { "src_${abs((name + baseUrl).hashCode())}" }
-        result.add(
-            BookSourceEntity(
-                id = id,
-                name = name,
-                groupName = obj.str("groupName", "bookSourceGroup").ifBlank { "导入书源" },
-                baseUrl = baseUrl,
-                enabled = obj.get("enabled")?.asBoolean ?: true,
-                searchUrl = obj.str("searchUrl"),
-                searchListRule = obj.str("searchListRule").ifBlank { ruleSearch?.str("bookList").orEmpty() },
-                searchTitleRule = obj.str("searchTitleRule").ifBlank { ruleSearch?.str("name").orEmpty() },
-                searchAuthorRule = obj.str("searchAuthorRule").ifBlank { ruleSearch?.str("author").orEmpty() },
-                searchBookUrlRule = obj.str("searchBookUrlRule").ifBlank { ruleSearch?.str("bookUrl").orEmpty() },
-                searchCoverRule = obj.str("searchCoverRule").ifBlank { ruleSearch?.str("coverUrl").orEmpty() },
-                searchIntroRule = obj.str("searchIntroRule").ifBlank { ruleSearch?.str("intro").orEmpty() },
-                searchWordCountRule = obj.str("searchWordCountRule").ifBlank { ruleSearch?.str("wordCount").orEmpty() },
-                tocListRule = obj.str("tocListRule").ifBlank { ruleToc?.str("chapterList").orEmpty() },
-                tocTitleRule = obj.str("tocTitleRule").ifBlank { ruleToc?.str("chapterName").orEmpty() },
-                tocUrlRule = obj.str("tocUrlRule").ifBlank { ruleToc?.str("chapterUrl").orEmpty() },
-                contentRule = obj.str("contentRule").ifBlank { ruleContent?.str("content").orEmpty() },
-                headersJson = obj.str("headersJson", "header").ifBlank { "{}" },
-                weight = obj.get("weight")?.asInt ?: 0
-            )
-        )
-    }
-    return result
-}
-
-private fun JsonObject.str(vararg keys: String): String {
-    for (k in keys) {
-        val v = get(k)
-        if (v != null && !v.isJsonNull) {
-            return runCatching { v.asString }.getOrDefault("")
-        }
-    }
-    return ""
 }

@@ -1,54 +1,151 @@
+import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
+import { Readable } from "node:stream";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { JsonStore } from "./store.js";
 import { LocalLibraryScanner } from "./scanner.js";
+import { CloudStorageManager } from "./cloudStorage.js";
+import { AppUpdateManager } from "./appUpdate.js";
 import { createAudiobookMcpServer } from "./mcpTools.js";
-import {
-  fetchSourceChapterContent,
-  fetchSourceChapters,
-  searchBookSource,
-} from "./sourceEngine.js";
-import { BookRecord, BookSourceRecord, DiscoverBookItem } from "./types.js";
+import { pushBookText } from "./downloader.js";
+import { BookRecord, ClientDownloadTaskStatus, DeviceApprovalStatus } from "./types.js";
 
 const PORT = Number(process.env.PORT ?? 3456);
 const AUTH_TOKEN = (process.env.MCP_AUTH_TOKEN ?? "").trim();
 const BOOKS_DIR = path.resolve(process.env.BOOKS_DIR ?? "./books");
 const DATA_DIR = path.resolve(process.env.DATA_DIR ?? "./data");
 const CHAPTER_REGEX = process.env.TXT_CHAPTER_REGEX;
+const GDRIVE_RCLONE_REMOTE = (process.env.GDRIVE_RCLONE_REMOTE ?? "").trim();
+const LOCAL_CACHE_MAX_MB = Number(process.env.LOCAL_CACHE_MAX_MB ?? 200);
+const ADMIN_SOCKET_PATH = path.resolve(process.env.ADMIN_SOCKET_PATH ?? path.join(DATA_DIR, "admin.sock"));
+const GITHUB_UPDATE_REPO = (process.env.GITHUB_UPDATE_REPO ?? "xswlss/tts-").trim();
+const GITHUB_TOKEN = (process.env.GITHUB_TOKEN ?? "").trim();
 
 const store = new JsonStore(DATA_DIR);
 const scanner = new LocalLibraryScanner(BOOKS_DIR, CHAPTER_REGEX);
+const cloudStorage = new CloudStorageManager(BOOKS_DIR, GDRIVE_RCLONE_REMOTE, LOCAL_CACHE_MAX_MB);
+const appUpdate = new AppUpdateManager(GITHUB_UPDATE_REPO, GITHUB_TOKEN);
 scanner.scanDirectory(store);
+appUpdate.startBackgroundWatcher();
 
 const app = express();
+app.set("trust proxy", true);
 app.use(cors());
-app.use(express.json({ limit: "20mb" }));
+app.use(express.json({ limit: "50mb" }));
 
-// Bearer Token Authentication Middleware
-function authMiddleware(req: Request, res: Response, next: NextFunction): void {
+// Track active SSE responses per approved deviceId so revocation kills streams immediately
+const activeSseByDevice = new Map<string, Set<Response>>();
+
+store.onDeviceRevoked((deviceId) => {
+  const streams = activeSseByDevice.get(deviceId);
+  if (!streams) return;
+  for (const res of streams) {
+    try {
+      res.write(`event: revoked\ndata: ${JSON.stringify({ reason: "device_revoked" })}\n\n`);
+      res.end();
+    } catch {
+      // ignore
+    }
+  }
+  activeSseByDevice.delete(deviceId);
+});
+
+function extractClientIp(req: Request): string {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) {
+    return fwd.split(",")[0].trim();
+  }
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+function extractBearerOrQueryToken(req: Request): string {
+  const authHeader = req.headers.authorization ?? "";
+  if (authHeader.startsWith("Bearer ")) {
+    return authHeader.slice(7).trim();
+  }
+  return typeof req.query.token === "string" ? req.query.token.trim() : "";
+}
+
+function extractDeviceId(req: Request): string {
+  const hdr = req.headers["x-device-id"];
+  if (typeof hdr === "string" && hdr.trim()) return hdr.trim();
+  return typeof req.query.deviceId === "string" ? req.query.deviceId.trim() : "";
+}
+
+// ==================== Auth Middlewares ====================
+// 1. External AI MCP Auth (MCP_AUTH_TOKEN via Bearer / query / path /mcp/<TOKEN>)
+function mcpAuthMiddleware(req: Request, res: Response, next: NextFunction): void {
   if (!AUTH_TOKEN) {
     next();
     return;
   }
-  const authHeader = req.headers.authorization ?? "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const headerOrQuery = extractBearerOrQueryToken(req);
+  const pathMatch = req.path.match(/^\/mcp\/([^/]+)\/?$/);
+  const pathToken = pathMatch ? decodeURIComponent(pathMatch[1]).trim() : "";
+  const token = headerOrQuery || pathToken;
   if (token !== AUTH_TOKEN) {
-    res.status(401).json({ ok: false, error: "Unauthorized: invalid Bearer token" });
+    res.status(401).json({ ok: false, error: "Unauthorized: invalid MCP token" });
     return;
   }
   next();
 }
 
-app.use(authMiddleware);
+// 2. Strict Mobile Device Gate (ONLY server-approved devices can access /api/* cloud book features)
+function deviceAuthMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const deviceId = extractDeviceId(req);
+  const token = extractBearerOrQueryToken(req);
+  const ip = extractClientIp(req);
 
-// ==================== Streamable HTTP MCP Endpoint ====================
-app.post("/mcp", async (req: Request, res: Response) => {
+  if (!deviceId || !token) {
+    res.status(403).json({
+      ok: false,
+      code: "DEVICE_NOT_APPROVED",
+      deviceStatus: "unregistered",
+      error: "当前设备尚未获服务器管理员同意，仅可使用本地功能",
+    });
+    return;
+  }
+
+  const check = store.verifyApprovedDevice(deviceId, token, ip);
+  if (!check.ok) {
+    res.status(403).json({
+      ok: false,
+      code: "DEVICE_NOT_APPROVED",
+      deviceStatus: check.status,
+      error:
+        check.status === "pending"
+          ? "接入申请等待服务器管理员审批，审批前仅可使用本地功能"
+          : "当前设备未获授权或已被吊销云端权限，仅可使用本地功能",
+    });
+    return;
+  }
+
+  (req as any).approvedDeviceId = deviceId;
+  next();
+}
+
+// 3. Health Auth (allows either approved mobile device OR MCP_AUTH_TOKEN for server monitoring)
+function healthAuthMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerOrQueryToken(req);
+  if (AUTH_TOKEN && token === AUTH_TOKEN) {
+    next();
+    return;
+  }
+  deviceAuthMiddleware(req, res, next);
+}
+
+// ==================== Streamable HTTP MCP Endpoint (External AI) ====================
+async function handleMcpPost(req: Request, res: Response): Promise<void> {
   try {
-    const server = createAudiobookMcpServer(store, scanner);
+    const rpcMethod = typeof req.body?.method === "string" ? req.body.method : "unknown";
+    const toolName = typeof req.body?.params?.name === "string" ? ` (${req.body.params.name})` : "";
+    console.log(`[MCP] POST /mcp -> ${rpcMethod}${toolName}`);
+    const server = createAudiobookMcpServer(store, scanner, cloudStorage);
     const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined, // Stateless Streamable HTTP for reliable mobile & Cursor/Claude connections
+      sessionIdGenerator: undefined,
     });
     res.on("close", () => {
       transport.close().catch(() => {});
@@ -62,205 +159,304 @@ app.post("/mcp", async (req: Request, res: Response) => {
       res.status(500).json({ error: err?.message ?? "Internal MCP error" });
     }
   }
-});
+}
 
-app.get("/mcp", (_req: Request, res: Response) => {
+function handleMcpGet(_req: Request, res: Response): void {
   res.status(200).json({
     ok: true,
     protocol: "MCP Streamable HTTP",
+    version: "2.1.0",
+    mode: "ai-driven-cloud-bookshelf",
     endpoint: "/mcp",
-    hint: "Send JSON-RPC POST requests to /mcp with Authorization: Bearer <TOKEN>",
+    hint: "Send JSON-RPC POST requests to /mcp with Authorization: Bearer <TOKEN> or to /mcp/<TOKEN>",
+  });
+}
+
+app.post(["/mcp", "/mcp/:token"], mcpAuthMiddleware, handleMcpPost);
+app.get(["/mcp", "/mcp/:token"], mcpAuthMiddleware, handleMcpGet);
+app.delete(["/mcp", "/mcp/:token"], mcpAuthMiddleware, (_req: Request, res: Response) => {
+  res.status(204).end();
+});
+
+// ==================== Public Static Info Pages (for Google OAuth Branding) ====================
+app.get("/", (_req: Request, res: Response) => {
+  res
+    .status(200)
+    .type("text/html; charset=utf-8")
+    .send(
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>AI 自由听书 - Personal Cloud Reader</title></head><body style="font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px;"><h1>AI 自由听书</h1><p>个人自托管小说阅读与听书同步服务（仅限管理员授权设备访问）。</p><p><a href="/privacy">隐私权政策 / Privacy Policy</a></p></body></html>`
+    );
+});
+
+app.get("/privacy", (_req: Request, res: Response) => {
+  res
+    .status(200)
+    .type("text/html; charset=utf-8")
+    .send(
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Privacy Policy - AI 自由听书</title></head><body style="font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px;"><h1>Privacy Policy / 隐私权政策</h1><p>本服务为个人自建私有应用，仅用于将用户本人的小说文档备份至其个人 Google Drive，并在管理员明确批准的个人设备间同步阅读进度。不会向任何第三方出售、共享或公开用户数据。</p></body></html>`
+    );
+});
+
+// ==================== Public App Update Check & Accelerated APK Proxy ====================
+app.get("/api/app/latest", async (req: Request, res: Response) => {
+  try {
+    const force = String(req.query.refresh ?? "") === "1";
+    const release = await appUpdate.fetchLatestRelease(force);
+    if (!release) {
+      res.json({ ok: true, hasRelease: false, release: null });
+      return;
+    }
+    res.json({ ok: true, hasRelease: true, release });
+  } catch (err: any) {
+    res.status(502).json({ ok: false, error: err?.message ?? "检查最新版本失败" });
+  }
+});
+
+app.get("/api/app/download", async (_req: Request, res: Response) => {
+  try {
+    const release = await appUpdate.fetchLatestRelease(false);
+    if (!release || !release.apkUrl) {
+      res.status(404).json({ ok: false, error: "当前 Release 暂无可下载的 APK 文件" });
+      return;
+    }
+    const upstream = await fetch(release.apkUrl, {
+      redirect: "follow",
+      headers: { "User-Agent": "ai-free-audiobook-mcp-server/2.1" },
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!upstream.ok || !upstream.body) {
+      res.status(502).json({ ok: false, error: `拉取 GitHub APK 失败 (HTTP ${upstream.status})` });
+      return;
+    }
+    res.setHeader("Content-Type", "application/vnd.android.package-archive");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${release.apkName || `ai-free-audiobook-${release.tagName}.apk`}"`
+    );
+    const len = upstream.headers.get("content-length");
+    if (len) res.setHeader("Content-Length", len);
+    Readable.fromWeb(upstream.body as any).pipe(res);
+  } catch (err: any) {
+    if (!res.headersSent) {
+      res.status(502).json({ ok: false, error: err?.message ?? "代理下载 APK 失败" });
+    }
+  }
+});
+
+// ==================== Public Device Pairing Endpoints (No Cloud Data Exposed) ====================
+app.post("/api/devices/request", (req: Request, res: Response) => {
+  const deviceId = String(req.body?.deviceId ?? "").trim();
+  const claimSecret = String(req.body?.claimSecret ?? "").trim();
+  const deviceName = String(req.body?.deviceName ?? "").trim();
+  const model = String(req.body?.model ?? "").trim();
+  const appVersion = String(req.body?.appVersion ?? "").trim();
+
+  if (deviceId.length < 8 || claimSecret.length < 16) {
+    res.status(400).json({ ok: false, error: "Invalid deviceId or claimSecret" });
+    return;
+  }
+
+  const result = store.requestDeviceAccess({
+    deviceId,
+    deviceName,
+    model,
+    appVersion,
+    claimSecret,
+    ip: extractClientIp(req),
+  });
+
+  res.json({
+    ok: true,
+    status: result.status,
+    pairingCode: result.pairingCode,
+    message:
+      result.status === "approved"
+        ? "该设备已获授权"
+        : `已提交接入申请（核对码 ${result.pairingCode}），请等待服务器管理员在终端同意`,
   });
 });
 
-// ==================== Android Client REST Sync & Book Source API ====================
-app.get("/api/health", (_req: Request, res: Response) => {
-  const localBooks = store.getAllBooks().filter((b) => b.sourceType === "REMOTE_LOCAL");
+app.post("/api/devices/status", (req: Request, res: Response) => {
+  const deviceId = String(req.body?.deviceId ?? "").trim();
+  const claimSecret = String(req.body?.claimSecret ?? "").trim();
+  if (!deviceId || !claimSecret) {
+    res.status(400).json({ ok: false, error: "Missing deviceId or claimSecret" });
+    return;
+  }
+  const result = store.checkDeviceStatus(deviceId, claimSecret);
+  res.json({
+    ok: true,
+    status: result.status,
+    pairingCode: result.pairingCode ?? "",
+    deviceToken: result.deviceToken ?? null,
+  });
+});
+
+// ==================== Health Endpoint ====================
+app.get("/api/health", healthAuthMiddleware, async (_req: Request, res: Response) => {
+  const allBooks = store.getAllBooks();
+  const storage = await cloudStorage.getStats(store);
   res.json({
     ok: true,
     serverName: "ai-free-audiobook-mcp-server",
-    version: "1.0.0",
-    localBooksCount: localBooks.length,
-    sourcesCount: store.getAllSources().length,
+    version: "2.1.0",
+    localBooksCount: allBooks.length,
+    pendingTasksCount: store.getPendingDownloadTasks().length,
+    revision: store.getRevision(),
     mcpEndpoint: "/mcp",
+    storage,
   });
 });
 
-app.post("/api/scan", (_req: Request, res: Response) => {
+// ==================== Protected Mobile Cloud Endpoints (Approved Devices Only) ====================
+app.get("/api/events", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const deviceId = String((req as any).approvedDeviceId ?? "");
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+
+  let set = activeSseByDevice.get(deviceId);
+  if (!set) {
+    set = new Set();
+    activeSseByDevice.set(deviceId, set);
+  }
+  set.add(res);
+
+  const sendEvent = (event: string, data: unknown) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  sendEvent("connected", {
+    revision: store.getRevision(),
+    booksCount: store.getAllBooks().length,
+    pendingTasksCount: store.getPendingDownloadTasks().length,
+  });
+
+  const unsubscribe = store.onChange((evt) => {
+    if (evt.reason.startsWith("device_")) return;
+    sendEvent("update", evt);
+  });
+
+  const unsubscribeAppUpdate = appUpdate.onUpdateAvailable((release) => {
+    sendEvent("app_update", release);
+  });
+
+  const heartbeat = setInterval(() => {
+    res.write(": ping\n\n");
+  }, 25_000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+    unsubscribeAppUpdate();
+    activeSseByDevice.get(deviceId)?.delete(res);
+  });
+});
+
+app.post("/api/scan", deviceAuthMiddleware, (_req: Request, res: Response) => {
   const scanned = scanner.scanDirectory(store);
   res.json({
     ok: true,
     localBooksCount: scanned.length,
+    revision: store.getRevision(),
   });
 });
 
-app.post("/api/sync", (req: Request, res: Response) => {
+app.post("/api/sync", deviceAuthMiddleware, async (req: Request, res: Response) => {
   const incomingBooks = (req.body?.books ?? []) as BookRecord[];
-  const incomingSources = (req.body?.sources ?? []) as BookSourceRecord[];
+  const incomingDeleted = (req.body?.deletedBookIds ?? []) as string[];
+
+  for (const deletedId of incomingDeleted) {
+    if (typeof deletedId === "string" && deletedId.trim()) {
+      const existing = store.getBook(deletedId.trim());
+      if (existing) await cloudStorage.deleteCloudFiles(existing);
+      store.deleteBook(deletedId.trim(), { deleteLocalFiles: true, emitReason: "book_deleted" });
+    }
+  }
 
   for (const book of incomingBooks) {
     if (book?.id && book?.title) {
       store.upsertBook(book);
     }
   }
-  for (const src of incomingSources) {
-    if (src?.id && src?.name && src?.baseUrl) {
-      store.upsertSource(src);
-    }
-  }
 
   const mergedBooks = store.getAllBooks();
-  const mergedSources = store.getAllSources();
+  const pendingTasks = store.getPendingDownloadTasks();
+  const deletedBookIds = Object.keys(store.getDeletedBookIds());
+
   res.json({
     ok: true,
+    revision: store.getRevision(),
     syncedBooks: mergedBooks.length,
-    syncedSources: mergedSources.length,
     books: mergedBooks,
-    sources: mergedSources,
+    deletedBookIds,
+    pendingTasks,
   });
 });
 
-app.get("/api/discover", (req: Request, res: Response) => {
-  const minWords = Number(req.query.minWords ?? 0) || 0;
-  const tag = String(req.query.tag ?? "").trim().toLowerCase();
-
-  const books: DiscoverBookItem[] = store
-    .getAllBooks()
-    .filter((b) => {
-      if (b.totalWordCount < minWords) return false;
-      if (!tag) return true;
-      return (
-        b.category.toLowerCase().includes(tag) ||
-        b.aiTags.some((t) => t.toLowerCase().includes(tag))
-      );
-    })
-    .map((b) => ({
-      id: b.id,
-      title: b.title,
-      author: b.author,
-      coverUrl: b.coverUrl,
-      description: b.description,
-      category: b.category,
-      wordCount: b.totalWordCount,
-      sourceId: b.sourceId ?? "mcp_local",
-      sourceName: b.sourceType === "REMOTE_LOCAL" ? "服务端书库" : "同步书架",
-      sourceType: b.sourceType,
-      remoteBookUrl: b.remoteBookUrl,
-      aiTags: b.aiTags,
-      aiReviewSummary: b.aiReviewSummary,
-      aiWarningNotes: b.aiWarningNotes,
-      aiRating: b.aiRating,
-    }));
-
-  res.json({ ok: true, books });
-});
-
-app.get("/api/search", async (req: Request, res: Response) => {
-  const query = String(req.query.q ?? "").trim();
-  const minWords = Number(req.query.minWords ?? 0) || 0;
-  const tag = String(req.query.tag ?? "").trim().toLowerCase();
-  const qLower = query.toLowerCase();
-
-  const localItems: DiscoverBookItem[] = store
-    .getAllBooks()
-    .filter(
-      (b) =>
-        b.totalWordCount >= minWords &&
-        (b.title.toLowerCase().includes(qLower) ||
-          b.author.toLowerCase().includes(qLower) ||
-          b.aiTags.some((t) => t.toLowerCase().includes(qLower))) &&
-        (!tag ||
-          b.category.toLowerCase().includes(tag) ||
-          b.aiTags.some((t) => t.toLowerCase().includes(tag)))
-    )
-    .map((b) => ({
-      id: b.id,
-      title: b.title,
-      author: b.author,
-      coverUrl: b.coverUrl,
-      description: b.description,
-      category: b.category,
-      wordCount: b.totalWordCount,
-      sourceId: b.sourceId ?? "mcp_local",
-      sourceName: "服务端书库",
-      sourceType: b.sourceType,
-      remoteBookUrl: b.remoteBookUrl,
-      aiTags: b.aiTags,
-      aiReviewSummary: b.aiReviewSummary,
-      aiWarningNotes: b.aiWarningNotes,
-      aiRating: b.aiRating,
-    }));
-
-  const enabledSources = store.getEnabledSources();
-  const onlineItems = query
-    ? (await Promise.all(enabledSources.map((src) => searchBookSource(src, query))))
-        .flat()
-        .filter(
-          (item) =>
-            item.wordCount >= minWords &&
-            (!tag || item.category.toLowerCase().includes(tag))
-        )
-    : [];
-
-  res.json({ ok: true, books: [...localItems, ...onlineItems] });
-});
-
-app.get("/api/books/:id/chapters", async (req: Request, res: Response) => {
+app.get("/api/books/:id/chapters", deviceAuthMiddleware, async (req: Request, res: Response) => {
   try {
     const bookId = decodeURIComponent(String(req.params.id));
-    const sourceId = String(req.query.sourceId ?? "");
-    const bookUrl = String(req.query.bookUrl ?? "");
     const book = store.getBook(bookId);
-
-    if (book?.localFilePath) {
-      res.json({ ok: true, chapters: scanner.getLocalChapters(book) });
+    if (!book) {
+      res.status(404).json({ ok: false, error: "Book not found" });
       return;
     }
-
-    const src = store.getSource(sourceId || book?.sourceId || "");
-    const url = bookUrl || book?.remoteBookUrl || "";
-    if (!src || !url) {
-      res.status(404).json({ ok: false, error: "Book chapters not found" });
-      return;
-    }
-    const chapters = await fetchSourceChapters(src, url);
-    res.json({ ok: true, chapters });
+    await cloudStorage.ensureBookLocal(book, store);
+    res.json({ ok: true, chapters: scanner.getLocalChapters(book) });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message ?? "Failed to load chapters" });
   }
 });
 
-app.get("/api/books/:id/chapter/:index", async (req: Request, res: Response) => {
+app.get("/api/books/:id/chapters/batch", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = decodeURIComponent(String(req.params.id));
+    const from = Number(req.query.from ?? 0) || 0;
+    const limit = Number(req.query.limit ?? 50) || 50;
+    const book = store.getBook(bookId);
+    if (!book) {
+      res.status(404).json({ ok: false, error: "Book not found" });
+      return;
+    }
+    await cloudStorage.ensureBookLocal(book, store);
+    const chapters = scanner.getLocalChaptersBatch(book, from, limit);
+    res.json({
+      ok: true,
+      bookId,
+      from,
+      totalChapters: book.totalChapters,
+      chapters,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message ?? "Failed to load chapters batch" });
+  }
+});
+
+app.get("/api/books/:id/chapter/:index", deviceAuthMiddleware, async (req: Request, res: Response) => {
   try {
     const bookId = decodeURIComponent(String(req.params.id));
     const chapterIndex = Number(req.params.index) || 0;
-    const sourceId = String(req.query.sourceId ?? "");
-    const chapterUrl = String(req.query.chapterUrl ?? "");
     const book = store.getBook(bookId);
-
-    if (book?.localFilePath) {
-      const ch = scanner.getLocalChapterContent(book, chapterIndex);
-      if (!ch) {
-        res.status(404).json({ ok: false, error: "Chapter not found" });
-        return;
-      }
-      res.json(ch);
+    if (!book) {
+      res.status(404).json({ ok: false, error: "Book not found" });
       return;
     }
-
-    const src = store.getSource(sourceId || book?.sourceId || "");
-    if (!src || !chapterUrl) {
-      res.status(404).json({ ok: false, error: "Missing source or chapterUrl" });
+    await cloudStorage.ensureBookLocal(book, store);
+    const ch = scanner.getLocalChapterContent(book, chapterIndex);
+    if (!ch) {
+      res.status(404).json({ ok: false, error: "Chapter not found" });
       return;
     }
-    const ch = await fetchSourceChapterContent(src, chapterUrl, chapterIndex);
     res.json(ch);
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message ?? "Failed to load chapter content" });
   }
 });
 
-app.post("/api/books/:id/progress", (req: Request, res: Response) => {
+app.post("/api/books/:id/progress", deviceAuthMiddleware, (req: Request, res: Response) => {
   const bookId = decodeURIComponent(String(req.params.id));
   const chapterIndex = Number(req.body?.chapterIndex ?? 0) || 0;
   const paragraphIndex = Number(req.body?.paragraphIndex ?? 0) || 0;
@@ -270,7 +466,7 @@ app.post("/api/books/:id/progress", (req: Request, res: Response) => {
   res.json({ ok: Boolean(updated) });
 });
 
-app.post("/api/books/:id/ai-review", (req: Request, res: Response) => {
+app.post("/api/books/:id/ai-review", deviceAuthMiddleware, (req: Request, res: Response) => {
   const bookId = decodeURIComponent(String(req.params.id));
   const updated = store.updateAiReview(bookId, {
     aiTags: Array.isArray(req.body?.aiTags) ? req.body.aiTags : [],
@@ -285,18 +481,218 @@ app.post("/api/books/:id/ai-review", (req: Request, res: Response) => {
   res.json({ ok: true, book: updated });
 });
 
-app.get("/api/sources", (_req: Request, res: Response) => {
-  res.json({ ok: true, sources: store.getAllSources() });
+app.delete("/api/books/:id", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  const bookId = decodeURIComponent(String(req.params.id));
+  const existing = store.getBook(bookId);
+  if (existing?.localFilePath) scanner.invalidateCache(existing.localFilePath);
+  if (existing?.chaptersJsonPath) scanner.invalidateCache(existing.chaptersJsonPath);
+  if (existing) await cloudStorage.deleteCloudFiles(existing);
+  store.deleteBook(bookId, { deleteLocalFiles: true, emitReason: "book_deleted" });
+  res.json({ ok: true, deletedBookId: bookId, revision: store.getRevision() });
 });
 
-app.post("/api/sources/import", (req: Request, res: Response) => {
-  const imported = store.importSourcesJson(req.body);
-  res.json({ ok: true, importedCount: imported.length, sources: imported });
+// ==================== Client Download Task Callback API (Approved Devices Only) ====================
+app.get("/api/tasks", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const status = String(req.query.status ?? "all") as ClientDownloadTaskStatus | "all";
+  res.json({ ok: true, tasks: store.getAllDownloadTasks(status) });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`[AI 自由听书 MCP Server] Listening on http://0.0.0.0:${PORT}`);
-  console.log(`  - Streamable HTTP MCP Endpoint: http://localhost:${PORT}/mcp`);
-  console.log(`  - Local Books Directory: ${BOOKS_DIR}`);
-  console.log(`  - Auth Token Protection: ${AUTH_TOKEN ? "ENABLED" : "DISABLED (set MCP_AUTH_TOKEN to secure)"}`);
+app.post("/api/tasks/:taskId/status", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const taskId = decodeURIComponent(String(req.params.taskId));
+  const status = req.body?.status as ClientDownloadTaskStatus | undefined;
+  const error = typeof req.body?.error === "string" ? req.body.error : undefined;
+  const bookId = typeof req.body?.bookId === "string" ? req.body.bookId : undefined;
+  const updated = store.updateDownloadTask(taskId, { status, error, bookId });
+  if (!updated) {
+    res.status(404).json({ ok: false, error: "Task not found" });
+    return;
+  }
+  res.json({ ok: true, task: updated });
+});
+
+app.post("/api/tasks/:taskId/complete", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const taskId = decodeURIComponent(String(req.params.taskId));
+    const task = store.getDownloadTask(taskId);
+    if (!task) {
+      res.status(404).json({ ok: false, error: "Task not found" });
+      return;
+    }
+
+    const incomingBook = req.body?.book as BookRecord | undefined;
+    const incomingChapters = req.body?.chapters as Array<{ title: string; content: string }> | undefined;
+
+    let finalBookId = incomingBook?.id ?? task.bookId;
+
+    if (incomingChapters && incomingChapters.length > 0) {
+      const { book } = await pushBookText(
+        store,
+        scanner,
+        {
+          bookId: finalBookId,
+          mode: "replace",
+          title: incomingBook?.title || task.title,
+          author: incomingBook?.author || task.author,
+          description: incomingBook?.description || task.description,
+          category: incomingBook?.category || task.category,
+          coverUrl: incomingBook?.coverUrl ?? task.coverUrl,
+          chapters: incomingChapters,
+          aiTags: task.aiTags,
+          aiReviewSummary: task.aiReviewSummary,
+          aiWarningNotes: task.aiWarningNotes,
+          aiRating: task.aiRating,
+        },
+        cloudStorage
+      );
+      finalBookId = book.id;
+    } else if (incomingBook?.id && incomingBook?.title) {
+      store.upsertBook(incomingBook, { allowResurrect: true, emitReason: "book_added" });
+      finalBookId = incomingBook.id;
+    }
+
+    const updated = store.updateDownloadTask(taskId, {
+      status: "completed",
+      bookId: finalBookId,
+      error: "",
+    });
+    res.json({ ok: true, task: updated, bookId: finalBookId });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message ?? "Failed to complete task" });
+  }
+});
+
+// ==================== Local-Only Admin Unix Domain Socket (SSH CLI Only, Zero Network Exposure) ====================
+const adminApp = express();
+adminApp.use(express.json());
+
+adminApp.get("/devices", (req: Request, res: Response) => {
+  const status = String(req.query.status ?? "all") as DeviceApprovalStatus | "all";
+  const devices = store.listDevices(status).map((d) => ({
+    deviceId: d.deviceId,
+    deviceName: d.deviceName,
+    model: d.model,
+    appVersion: d.appVersion,
+    status: d.status,
+    pairingCode: d.pairingCode,
+    lastIp: d.lastIp,
+    requestedAt: d.requestedAt,
+    approvedAt: d.approvedAt,
+    revokedAt: d.revokedAt,
+    lastSeenAt: d.lastSeenAt,
+  }));
+  res.json({ ok: true, devices });
+});
+
+adminApp.post("/devices/approve", (req: Request, res: Response) => {
+  const id = String(req.body?.id ?? "").trim();
+  const dev = store.approveDevice(id);
+  if (!dev) {
+    res.status(404).json({ ok: false, error: `未找到设备或核对码: ${id}` });
+    return;
+  }
+  res.json({
+    ok: true,
+    device: {
+      deviceId: dev.deviceId,
+      deviceName: dev.deviceName,
+      model: dev.model,
+      status: dev.status,
+      pairingCode: dev.pairingCode,
+    },
+  });
+});
+
+adminApp.post("/devices/reject", (req: Request, res: Response) => {
+  const id = String(req.body?.id ?? "").trim();
+  const dev = store.rejectDevice(id);
+  if (!dev) {
+    res.status(404).json({ ok: false, error: `未找到设备或核对码: ${id}` });
+    return;
+  }
+  res.json({ ok: true, device: { deviceId: dev.deviceId, deviceName: dev.deviceName, status: dev.status } });
+});
+
+adminApp.post("/devices/revoke", (req: Request, res: Response) => {
+  const id = String(req.body?.id ?? "").trim();
+  const dev = store.revokeDevice(id);
+  if (!dev) {
+    res.status(404).json({ ok: false, error: `未找到设备或核对码: ${id}` });
+    return;
+  }
+  res.json({ ok: true, device: { deviceId: dev.deviceId, deviceName: dev.deviceName, status: dev.status } });
+});
+
+adminApp.get("/storage", async (_req: Request, res: Response) => {
+  res.json({ ok: true, storage: await cloudStorage.getStats(store) });
+});
+
+adminApp.post("/storage/migrate", async (_req: Request, res: Response) => {
+  try {
+    const result = await cloudStorage.migrateAllLocalToCloud(store);
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+adminApp.post("/storage/prune", (_req: Request, res: Response) => {
+  const result = cloudStorage.pruneLocalCache(store);
+  res.json({ ok: true, ...result });
+});
+
+adminApp.get("/update/latest", async (_req: Request, res: Response) => {
+  try {
+    const release = await appUpdate.fetchLatestRelease(true);
+    res.json({ ok: true, release });
+  } catch (err: any) {
+    res.status(502).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+adminApp.post("/update/push", async (req: Request, res: Response) => {
+  try {
+    const notes = typeof req.body?.notes === "string" ? req.body.notes : undefined;
+    const release = await appUpdate.pushUpdateNow(notes);
+    res.json({ ok: true, release, onlineDevices: activeSseByDevice.size });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+function startLocalAdminSocket(): void {
+  fs.mkdirSync(path.dirname(ADMIN_SOCKET_PATH), { recursive: true });
+  if (fs.existsSync(ADMIN_SOCKET_PATH)) {
+    try {
+      fs.unlinkSync(ADMIN_SOCKET_PATH);
+    } catch {
+      // ignore
+    }
+  }
+  const adminServer = http.createServer(adminApp);
+  adminServer.listen(ADMIN_SOCKET_PATH, () => {
+    try {
+      fs.chmodSync(ADMIN_SOCKET_PATH, 0o600);
+    } catch {
+      // ignore
+    }
+    console.log(`  - Local SSH-Only Admin Socket: ${ADMIN_SOCKET_PATH} (mode 0600)`);
+  });
+}
+
+app.listen(PORT, "0.0.0.0", async () => {
+  const gdriveReady = await cloudStorage.isConfigured(true);
+  console.log(`[AI 自由听书 MCP Server v2.1] Listening on http://0.0.0.0:${PORT}`);
+  console.log(`  - Streamable HTTP MCP Endpoint: /mcp (and /mcp/<TOKEN>)`);
+  console.log(`  - Device Access Control: STRICT (SSH approval required for /api/*)`);
+  console.log(
+    `  - Google Drive Storage: ${
+      cloudStorage.isEnabled()
+        ? gdriveReady
+          ? `CONNECTED (${GDRIVE_RCLONE_REMOTE}, local cache cap ${LOCAL_CACHE_MAX_MB}MB)`
+          : `CONFIGURED_PENDING_RCLONE_AUTH (${GDRIVE_RCLONE_REMOTE})`
+        : "DISABLED (local disk only)"
+    }`
+  );
+  console.log(`  - Auth Token Protection: ${AUTH_TOKEN ? "ENABLED" : "DISABLED"}`);
+  startLocalAdminSocket();
 });

@@ -1,19 +1,33 @@
+export type BookSourceType =
+  | "LOCAL_TXT"
+  | "LOCAL_EPUB"
+  | "REMOTE_LOCAL"
+  | "AI_URL"
+  | "AI_TEXT"
+  | string;
+
 export interface BookRecord {
   id: string;
   title: string;
   author: string;
   coverUrl: string | null;
   description: string;
-  sourceType: "LOCAL_TXT" | "LOCAL_EPUB" | "REMOTE_LOCAL" | "REMOTE_SOURCE" | string;
+  sourceType: BookSourceType;
   sourceId: string | null;
   remoteBookUrl: string | null;
   localFilePath?: string;
+  chaptersJsonPath?: string;
+  /** Relative object path inside Google Drive remote root, e.g. ai-downloads/xxx.txt */
+  cloudFilePath?: string;
+  /** Relative path for structured chapters JSON inside Google Drive remote root */
+  cloudChaptersJsonPath?: string;
   totalWordCount: number;
   totalChapters: number;
   currentChapterIndex: number;
   currentParagraphIndex: number;
   scrollOffset: number;
   lastReadTime: number;
+  updatedAt: number;
   aiTags: string[];
   aiReviewSummary: string;
   aiWarningNotes: string;
@@ -33,48 +47,66 @@ export interface ChapterContent extends ChapterSummary {
   content: string;
 }
 
-export interface BookSourceRecord {
-  id: string;
-  name: string;
-  groupName: string;
-  baseUrl: string;
-  enabled: boolean;
-  searchUrl: string;
-  searchListRule: string;
-  searchTitleRule: string;
-  searchAuthorRule: string;
-  searchBookUrlRule: string;
-  searchCoverRule: string;
-  searchIntroRule: string;
-  searchWordCountRule: string;
-  tocListRule: string;
-  tocTitleRule: string;
-  tocUrlRule: string;
-  contentRule: string;
-  headersJson: string;
-  weight: number;
-  updatedAt: number;
-}
+export type ClientDownloadTaskStatus =
+  | "pending"
+  | "downloading"
+  | "completed"
+  | "failed";
 
-export interface DiscoverBookItem {
+export interface ClientDownloadTask {
   id: string;
+  url: string;
+  headers: Record<string, string>;
   title: string;
   author: string;
-  coverUrl: string | null;
   description: string;
   category: string;
-  wordCount: number;
-  sourceId: string;
-  sourceName: string;
-  sourceType: string;
-  remoteBookUrl: string | null;
+  coverUrl: string | null;
   aiTags: string[];
   aiReviewSummary: string;
   aiWarningNotes: string;
   aiRating: number;
+  status: ClientDownloadTaskStatus;
+  bookId?: string;
+  error?: string;
+  serverError?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type DeviceApprovalStatus = "pending" | "approved" | "rejected" | "revoked";
+
+export interface DeviceRecord {
+  deviceId: string;
+  deviceName: string;
+  model: string;
+  appVersion: string;
+  status: DeviceApprovalStatus;
+  pairingCode: string;
+  claimSecretHash: string;
+  deviceTokenHash?: string;
+  /** Held temporarily until the approved phone claims it and makes its first authenticated call */
+  claimableToken?: string;
+  lastIp: string;
+  requestedAt: number;
+  approvedAt?: number;
+  revokedAt?: number;
+  lastSeenAt: number;
 }
 
 export interface PersistedStoreData {
+  revision: number;
   books: Record<string, BookRecord>;
-  sources: Record<string, BookSourceRecord>;
+  deletedBookIds: Record<string, number>;
+  downloadTasks: Record<string, ClientDownloadTask>;
+  devices: Record<string, DeviceRecord>;
+}
+
+export interface StoreChangeEvent {
+  revision: number;
+  reason: string;
+  bookId?: string;
+  taskId?: string;
+  deviceId?: string;
+  timestamp: number;
 }

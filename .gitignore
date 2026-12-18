@@ -15,5 +15,11 @@
 .cxx
 local.properties
 .env
+mcp-server/.env
+mcp-server/node_modules/
+mcp-server/dist/
+mcp-server/books/
+mcp-server/data/
+mcp-server/package-lock.json
 debug.keystore
 .android-preview/

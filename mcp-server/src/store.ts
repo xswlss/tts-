@@ -1,84 +1,265 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { BookRecord, BookSourceRecord, PersistedStoreData } from "./types.js";
+import { EventEmitter } from "node:events";
+import {
+  BookRecord,
+  ClientDownloadTask,
+  ClientDownloadTaskStatus,
+  DeviceApprovalStatus,
+  DeviceRecord,
+  PersistedStoreData,
+  StoreChangeEvent,
+} from "./types.js";
+
+function sha256(value: string): string {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function generatePairingCode(): string {
+  // 6-digit numeric code (easy to type over SSH)
+  const num = crypto.randomInt(100000, 1000000);
+  return String(num);
+}
+
+function generateDeviceToken(): string {
+  return `dev_${crypto.randomBytes(24).toString("base64url")}`;
+}
 
 export class JsonStore {
   private readonly storePath: string;
   private data: PersistedStoreData;
+  private readonly events = new EventEmitter();
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.storePath = path.join(dataDir, "store.json");
+    this.events.setMaxListeners(100);
     this.data = this.load();
   }
 
   private load(): PersistedStoreData {
     if (!fs.existsSync(this.storePath)) {
-      return { books: {}, sources: {} };
+      return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {} };
     }
     try {
       const raw = fs.readFileSync(this.storePath, "utf-8");
       const parsed = JSON.parse(raw) as Partial<PersistedStoreData>;
+      const books = parsed.books ?? {};
+      for (const b of Object.values(books)) {
+        if (!b.updatedAt) {
+          b.updatedAt = b.lastReadTime || Date.now();
+        }
+      }
       return {
-        books: parsed.books ?? {},
-        sources: parsed.sources ?? {},
+        revision: Number(parsed.revision) || 1,
+        books,
+        deletedBookIds: parsed.deletedBookIds ?? {},
+        downloadTasks: parsed.downloadTasks ?? {},
+        devices: parsed.devices ?? {},
       };
     } catch {
-      return { books: {}, sources: {} };
+      return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {} };
     }
   }
 
-  save(): void {
-    const tmp = `${this.storePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), "utf-8");
+  private save(reason?: string, meta?: { bookId?: string; taskId?: string; deviceId?: string }): void {
+    this.data.revision = (this.data.revision || 0) + 1;
+    const tmp = `${this.storePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { encoding: "utf-8", mode: 0o600 });
     fs.renameSync(tmp, this.storePath);
+
+    if (reason) {
+      const evt: StoreChangeEvent = {
+        revision: this.data.revision,
+        reason,
+        bookId: meta?.bookId,
+        taskId: meta?.taskId,
+        deviceId: meta?.deviceId,
+        timestamp: Date.now(),
+      };
+      this.events.emit("change", evt);
+    }
+  }
+
+  onChange(listener: (evt: StoreChangeEvent) => void): () => void {
+    this.events.on("change", listener);
+    return () => {
+      this.events.off("change", listener);
+    };
+  }
+
+  onDeviceRevoked(listener: (deviceId: string) => void): () => void {
+    this.events.on("device_revoked", listener);
+    return () => {
+      this.events.off("device_revoked", listener);
+    };
+  }
+
+  getRevision(): number {
+    return this.data.revision;
+  }
+
+  getDeletedBookIds(): Record<string, number> {
+    return { ...this.data.deletedBookIds };
+  }
+
+  isDeleted(bookId: string): boolean {
+    return Boolean(this.data.deletedBookIds[bookId]);
   }
 
   getAllBooks(): BookRecord[] {
-    return Object.values(this.data.books).sort((a, b) => b.lastReadTime - a.lastReadTime);
+    return Object.values(this.data.books).sort(
+      (a, b) => (b.lastReadTime || b.updatedAt) - (a.lastReadTime || a.updatedAt)
+    );
   }
 
   getBook(id: string): BookRecord | undefined {
     return this.data.books[id];
   }
 
-  upsertBook(book: BookRecord): BookRecord {
+  setBookCloudPaths(bookId: string, cloudFilePath?: string, cloudChaptersJsonPath?: string): void {
+    const book = this.data.books[bookId];
+    if (!book) return;
+    if (cloudFilePath !== undefined) book.cloudFilePath = cloudFilePath;
+    if (cloudChaptersJsonPath !== undefined) book.cloudChaptersJsonPath = cloudChaptersJsonPath;
+    book.updatedAt = Date.now();
+    this.save();
+  }
+
+  upsertBook(
+    book: BookRecord,
+    options?: {
+      forceOverwriteMeta?: boolean;
+      emitReason?: string;
+      allowResurrect?: boolean;
+    }
+  ): BookRecord | undefined {
+    const deletedAt = this.data.deletedBookIds[book.id];
+    if (deletedAt && !options?.allowResurrect) {
+      if ((book.updatedAt || book.lastReadTime || 0) <= deletedAt) {
+        return undefined;
+      }
+    }
+    if (deletedAt) {
+      delete this.data.deletedBookIds[book.id];
+    }
+
+    const now = Date.now();
     const existing = this.data.books[book.id];
     if (!existing) {
-      this.data.books[book.id] = book;
-    } else {
-      const useIncomingProgress = book.lastReadTime >= existing.lastReadTime;
-      const useIncomingAi =
-        book.aiUpdatedAt >= existing.aiUpdatedAt &&
-        (book.aiTags.length > 0 || book.aiReviewSummary.length > 0 || book.aiWarningNotes.length > 0);
+      this.data.books[book.id] = {
+        ...book,
+        updatedAt: book.updatedAt || now,
+      };
+    } else if (options?.forceOverwriteMeta) {
       this.data.books[book.id] = {
         ...existing,
         ...book,
         localFilePath: book.localFilePath ?? existing.localFilePath,
+        chaptersJsonPath: book.chaptersJsonPath ?? existing.chaptersJsonPath,
+        cloudFilePath: book.cloudFilePath ?? existing.cloudFilePath,
+        cloudChaptersJsonPath: book.cloudChaptersJsonPath ?? existing.cloudChaptersJsonPath,
+        currentChapterIndex: existing.currentChapterIndex,
+        currentParagraphIndex: existing.currentParagraphIndex,
+        scrollOffset: existing.scrollOffset,
+        lastReadTime: Math.max(book.lastReadTime || 0, existing.lastReadTime || 0) || now,
+        updatedAt: now,
+      };
+    } else {
+      const useIncomingProgress = (book.lastReadTime || 0) >= (existing.lastReadTime || 0);
+      const useIncomingAi =
+        (book.aiUpdatedAt || 0) >= (existing.aiUpdatedAt || 0) &&
+        ((book.aiTags?.length ?? 0) > 0 ||
+          (book.aiReviewSummary?.length ?? 0) > 0 ||
+          (book.aiWarningNotes?.length ?? 0) > 0);
+      const serverOwnsContent = Boolean(existing.localFilePath || existing.cloudFilePath);
+
+      this.data.books[book.id] = {
+        ...existing,
+        ...book,
+        localFilePath: book.localFilePath ?? existing.localFilePath,
+        chaptersJsonPath: book.chaptersJsonPath ?? existing.chaptersJsonPath,
+        cloudFilePath: book.cloudFilePath ?? existing.cloudFilePath,
+        cloudChaptersJsonPath: book.cloudChaptersJsonPath ?? existing.cloudChaptersJsonPath,
+        sourceType: serverOwnsContent ? existing.sourceType : book.sourceType,
+        totalChapters: Math.max(book.totalChapters || 0, existing.totalChapters || 0),
+        totalWordCount: Math.max(book.totalWordCount || 0, existing.totalWordCount || 0),
         currentChapterIndex: useIncomingProgress ? book.currentChapterIndex : existing.currentChapterIndex,
         currentParagraphIndex: useIncomingProgress ? book.currentParagraphIndex : existing.currentParagraphIndex,
         scrollOffset: useIncomingProgress ? book.scrollOffset : existing.scrollOffset,
-        lastReadTime: Math.max(book.lastReadTime, existing.lastReadTime),
+        lastReadTime: Math.max(book.lastReadTime || 0, existing.lastReadTime || 0),
+        updatedAt: Math.max(book.updatedAt || 0, existing.updatedAt || 0, now),
         aiTags: useIncomingAi ? book.aiTags : existing.aiTags,
         aiReviewSummary: useIncomingAi ? book.aiReviewSummary : existing.aiReviewSummary,
         aiWarningNotes: useIncomingAi ? book.aiWarningNotes : existing.aiWarningNotes,
         aiRating: useIncomingAi && book.aiRating > 0 ? book.aiRating : existing.aiRating,
-        aiUpdatedAt: Math.max(book.aiUpdatedAt, existing.aiUpdatedAt),
+        aiUpdatedAt: Math.max(book.aiUpdatedAt || 0, existing.aiUpdatedAt || 0),
       };
     }
-    this.save();
+
+    this.save(options?.emitReason, { bookId: book.id });
     return this.data.books[book.id];
   }
 
-  updateProgress(bookId: string, chapterIndex: number, paragraphIndex: number, scrollOffset: number, lastReadTime: number): BookRecord | undefined {
+  updateBookMetadata(
+    bookId: string,
+    patch: Partial<{
+      title: string;
+      author: string;
+      description: string;
+      category: string;
+      coverUrl: string | null;
+      aiTags: string[];
+      aiReviewSummary: string;
+      aiWarningNotes: string;
+      aiRating: number;
+    }>
+  ): BookRecord | undefined {
+    const book = this.data.books[bookId];
+    if (!book) return undefined;
+    const now = Date.now();
+    if (patch.title !== undefined && patch.title.trim()) book.title = patch.title.trim();
+    if (patch.author !== undefined && patch.author.trim()) book.author = patch.author.trim();
+    if (patch.description !== undefined) book.description = patch.description;
+    if (patch.category !== undefined && patch.category.trim()) book.category = patch.category.trim();
+    if (patch.coverUrl !== undefined) book.coverUrl = patch.coverUrl;
+    if (patch.aiTags !== undefined) {
+      book.aiTags = patch.aiTags;
+      book.aiUpdatedAt = now;
+    }
+    if (patch.aiReviewSummary !== undefined) {
+      book.aiReviewSummary = patch.aiReviewSummary;
+      book.aiUpdatedAt = now;
+    }
+    if (patch.aiWarningNotes !== undefined) {
+      book.aiWarningNotes = patch.aiWarningNotes;
+      book.aiUpdatedAt = now;
+    }
+    if (patch.aiRating !== undefined) {
+      book.aiRating = patch.aiRating;
+      book.aiUpdatedAt = now;
+    }
+    book.updatedAt = now;
+    this.save("book_updated", { bookId });
+    return book;
+  }
+
+  updateProgress(
+    bookId: string,
+    chapterIndex: number,
+    paragraphIndex: number,
+    scrollOffset: number,
+    lastReadTime: number
+  ): BookRecord | undefined {
     const book = this.data.books[bookId];
     if (!book) return undefined;
     book.currentChapterIndex = chapterIndex;
     book.currentParagraphIndex = paragraphIndex;
     book.scrollOffset = scrollOffset;
     book.lastReadTime = Math.max(lastReadTime, book.lastReadTime);
-    this.save();
+    book.updatedAt = Date.now();
+    this.save("progress_updated", { bookId });
     return book;
   }
 
@@ -86,94 +267,288 @@ export class JsonStore {
     bookId: string,
     payload: { aiTags: string[]; aiReviewSummary: string; aiWarningNotes: string; aiRating: number }
   ): BookRecord | undefined {
-    const book = this.data.books[bookId];
-    if (!book) return undefined;
-    book.aiTags = payload.aiTags;
-    book.aiReviewSummary = payload.aiReviewSummary;
-    book.aiWarningNotes = payload.aiWarningNotes;
-    book.aiRating = payload.aiRating;
-    book.aiUpdatedAt = Date.now();
-    this.save();
-    return book;
+    return this.updateBookMetadata(bookId, payload);
   }
 
-  getAllSources(): BookSourceRecord[] {
-    return Object.values(this.data.sources).sort((a, b) => b.weight - a.weight || b.updatedAt - a.updatedAt);
-  }
-
-  getEnabledSources(): BookSourceRecord[] {
-    return this.getAllSources().filter((s) => s.enabled);
-  }
-
-  getSource(id: string): BookSourceRecord | undefined {
-    return this.data.sources[id];
-  }
-
-  upsertSource(source: BookSourceRecord): BookSourceRecord {
-    this.data.sources[source.id] = {
-      ...source,
-      updatedAt: source.updatedAt || Date.now(),
-    };
-    this.save();
-    return this.data.sources[source.id];
-  }
-
-  deleteSource(id: string): boolean {
-    if (!this.data.sources[id]) return false;
-    delete this.data.sources[id];
-    this.save();
-    return true;
-  }
-
-  importSourcesJson(raw: unknown): BookSourceRecord[] {
-    const arr = Array.isArray(raw) ? raw : [raw];
-    const imported: BookSourceRecord[] = [];
-    for (const item of arr) {
-      if (!item || typeof item !== "object") continue;
-      const obj = item as Record<string, any>;
-      const name = String(obj.name ?? obj.bookSourceName ?? "").trim();
-      const baseUrl = String(obj.baseUrl ?? obj.bookSourceUrl ?? "").trim();
-      if (!name || !baseUrl) continue;
-
-      const ruleSearch = (obj.ruleSearch ?? {}) as Record<string, any>;
-      const ruleToc = (obj.ruleToc ?? {}) as Record<string, any>;
-      const ruleContent = (obj.ruleContent ?? {}) as Record<string, any>;
-
-      const id =
-        String(obj.id ?? "").trim() ||
-        `src_${crypto.createHash("md5").update(`${name}|${baseUrl}`).digest("hex").slice(0, 10)}`;
-
-      const normalized: BookSourceRecord = {
-        id,
-        name,
-        groupName: String(obj.groupName ?? obj.bookSourceGroup ?? "默认分组").trim(),
-        baseUrl,
-        enabled: obj.enabled !== false,
-        searchUrl: String(obj.searchUrl ?? "").trim(),
-        searchListRule: String(obj.searchListRule ?? ruleSearch.bookList ?? "").trim(),
-        searchTitleRule: String(obj.searchTitleRule ?? ruleSearch.name ?? "").trim(),
-        searchAuthorRule: String(obj.searchAuthorRule ?? ruleSearch.author ?? "").trim(),
-        searchBookUrlRule: String(obj.searchBookUrlRule ?? ruleSearch.bookUrl ?? "").trim(),
-        searchCoverRule: String(obj.searchCoverRule ?? ruleSearch.coverUrl ?? "").trim(),
-        searchIntroRule: String(obj.searchIntroRule ?? ruleSearch.intro ?? "").trim(),
-        searchWordCountRule: String(obj.searchWordCountRule ?? ruleSearch.wordCount ?? "").trim(),
-        tocListRule: String(obj.tocListRule ?? ruleToc.chapterList ?? "").trim(),
-        tocTitleRule: String(obj.tocTitleRule ?? ruleToc.chapterName ?? "").trim(),
-        tocUrlRule: String(obj.tocUrlRule ?? ruleToc.chapterUrl ?? "").trim(),
-        contentRule: String(obj.contentRule ?? ruleContent.content ?? "").trim(),
-        headersJson:
-          typeof obj.headersJson === "string"
-            ? obj.headersJson
-            : typeof obj.header === "string"
-              ? obj.header
-              : "{}",
-        weight: Number(obj.weight ?? 0) || 0,
-        updatedAt: Date.now(),
-      };
-      this.data.sources[id] = normalized;
-      imported.push(normalized);
+  deleteBook(bookId: string, options?: { deleteLocalFiles?: boolean; emitReason?: string }): BookRecord | undefined {
+    const existing = this.data.books[bookId];
+    const now = Date.now();
+    if (existing && options?.deleteLocalFiles) {
+      for (const p of [existing.localFilePath, existing.chaptersJsonPath]) {
+        if (p && fs.existsSync(p)) {
+          try {
+            fs.unlinkSync(p);
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
-    if (imported.length > 0) this.save();
-    return imported;
+    delete this.data.books[bookId];
+    this.data.deletedBookIds[bookId] = now;
+    const entries = Object.entries(this.data.deletedBookIds);
+    if (entries.length > 500) {
+      const cutoff = now - 90 * 24 * 60 * 60 * 1000;
+      for (const [id, ts] of entries) {
+        if (ts < cutoff) delete this.data.deletedBookIds[id];
+      }
+    }
+    this.save(options?.emitReason ?? "book_deleted", { bookId });
+    return existing;
+  }
+
+  // ==================== Client Download Tasks ====================
+  createDownloadTask(input: {
+    url: string;
+    headers?: Record<string, string>;
+    title?: string;
+    author?: string;
+    description?: string;
+    category?: string;
+    coverUrl?: string | null;
+    aiTags?: string[];
+    aiReviewSummary?: string;
+    aiWarningNotes?: string;
+    aiRating?: number;
+    serverError?: string;
+  }): ClientDownloadTask {
+    const now = Date.now();
+    const id = `task_${crypto.randomBytes(6).toString("hex")}`;
+    const task: ClientDownloadTask = {
+      id,
+      url: input.url.trim(),
+      headers: input.headers ?? {},
+      title: (input.title ?? "").trim(),
+      author: (input.author ?? "").trim() || "佚名",
+      description: (input.description ?? "").trim(),
+      category: (input.category ?? "").trim() || "AI 投喂",
+      coverUrl: input.coverUrl ?? null,
+      aiTags: input.aiTags ?? [],
+      aiReviewSummary: input.aiReviewSummary ?? "",
+      aiWarningNotes: input.aiWarningNotes ?? "",
+      aiRating: input.aiRating ?? 0,
+      status: "pending",
+      serverError: input.serverError,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.data.downloadTasks[id] = task;
+    this.save("task_queued", { taskId: id });
+    return task;
+  }
+
+  getDownloadTask(taskId: string): ClientDownloadTask | undefined {
+    return this.data.downloadTasks[taskId];
+  }
+
+  getAllDownloadTasks(status?: ClientDownloadTaskStatus | "all"): ClientDownloadTask[] {
+    return Object.values(this.data.downloadTasks)
+      .filter((t) => !status || status === "all" || t.status === status)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  getPendingDownloadTasks(): ClientDownloadTask[] {
+    return this.getAllDownloadTasks("pending");
+  }
+
+  updateDownloadTask(
+    taskId: string,
+    patch: Partial<{
+      status: ClientDownloadTaskStatus;
+      bookId: string;
+      error: string;
+    }>
+  ): ClientDownloadTask | undefined {
+    const task = this.data.downloadTasks[taskId];
+    if (!task) return undefined;
+    if (patch.status) task.status = patch.status;
+    if (patch.bookId !== undefined) task.bookId = patch.bookId;
+    if (patch.error !== undefined) task.error = patch.error;
+    task.updatedAt = Date.now();
+    this.save("task_updated", { taskId, bookId: task.bookId });
+    return task;
+  }
+
+  // ==================== Device Approval & Access Control ====================
+  requestDeviceAccess(input: {
+    deviceId: string;
+    deviceName: string;
+    model: string;
+    appVersion: string;
+    claimSecret: string;
+    ip: string;
+  }): { status: DeviceApprovalStatus; pairingCode: string; alreadyApproved: boolean } {
+    const now = Date.now();
+    const deviceId = input.deviceId.trim();
+    const claimSecretHash = sha256(input.claimSecret.trim());
+    const existing = this.data.devices[deviceId];
+
+    // If already approved and same device re-submits with matching claimSecret, keep approved
+    if (existing && existing.status === "approved" && existing.claimSecretHash === claimSecretHash) {
+      existing.deviceName = input.deviceName.trim() || existing.deviceName;
+      existing.model = input.model.trim() || existing.model;
+      existing.appVersion = input.appVersion.trim() || existing.appVersion;
+      existing.lastIp = input.ip;
+      existing.lastSeenAt = now;
+      this.save();
+      return { status: "approved", pairingCode: existing.pairingCode, alreadyApproved: true };
+    }
+
+    // If pending with matching claimSecret, keep same pairing code
+    if (existing && existing.status === "pending" && existing.claimSecretHash === claimSecretHash) {
+      existing.deviceName = input.deviceName.trim() || existing.deviceName;
+      existing.model = input.model.trim() || existing.model;
+      existing.appVersion = input.appVersion.trim() || existing.appVersion;
+      existing.lastIp = input.ip;
+      existing.lastSeenAt = now;
+      this.save();
+      return { status: "pending", pairingCode: existing.pairingCode, alreadyApproved: false };
+    }
+
+    // New device, or rejected/revoked device re-applying, or new claimSecret
+    const pairingCode = generatePairingCode();
+    const record: DeviceRecord = {
+      deviceId,
+      deviceName: input.deviceName.trim() || input.model.trim() || "Android 设备",
+      model: input.model.trim() || "Unknown",
+      appVersion: input.appVersion.trim() || "1.0",
+      status: "pending",
+      pairingCode,
+      claimSecretHash,
+      deviceTokenHash: undefined,
+      claimableToken: undefined,
+      lastIp: input.ip,
+      requestedAt: now,
+      lastSeenAt: now,
+    };
+    this.data.devices[deviceId] = record;
+    this.save();
+    console.log(
+      `[DeviceAuth] 新设备申请接入云端书库: "${record.deviceName}" (${record.model}) | 核对码: ${pairingCode} | deviceId: ${deviceId} | IP: ${input.ip}`
+    );
+    console.log(`[DeviceAuth] 如需同意，请在本服务器 SSH 执行: audiobook-admin approve ${pairingCode}`);
+    return { status: "pending", pairingCode, alreadyApproved: false };
+  }
+
+  checkDeviceStatus(
+    deviceId: string,
+    claimSecret: string
+  ): {
+    status: DeviceApprovalStatus | "unregistered";
+    pairingCode?: string;
+    deviceToken?: string;
+  } {
+    const dev = this.data.devices[deviceId.trim()];
+    if (!dev) {
+      return { status: "unregistered" };
+    }
+    const secretOk = dev.claimSecretHash === sha256(claimSecret.trim());
+    if (!secretOk) {
+      return { status: "unregistered" };
+    }
+    dev.lastSeenAt = Date.now();
+    if (dev.status === "approved") {
+      return {
+        status: "approved",
+        pairingCode: dev.pairingCode,
+        deviceToken: dev.claimableToken,
+      };
+    }
+    return {
+      status: dev.status,
+      pairingCode: dev.pairingCode,
+    };
+  }
+
+  verifyApprovedDevice(deviceId: string, rawToken: string, ip?: string): {
+    ok: boolean;
+    status: DeviceApprovalStatus | "unregistered";
+    device?: DeviceRecord;
+  } {
+    const dev = this.data.devices[deviceId.trim()];
+    if (!dev) {
+      return { ok: false, status: "unregistered" };
+    }
+    if (dev.status !== "approved" || !dev.deviceTokenHash) {
+      return { ok: false, status: dev.status };
+    }
+    if (sha256(rawToken.trim()) !== dev.deviceTokenHash) {
+      return { ok: false, status: "revoked" };
+    }
+    const now = Date.now();
+    let changed = false;
+    // Clear one-time claimableToken once the phone proves it saved the token
+    if (dev.claimableToken) {
+      dev.claimableToken = undefined;
+      changed = true;
+    }
+    if (ip && dev.lastIp !== ip) {
+      dev.lastIp = ip;
+      changed = true;
+    }
+    if (now - dev.lastSeenAt > 60_000) {
+      dev.lastSeenAt = now;
+      changed = true;
+    }
+    if (changed) this.save();
+    return { ok: true, status: "approved", device: dev };
+  }
+
+  listDevices(statusFilter?: DeviceApprovalStatus | "all"): DeviceRecord[] {
+    return Object.values(this.data.devices)
+      .filter((d) => !statusFilter || statusFilter === "all" || d.status === statusFilter)
+      .sort((a, b) => b.requestedAt - a.requestedAt);
+  }
+
+  private findDeviceByIdentifier(identifier: string): DeviceRecord | undefined {
+    const q = identifier.trim();
+    if (!q) return undefined;
+    if (this.data.devices[q]) return this.data.devices[q];
+    const byCode = Object.values(this.data.devices).find((d) => d.pairingCode === q);
+    if (byCode) return byCode;
+    const prefixMatches = Object.values(this.data.devices).filter((d) =>
+      d.deviceId.toLowerCase().startsWith(q.toLowerCase())
+    );
+    return prefixMatches.length === 1 ? prefixMatches[0] : undefined;
+  }
+
+  approveDevice(identifier: string): DeviceRecord | undefined {
+    const dev = this.findDeviceByIdentifier(identifier);
+    if (!dev) return undefined;
+    const token = generateDeviceToken();
+    dev.status = "approved";
+    dev.deviceTokenHash = sha256(token);
+    dev.claimableToken = token;
+    dev.approvedAt = Date.now();
+    dev.revokedAt = undefined;
+    this.save("device_approved", { deviceId: dev.deviceId });
+    console.log(`[DeviceAuth] 管理员已同意设备接入: "${dev.deviceName}" (${dev.deviceId})`);
+    return dev;
+  }
+
+  rejectDevice(identifier: string): DeviceRecord | undefined {
+    const dev = this.findDeviceByIdentifier(identifier);
+    if (!dev) return undefined;
+    dev.status = "rejected";
+    dev.deviceTokenHash = undefined;
+    dev.claimableToken = undefined;
+    dev.revokedAt = Date.now();
+    this.save("device_rejected", { deviceId: dev.deviceId });
+    this.events.emit("device_revoked", dev.deviceId);
+    console.log(`[DeviceAuth] 管理员已拒绝设备: "${dev.deviceName}" (${dev.deviceId})`);
+    return dev;
+  }
+
+  revokeDevice(identifier: string): DeviceRecord | undefined {
+    const dev = this.findDeviceByIdentifier(identifier);
+    if (!dev) return undefined;
+    dev.status = "revoked";
+    dev.deviceTokenHash = undefined;
+    dev.claimableToken = undefined;
+    dev.revokedAt = Date.now();
+    this.save("device_revoked", { deviceId: dev.deviceId });
+    this.events.emit("device_revoked", dev.deviceId);
+    console.log(`[DeviceAuth] 管理员已吊销设备云端权限: "${dev.deviceName}" (${dev.deviceId})`);
+    return dev;
   }
 }

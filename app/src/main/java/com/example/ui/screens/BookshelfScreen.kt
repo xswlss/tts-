@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.MoreVert
@@ -78,6 +79,8 @@ import com.example.data.network.parseAiTags
 import com.example.ui.components.BookCoverCard
 import com.example.ui.components.BookDetailAiSheet
 import com.example.ui.components.formatWordCount
+import com.example.ui.components.sourceBadgeLabel
+import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.TomatoGradientBrush
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
@@ -88,12 +91,14 @@ fun BookshelfScreen(
     viewModel: MainViewModel,
     onOpenReader: (String) -> Unit,
     onStartListening: (String) -> Unit,
-    onNavigateToDiscover: () -> Unit,
+    onNavigateToMcp: () -> Unit,
     bottomContentPadding: androidx.compose.ui.unit.Dp = 0.dp
 ) {
     val books by viewModel.books.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val importProgress by viewModel.importProgress.collectAsStateWithLifecycle()
+    val backgroundStatus by viewModel.backgroundStatus.collectAsStateWithLifecycle()
+    val mcpState by viewModel.mcpState.collectAsStateWithLifecycle()
 
     var searchQuery by remember { mutableStateOf("") }
     var manageMode by remember { mutableStateOf(false) }
@@ -142,9 +147,20 @@ fun BookshelfScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = if (books.isEmpty()) "支持本地 TXT / EPUB 与 MCP 书库" else "共藏书 ${books.size} 本 · 最近阅读自动置顶",
+                        text = buildString {
+                            if (books.isEmpty()) {
+                                append(if (prefs.isCloudApproved) "等待外部 AI 投喂或导入本地小说" else "仅本地模式 · 导入 TXT / EPUB 即可听读")
+                            } else {
+                                append("共藏书 ${books.size} 本")
+                            }
+                            when {
+                                prefs.isCloudApproved && mcpState.isLiveConnected -> append(" · 云端实时在线")
+                                prefs.isCloudApproved -> append(" · 云端已授权")
+                                else -> append(" · 仅本地模式")
+                            }
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (prefs.isCloudApproved && mcpState.isLiveConnected) EmeraldOnline else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
@@ -189,6 +205,20 @@ fun BookshelfScreen(
                                 )
                             }
                         }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (prefs.isCloudApproved) viewModel.triggerQuickSync()
+                            else onNavigateToMcp()
+                        },
+                        modifier = Modifier.testTag("quick_sync_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CloudSync,
+                            contentDescription = "同步云端书架",
+                            tint = if (prefs.isCloudApproved && mcpState.isLiveConnected) EmeraldOnline else MaterialTheme.colorScheme.onBackground
+                        )
                     }
 
                     IconButton(
@@ -261,6 +291,32 @@ fun BookshelfScreen(
                     .fillMaxWidth()
                     .testTag("bookshelf_search_input")
             )
+        }
+
+        // Background offline cache / AI client-fallback download banner
+        AnimatedVisibility(visible = backgroundStatus != null) {
+            backgroundStatus?.let { msg ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = TomatoRed
+                        )
+                    }
+                }
+            }
         }
 
         // Streaming import progress banner
@@ -350,7 +406,7 @@ fun BookshelfScreen(
                 onImportClick = {
                     safLauncher.launch(arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*"))
                 },
-                onDiscoverClick = onNavigateToDiscover,
+                onConnectMcpClick = onNavigateToMcp,
                 bottomPadding = bottomContentPadding
             )
         } else if (prefs.bookshelfGridMode) {
@@ -439,6 +495,14 @@ fun BookshelfScreen(
                 detailBook = null
                 onStartListening(latestBook.id)
             },
+            onDownloadOffline = if (!latestBook.isLocal && prefs.isCloudApproved) {
+                {
+                    detailBook = null
+                    viewModel.downloadBookOffline(latestBook.id)
+                }
+            } else {
+                null
+            },
             onSaveAiReview = { tags, summary, warnings, rating ->
                 viewModel.updateBookAiReview(latestBook.id, tags, summary, warnings, rating)
             }
@@ -472,7 +536,7 @@ private fun BookshelfGridItem(
                 coverUrl = book.coverUrl,
                 colorSeed = book.coverColorSeed,
                 wordCount = book.totalWordCount,
-                sourceBadge = if (book.isLocal) "本地" else "远程",
+                sourceBadge = sourceBadgeLabel(book.sourceType),
                 modifier = Modifier
                     .fillMaxWidth()
                     .then(
@@ -593,7 +657,7 @@ private fun BookshelfListItem(
                 author = book.author,
                 coverUrl = book.coverUrl,
                 colorSeed = book.coverColorSeed,
-                sourceBadge = if (book.isLocal) "本地" else "远程",
+                sourceBadge = sourceBadgeLabel(book.sourceType),
                 modifier = Modifier.width(64.dp)
             )
             Spacer(Modifier.width(12.dp))
@@ -659,7 +723,7 @@ private fun BookshelfListItem(
 private fun EmptyBookshelfView(
     isSearchResult: Boolean,
     onImportClick: () -> Unit,
-    onDiscoverClick: () -> Unit,
+    onConnectMcpClick: () -> Unit,
     bottomPadding: androidx.compose.ui.unit.Dp
 ) {
     Column(
@@ -688,7 +752,7 @@ private fun EmptyBookshelfView(
         Spacer(Modifier.height(6.dp))
         Text(
             text = if (isSearchResult) "试试更换书名、作者或 AI 标签关键词"
-            else "支持多选导入本地 TXT / EPUB（自动识别 UTF-8 / GBK 编码防乱码），或连接 MCP 混合书源服务端拉取远程书库。",
+            else "本软件不内置搜书，请前往「MCP 互联」接入外部 AI（Cursor / Claude 等），让 AI 检索下载链接或直传正文自动加入书架；也支持导入手机本地 TXT / EPUB。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -708,11 +772,11 @@ private fun EmptyBookshelfView(
                     Text("导入本地小说")
                 }
                 OutlinedButton(
-                    onClick = onDiscoverClick,
+                    onClick = onConnectMcpClick,
                     shape = RoundedCornerShape(24.dp),
                     modifier = Modifier.height(48.dp)
                 ) {
-                    Text("探索书城书源")
+                    Text("连接外部 AI 找书")
                 }
             }
         }

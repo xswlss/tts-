@@ -1,8 +1,10 @@
-# AI 自由听书 — MCP 混合书源服务端 (`mcp-server`)
+# AI 自由听书 — AI 驱动型 MCP 服务端 (`mcp-server` v2.0)
 
-基于 **Node.js + TypeScript + Express + Streamable HTTP MCP** 构建，同时服务于：
-1. **Android 端「AI 自由听书」**：提供书架双向同步、阅读进度同步、本地 TXT/EPUB 书库扫描、通用 CSS 在线书源抓取与搜索。
-2. **外部 AI 助手（Cursor / Claude Desktop / 订阅制远程 MCP 客户端）**：暴露标准 Streamable HTTP MCP 协议，支持 AI 读章节、写回自定义标签与排雷简评（`save_ai_book_review`）、管理书源。
+基于 **Node.js + TypeScript + Express + Streamable HTTP MCP** 构建。**本服务端与客户端均不内置任何搜书与书源爬虫**，完全由外部 AI 助手检索小说资源并通过 MCP 高权限投喂到用户的书架中：
+
+1. **外部 AI 投喂下载链接 (`import_book_from_url`)**：支持 `.txt` / `.epub` 以及内含 TXT/EPUB 的 `.zip` 压缩包，默认由服务端立即下载、校验（防 HTML 错误页与 SSRF）、自动分章并直接加入书架；若服务端下载失败，可选择 `fallbackToClient: true` 或 `queue_client_download` 转交手机端二次尝试下载。
+2. **正文直传兜底 (`push_book_text`)**：若下载链接不可用，AI 可直接发送原始全文（自动按章节正则切分）或结构化章节数组，并支持长篇分批追加（`mode: "append"`）。
+3. **手机端自动实时同步 (`GET /api/events` SSE + `/api/sync`)**：AI 新增、追加或删除书架书籍后，Android App 在前台自动实时同步、支持整本离线批量缓存，并自动执行下发给手机端的回退下载任务。
 
 ## 快速启动
 
@@ -10,41 +12,21 @@
 cd mcp-server
 npm install
 cp .env.example .env
-# 编辑 .env 设置 MCP_AUTH_TOKEN，并将本地 TXT/EPUB 小说放入 ./books 目录
+# 编辑 .env 设置 MCP_AUTH_TOKEN、BOOKS_DIR、DATA_DIR
 npm run build
 npm run start
 ```
 
-开发热重载模式：
-```bash
-MCP_AUTH_TOKEN=my-secret-token npm run dev
-```
+## 已注册高权限 MCP 工具清单
 
-## 外部 AI 客户端接入示例 (`mcpServers` JSON)
-
-在 Android 客户端「MCP 互联」页填写地址与 Token 后可直接一键复制：
-
-```json
-{
-  "mcpServers": {
-    "ai-free-audiobook": {
-      "url": "http://<你的服务器IP>:3456/mcp",
-      "transport": "streamable-http",
-      "headers": {
-        "Authorization": "Bearer <你的MCP_AUTH_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-## 已注册 MCP 工具清单
-
-- `list_bookshelf`：列出书架与本地书库书籍（支持关键词与最低字数筛选）
-- `search_books`：全源搜索服务端本地书库 + 已启用的 CSS 在线书源
-- `get_book_chapters`：获取章节目录
-- `read_chapter_content`：读取章节全文供 AI 审读排雷
-- `save_ai_book_review`：写回 AI 自定义标签、排雷简评、毒点提示与评分
-- `sync_reading_progress`：同步阅读/听书断点
-- `list_book_sources` / `upsert_book_source`：查看或导入兼容书源 JSON
-- `scan_local_library`：触发重新扫描 `BOOKS_DIR` 下的 TXT / EPUB 文件
+- `import_book_from_url`：通过全文下载直链（TXT/EPUB/ZIP）下载、解析章节并直接加入书架（失败可选 `fallbackToClient: true` 转交手机端）
+- `queue_client_download`：直接把下载链接下发给手机端 Android App 下载入架
+- `push_book_text`：链接不可用时的正文直传兜底接口（支持原始文本自动分章或结构化章节，支持 `create`/`append`/`replace`）
+- `get_download_tasks`：查询手机端回退下载任务状态（pending / downloading / completed / failed）
+- `list_bookshelf`：列出书架中的所有书籍（含进度、字数、AI 标签与简评）
+- `get_book_chapters`：分页获取指定书籍的章节目录
+- `read_chapter_content`：读取指定章节正文
+- `update_book_metadata` / `save_ai_book_review`：修改书名/作者/分类/封面与 AI 标签/排雷简评/评分
+- `delete_book`：从书架直接删除书籍（同步删除手机端）
+- `sync_reading_progress`：同步阅读与听书进度
+- `scan_local_library`：重扫 `BOOKS_DIR` 中手动上传的 TXT / EPUB 并清理已删除残留

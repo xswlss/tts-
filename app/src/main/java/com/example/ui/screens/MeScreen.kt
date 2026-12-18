@@ -20,11 +20,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -56,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.data.local.AppPreferences
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
@@ -75,6 +78,7 @@ fun MeScreen(
     val bookCount by viewModel.bookCount.collectAsStateWithLifecycle()
     val cacheBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
     val audioState by viewModel.audioState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     var azureKey by remember(prefs.azureApiKey) { mutableStateOf(prefs.azureApiKey) }
     var azureRegion by remember(prefs.azureRegion) { mutableStateOf(prefs.azureRegion) }
@@ -431,6 +435,50 @@ fun MeScreen(
                             .testTag("clear_cache_button")
                     ) {
                         Text("清理缓存", color = TomatoRed)
+                    }
+                }
+            }
+        }
+
+        // App Version & In-App Update Card
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Filled.SystemUpdate, contentDescription = null, tint = TomatoRed)
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("应用版本与更新", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "当前版本：v${BuildConfig.VERSION_NAME}（支持应用内下载与服务端更新推送）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.checkAppUpdate(manual = true) },
+                        enabled = !updateState.isChecking,
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("check_update_button")
+                    ) {
+                        if (updateState.isChecking) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("检查更新", color = TomatoRed)
+                        }
                     }
                 }
             }

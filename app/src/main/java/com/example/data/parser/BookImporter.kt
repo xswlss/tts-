@@ -15,6 +15,8 @@ import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
@@ -27,6 +29,21 @@ data class ImportProgress(
     val fileName: String,
     val status: String,
     val chaptersParsed: Int
+)
+
+data class BookImportMetadata(
+    val bookId: String? = null,
+    val title: String? = null,
+    val author: String? = null,
+    val description: String? = null,
+    val category: String? = null,
+    val coverUrl: String? = null,
+    val sourceType: String? = null,
+    val remoteBookUrl: String? = null,
+    val aiTagsJson: String = "[]",
+    val aiReviewSummary: String = "",
+    val aiWarningNotes: String = "",
+    val aiRating: Float = 0f
 )
 
 object TextSegmenter {
@@ -53,39 +70,171 @@ class BookImporter(
         runCatching {
             val fileName = queryDisplayName(uri) ?: "未命名书籍.txt"
             val lower = fileName.lowercase()
+            val opener: () -> InputStream? = { context.contentResolver.openInputStream(uri) }
             if (lower.endsWith(".epub")) {
-                importEpub(uri, fileName, onProgress)
+                importEpub(opener, fileName, BookImportMetadata(), onProgress)
             } else {
-                importTxt(uri, fileName, chapterRegexPattern, onProgress)
+                importTxt(opener, fileName, chapterRegexPattern, BookImportMetadata(), onProgress)
             }
         }
     }
 
-    private suspend fun importTxt(
-        uri: Uri,
+    suspend fun importDownloadedFile(
+        file: File,
         fileName: String,
         chapterRegexPattern: String,
+        metadata: BookImportMetadata = BookImportMetadata(),
+        onProgress: (ImportProgress) -> Unit = {}
+    ): Result<BookEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(file.exists() && file.length() > 0L) { "下载文件为空或不存在" }
+            val isZipMagic = file.inputStream().use { ins ->
+                val sig = ByteArray(4)
+                val n = ins.read(sig)
+                n >= 4 && sig[0] == 0x50.toByte() && sig[1] == 0x4B.toByte() &&
+                    (sig[2] == 0x03.toByte() || sig[2] == 0x05.toByte())
+            }
+
+            if (isZipMagic) {
+                var isEpub = false
+                var bestInnerName: String? = null
+                var bestInnerIsEpub = false
+                var bestInnerSize = -1L
+
+                ZipInputStream(BufferedInputStream(FileInputStream(file))).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val norm = entry.name.replace("\\", "/").lowercase()
+                            if (norm == "meta-inf/container.xml" || norm.endsWith(".opf")) {
+                                isEpub = true
+                                break
+                            }
+                            if (norm.endsWith(".epub") || norm.endsWith(".txt")) {
+                                val entryIsEpub = norm.endsWith(".epub")
+                                val sz = entry.size
+                                val shouldPick = bestInnerName == null ||
+                                    (entryIsEpub && !bestInnerIsEpub) ||
+                                    (entryIsEpub == bestInnerIsEpub && sz > bestInnerSize)
+                                if (shouldPick) {
+                                    bestInnerName = entry.name
+                                    bestInnerIsEpub = entryIsEpub
+                                    bestInnerSize = sz
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+
+                if (isEpub) {
+                    return@runCatching importEpub(
+                        openStream = { FileInputStream(file) },
+                        fileName = fileName,
+                        metadata = metadata,
+                        onProgress = onProgress
+                    )
+                }
+
+                val targetInner = bestInnerName
+                    ?: error("下载文件是 ZIP 压缩包，但内部未找到 .txt 或 .epub 小说文件")
+                val extracted = File(
+                    context.cacheDir,
+                    "extracted_${UUID.randomUUID().toString().take(8)}.${if (bestInnerIsEpub) "epub" else "txt"}"
+                )
+                try {
+                    ZipInputStream(BufferedInputStream(FileInputStream(file))).use { zis ->
+                        var entry = zis.nextEntry
+                        while (entry != null) {
+                            if (entry.name == targetInner) {
+                                extracted.outputStream().use { out ->
+                                    zis.copyTo(out)
+                                }
+                                break
+                            }
+                            zis.closeEntry()
+                            entry = zis.nextEntry
+                        }
+                    }
+                    val display = targetInner.substringAfterLast('/').ifBlank { fileName }
+                    if (bestInnerIsEpub) {
+                        importEpub({ FileInputStream(extracted) }, display, metadata, onProgress)
+                    } else {
+                        validateNotHtmlFile(extracted)
+                        importTxt({ FileInputStream(extracted) }, display, chapterRegexPattern, metadata, onProgress)
+                    }
+                } finally {
+                    extracted.delete()
+                }
+            } else {
+                validateNotHtmlFile(file)
+                importTxt({ FileInputStream(file) }, fileName, chapterRegexPattern, metadata, onProgress)
+            }
+        }
+    }
+
+    private fun validateNotHtmlFile(file: File) {
+        val sample = ByteArray(4096)
+        val n = file.inputStream().use { it.read(sample) }
+        if (n <= 0) error("下载内容为空")
+        val charset = detectCharsetFromSample(sample, n)
+        val head = String(sample, 0, n, charset).trim().lowercase()
+        if (
+            head.startsWith("<!doctype html") ||
+            head.startsWith("<html") ||
+            head.contains("<head>") ||
+            (head.contains("<title>") && head.contains("<body"))
+        ) {
+            error("下载链接返回的是 HTML 网页（可能是防盗链、404 或跳转页），而非 TXT/EPUB 小说文件")
+        }
+    }
+
+    private suspend fun importTxt(
+        openStream: () -> InputStream?,
+        fileName: String,
+        chapterRegexPattern: String,
+        metadata: BookImportMetadata,
         onProgress: (ImportProgress) -> Unit
     ): BookEntity {
-        val baseTitle = fileName.substringBeforeLast('.').ifBlank { "未命名小说" }
-        val bookId = "local_txt_${UUID.randomUUID().toString().take(12)}"
-        val charset = detectCharset(uri)
-        val regex = runCatching { Regex(chapterRegexPattern) }
-            .getOrElse { Regex("^\\s*第[零一二三四五六七八九十百千万0-9]+[章回节卷集部篇].*$") }
+        val baseTitle = metadata.title?.takeIf { it.isNotBlank() }
+            ?: fileName.substringBeforeLast('.').ifBlank { "未命名小说" }
+        val bookId = metadata.bookId?.takeIf { it.isNotBlank() }
+            ?: "local_txt_${UUID.randomUUID().toString().take(12)}"
+        val charset = detectCharset(openStream)
+        val regex = runCatching { Regex(chapterRegexPattern, RegexOption.IGNORE_CASE) }
+            .getOrElse {
+                Regex(
+                    "^\\s*(?:第[零一二三四五六七八九十百千万两0-9]+[章回节卷集部篇].*|Chapter\\s+[0-9]+.*|(?:序章|楔子|引子|前言|尾声|后记|番外)[\\s：:.-]*.*)$",
+                    RegexOption.IGNORE_CASE
+                )
+            }
 
         onProgress(ImportProgress(fileName, "已识别编码 ${charset.name()}，正在流式分章…", 0))
 
-        // Insert placeholder book first to satisfy foreign key constraints during streaming chapter writes
         val initialBook = BookEntity(
             id = bookId,
             title = baseTitle,
-            author = "本地导入",
+            author = metadata.author?.takeIf { it.isNotBlank() } ?: "本地导入",
+            coverUrl = metadata.coverUrl,
             coverColorSeed = abs(baseTitle.hashCode()),
-            description = "来自本地 TXT 导入（${charset.name()} 编码自动解析）",
-            sourceType = BookSourceType.LOCAL_TXT.name,
-            category = "本地书库"
+            description = metadata.description?.takeIf { it.isNotBlank() }
+                ?: "TXT 小说（${charset.name()} 编码自动解析）",
+            sourceType = metadata.sourceType ?: BookSourceType.LOCAL_TXT.name,
+            remoteBookUrl = metadata.remoteBookUrl,
+            aiTagsJson = metadata.aiTagsJson,
+            aiReviewSummary = metadata.aiReviewSummary,
+            aiWarningNotes = metadata.aiWarningNotes,
+            aiRating = metadata.aiRating,
+            aiUpdatedAt = if (metadata.aiReviewSummary.isNotBlank() || metadata.aiTagsJson.length > 2) {
+                System.currentTimeMillis()
+            } else {
+                0L
+            },
+            category = metadata.category?.takeIf { it.isNotBlank() } ?: "本地书库"
         )
         database.bookDao().upsertBook(initialBook)
+        database.chapterDao().deleteChaptersForBook(bookId)
 
         val chapterDao = database.chapterDao()
         val batchBuffer = ArrayList<ChapterEntity>(40)
@@ -119,7 +268,7 @@ class BookImporter(
             }
         }
 
-        context.contentResolver.openInputStream(uri)?.use { rawStream ->
+        openStream()?.use { rawStream ->
             BufferedReader(InputStreamReader(rawStream, charset), 32 * 1024).use { reader ->
                 var line = reader.readLine()
                 var firstLine = true
@@ -132,7 +281,7 @@ class BookImporter(
                     }
                     val trimmed = sanitizedLine.trim()
                     val isChapterHeading = trimmed.isNotEmpty() &&
-                        trimmed.length <= 60 &&
+                        trimmed.length <= 64 &&
                         regex.matches(trimmed)
 
                     if (isChapterHeading) {
@@ -146,14 +295,12 @@ class BookImporter(
                         if (trimmed.isNotEmpty()) {
                             currentText.append(trimmed).append('\n')
                         }
-                        // Fallback auto-splitting for massive TXT files without chapter headings
                         if (!foundExplicitChapter && currentText.length >= maxFallbackChars) {
                             val fallbackTitle = "第 ${chapterIndex + 1} 节"
                             flushChapter(fallbackTitle, currentText.toString())
                             currentText.setLength(0)
                             currentTitle = "第 ${chapterIndex + 1} 节"
                         } else if (currentText.length >= 25_000) {
-                            // Safety guard against single super-long unsplit chapter causing CursorWindow limits
                             flushChapter(currentTitle, currentText.toString())
                             currentText.setLength(0)
                             currentTitle = "$currentTitle (续)"
@@ -162,7 +309,7 @@ class BookImporter(
                     line = reader.readLine()
                 }
             }
-        } ?: error("无法读取所选 TXT 文件流")
+        } ?: error("无法读取 TXT 文件流")
 
         if (currentText.isNotBlank()) {
             val finalTitle = if (!foundExplicitChapter && chapterIndex > 0) {
@@ -181,20 +328,8 @@ class BookImporter(
             batchBuffer.clear()
         }
 
-        if (chapterIndex == 0) {
-            chapterDao.insertChapters(
-                listOf(
-                    ChapterEntity(
-                        bookId = bookId,
-                        chapterIndex = 0,
-                        title = "正文",
-                        content = "（该文件暂无可显示的文本内容）",
-                        wordCount = 0,
-                        isCached = true
-                    )
-                )
-            )
-            chapterIndex = 1
+        if (chapterIndex == 0 || totalWords == 0L) {
+            error("未能从文件中解析出有效小说正文")
         }
 
         val finalBook = initialBook.copy(
@@ -208,20 +343,22 @@ class BookImporter(
     }
 
     private suspend fun importEpub(
-        uri: Uri,
+        openStream: () -> InputStream?,
         fileName: String,
+        metadata: BookImportMetadata,
         onProgress: (ImportProgress) -> Unit
     ): BookEntity {
-        val fallbackTitle = fileName.substringBeforeLast('.').ifBlank { "未命名 EPUB" }
-        val bookId = "local_epub_${UUID.randomUUID().toString().take(12)}"
+        val fallbackTitle = metadata.title?.takeIf { it.isNotBlank() }
+            ?: fileName.substringBeforeLast('.').ifBlank { "未命名 EPUB" }
+        val bookId = metadata.bookId?.takeIf { it.isNotBlank() }
+            ?: "local_epub_${UUID.randomUUID().toString().take(12)}"
         onProgress(ImportProgress(fileName, "正在解压解析 EPUB 结构…", 0))
 
-        // Pass 1: Extract container.xml, OPF, NCX/NAV, and HTML entries metadata safely into temp map / disk
         val entryBytes = LinkedHashMap<String, ByteArray>()
         var containerXml: String? = null
         var opfPath: String? = null
 
-        context.contentResolver.openInputStream(uri)?.use { raw ->
+        openStream()?.use { raw ->
             ZipInputStream(BufferedInputStream(raw)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
@@ -240,7 +377,7 @@ class BookImporter(
                     entry = zis.nextEntry
                 }
             }
-        } ?: error("无法读取所选 EPUB 文件流")
+        } ?: error("无法读取 EPUB 文件流")
 
         if (containerXml != null) {
             val doc = Jsoup.parse(containerXml!!, "", Parser.xmlParser())
@@ -252,8 +389,8 @@ class BookImporter(
 
         val opfDir = opfPath?.substringBeforeLast('/', "") ?: ""
         var title = fallbackTitle
-        var author = "未知作者"
-        var description = ""
+        var author = metadata.author?.takeIf { it.isNotBlank() } ?: "未知作者"
+        var description = metadata.description.orEmpty()
         val manifest = LinkedHashMap<String, ManifestItem>()
         val spineIds = ArrayList<String>()
         var coverItemId: String? = null
@@ -261,9 +398,15 @@ class BookImporter(
         if (opfPath != null && entryBytes.containsKey(opfPath)) {
             val opfXml = entryBytes[opfPath]!!.toString(Charsets.UTF_8)
             val opfDoc = Jsoup.parse(opfXml, "", Parser.xmlParser())
-            title = opfDoc.selectFirst("dc|title, title")?.text()?.trim().orEmpty().ifEmpty { fallbackTitle }
-            author = opfDoc.selectFirst("dc|creator, creator")?.text()?.trim().orEmpty().ifEmpty { "未知作者" }
-            description = opfDoc.selectFirst("dc|description, description")?.text()?.trim().orEmpty()
+            if (metadata.title.isNullOrBlank()) {
+                title = opfDoc.selectFirst("dc|title, title")?.text()?.trim().orEmpty().ifEmpty { fallbackTitle }
+            }
+            if (metadata.author.isNullOrBlank()) {
+                author = opfDoc.selectFirst("dc|creator, creator")?.text()?.trim().orEmpty().ifEmpty { "未知作者" }
+            }
+            if (description.isBlank()) {
+                description = opfDoc.selectFirst("dc|description, description")?.text()?.trim().orEmpty()
+            }
 
             coverItemId = opfDoc.select("meta[name=cover]").firstOrNull()?.attr("content")?.trim()
 
@@ -283,7 +426,6 @@ class BookImporter(
             }
         }
 
-        // Parse NCX titles map if present
         val hrefToTitle = HashMap<String, String>()
         val ncxEntry = manifest.values.firstOrNull {
             it.mediaType.contains("ncx", ignoreCase = true) || it.path.endsWith(".ncx", ignoreCase = true)
@@ -300,18 +442,19 @@ class BookImporter(
             }
         }
 
-        // Save cover image locally if found
-        var localCoverPath: String? = null
-        val coverManifestItem = coverItemId?.let { manifest[it] }
-            ?: manifest.values.firstOrNull {
-                it.mediaType.startsWith("image/") && it.path.lowercase().contains("cover")
+        var localCoverPath: String? = metadata.coverUrl
+        if (localCoverPath.isNullOrBlank()) {
+            val coverManifestItem = coverItemId?.let { manifest[it] }
+                ?: manifest.values.firstOrNull {
+                    it.mediaType.startsWith("image/") && it.path.lowercase().contains("cover")
+                }
+            if (coverManifestItem != null && entryBytes.containsKey(coverManifestItem.path)) {
+                val coverDir = File(context.filesDir, "covers").apply { mkdirs() }
+                val ext = coverManifestItem.path.substringAfterLast('.', "jpg").take(5)
+                val coverFile = File(coverDir, "$bookId.$ext")
+                coverFile.writeBytes(entryBytes[coverManifestItem.path]!!)
+                localCoverPath = coverFile.absolutePath
             }
-        if (coverManifestItem != null && entryBytes.containsKey(coverManifestItem.path)) {
-            val coverDir = File(context.filesDir, "covers").apply { mkdirs() }
-            val ext = coverManifestItem.path.substringAfterLast('.', "jpg").take(5)
-            val coverFile = File(coverDir, "$bookId.$ext")
-            coverFile.writeBytes(entryBytes[coverManifestItem.path]!!)
-            localCoverPath = coverFile.absolutePath
         }
 
         val initialBook = BookEntity(
@@ -320,11 +463,22 @@ class BookImporter(
             author = author,
             coverUrl = localCoverPath,
             coverColorSeed = abs(title.hashCode()),
-            description = description.ifBlank { "来自本地 EPUB 电子书导入" },
-            sourceType = BookSourceType.LOCAL_EPUB.name,
-            category = "EPUB 精装"
+            description = description.ifBlank { "EPUB 电子书" },
+            sourceType = metadata.sourceType ?: BookSourceType.LOCAL_EPUB.name,
+            remoteBookUrl = metadata.remoteBookUrl,
+            aiTagsJson = metadata.aiTagsJson,
+            aiReviewSummary = metadata.aiReviewSummary,
+            aiWarningNotes = metadata.aiWarningNotes,
+            aiRating = metadata.aiRating,
+            aiUpdatedAt = if (metadata.aiReviewSummary.isNotBlank() || metadata.aiTagsJson.length > 2) {
+                System.currentTimeMillis()
+            } else {
+                0L
+            },
+            category = metadata.category?.takeIf { it.isNotBlank() } ?: "EPUB 精装"
         )
         database.bookDao().upsertBook(initialBook)
+        database.chapterDao().deleteChaptersForBook(bookId)
 
         val chapterPaths = if (spineIds.isNotEmpty()) {
             spineIds.mapNotNull { manifest[it]?.path }
@@ -349,7 +503,6 @@ class BookImporter(
                     ?.takeIf { it.isNotBlank() && it.length <= 60 }
                 ?: "第 ${chapterIndex + 1} 章"
 
-            // Extract clean paragraphs
             val paragraphNodes = doc.select("p, div, h1, h2, h3, li")
             val bodyText = if (paragraphNodes.isNotEmpty()) {
                 val lines = LinkedHashSet<String>()
@@ -391,9 +544,13 @@ class BookImporter(
             batch.clear()
         }
 
+        if (chapterIndex == 0 || totalWords == 0L) {
+            error("未能从 EPUB 中解析出有效章节正文")
+        }
+
         val finalBook = initialBook.copy(
             totalWordCount = totalWords,
-            totalChapters = chapterIndex.coerceAtLeast(1),
+            totalChapters = chapterIndex,
             lastReadTime = System.currentTimeMillis()
         )
         database.bookDao().upsertBook(finalBook)
@@ -401,15 +558,24 @@ class BookImporter(
         return finalBook
     }
 
-    private fun detectCharset(uri: Uri): Charset {
+    private fun detectCharset(openStream: () -> InputStream?): Charset {
         val sample = ByteArray(32 * 1024)
         var readLen = 0
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            readLen = stream.read(sample)
+        openStream()?.use { stream ->
+            var offset = 0
+            while (offset < sample.size) {
+                val n = stream.read(sample, offset, sample.size - offset)
+                if (n <= 0) break
+                offset += n
+            }
+            readLen = offset
         }
+        return detectCharsetFromSample(sample, readLen)
+    }
+
+    private fun detectCharsetFromSample(sample: ByteArray, readLen: Int): Charset {
         if (readLen <= 0) return Charsets.UTF_8
 
-        // BOM check
         if (readLen >= 3 && sample[0] == 0xEF.toByte() && sample[1] == 0xBB.toByte() && sample[2] == 0xBF.toByte()) {
             return Charsets.UTF_8
         }
@@ -420,8 +586,8 @@ class BookImporter(
             return Charsets.UTF_16BE
         }
 
-        // Strict UTF-8 validation on sample bytes (trim last 3 bytes to avoid cutting multi-byte char)
-        val safeLen = if (readLen > 64) readLen - 4 else readLen
+        // Only trim an incomplete trailing UTF-8 sequence when the buffer filled completely
+        val safeLen = if (readLen == sample.size) trimIncompleteUtf8TailLen(sample, readLen) else readLen
         val utf8Valid = try {
             val decoder = Charsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
@@ -435,6 +601,27 @@ class BookImporter(
 
         return runCatching { Charset.forName("GB18030") }
             .getOrElse { runCatching { Charset.forName("GBK") }.getOrElse { Charsets.UTF_8 } }
+    }
+
+    private fun trimIncompleteUtf8TailLen(buf: ByteArray, len: Int): Int {
+        if (len <= 0) return 0
+        var i = len - 1
+        var contCount = 0
+        while (i >= 0 && contCount < 3 && (buf[i].toInt() and 0xC0) == 0x80) {
+            i--
+            contCount++
+        }
+        if (i < 0) return len
+        val lead = buf[i].toInt() and 0xFF
+        val expectedLen = when {
+            (lead and 0x80) == 0x00 -> 1
+            (lead and 0xE0) == 0xC0 -> 2
+            (lead and 0xF0) == 0xE0 -> 3
+            (lead and 0xF8) == 0xF0 -> 4
+            else -> return len
+        }
+        val actualLen = len - i
+        return if (actualLen < expectedLen) i else len
     }
 
     private fun queryDisplayName(uri: Uri): String? {

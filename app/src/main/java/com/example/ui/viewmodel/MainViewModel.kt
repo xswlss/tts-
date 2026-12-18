@@ -5,15 +5,21 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AiAudioBookApp
+import com.example.BuildConfig
 import com.example.audio.AudioPlaybackState
 import com.example.data.local.AppPreferences
 import com.example.data.local.BookEntity
-import com.example.data.local.BookSourceEntity
 import com.example.data.local.TotalStatsSummary
 import com.example.data.local.TtsEngineType
-import com.example.data.network.DiscoverBookItem
+import com.example.data.network.ClientDownloadTaskDto
 import com.example.data.network.McpHealthResponse
 import com.example.data.parser.ImportProgress
+import com.example.data.update.AppReleaseInfo
+import com.example.data.update.AppUpdateManager
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -21,40 +27,46 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-
-data class DiscoverUiState(
-    val query: String = "",
-    val minWords: Long = 0L,
-    val selectedTag: String = "",
-    val isLoading: Boolean = false,
-    val books: List<DiscoverBookItem> = emptyList(),
-    val errorMessage: String? = null,
-    val addingBookIds: Set<String> = emptySet()
-)
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.Call
+import java.util.concurrent.ConcurrentHashMap
 
 data class McpUiState(
+    val isRequestingAccess: Boolean = false,
     val isTesting: Boolean = false,
     val isSyncing: Boolean = false,
     val isScanning: Boolean = false,
+    val isLiveConnected: Boolean = false,
     val health: McpHealthResponse? = null,
     val statusMessage: String? = null,
     val isError: Boolean = false
+)
+
+data class AppUpdateUiState(
+    val isChecking: Boolean = false,
+    val availableRelease: AppReleaseInfo? = null,
+    val showDialog: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val downloadedApkFile: File? = null,
+    val errorMessage: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AiAudioBookApp
     val repository = app.repository
     val playbackController = app.playbackController
+    private val updateManager = AppUpdateManager(application)
 
     val books: StateFlow<List<BookEntity>> = repository.observeBooks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val bookCount: StateFlow<Int> = repository.observeBookCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
-
-    val sources: StateFlow<List<BookSourceEntity>> = repository.observeBookSources()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val prefs: StateFlow<AppPreferences> = repository.preferences.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences())
@@ -67,11 +79,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _importProgress = MutableStateFlow<ImportProgress?>(null)
     val importProgress: StateFlow<ImportProgress?> = _importProgress.asStateFlow()
 
-    private val _discoverState = MutableStateFlow(DiscoverUiState())
-    val discoverState: StateFlow<DiscoverUiState> = _discoverState.asStateFlow()
+    private val _backgroundStatus = MutableStateFlow<String?>(null)
+    val backgroundStatus: StateFlow<String?> = _backgroundStatus.asStateFlow()
+
+    private val _downloadTasks = MutableStateFlow<List<ClientDownloadTaskDto>>(emptyList())
+    val downloadTasks: StateFlow<List<ClientDownloadTaskDto>> = _downloadTasks.asStateFlow()
 
     private val _mcpState = MutableStateFlow(McpUiState())
     val mcpState: StateFlow<McpUiState> = _mcpState.asStateFlow()
+
+    private val _updateState = MutableStateFlow(AppUpdateUiState())
+    val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
 
     private val _cacheSizeBytes = MutableStateFlow(0L)
     val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
@@ -79,8 +97,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
+    private val syncMutex = Mutex()
+    private val activeTaskIds = ConcurrentHashMap.newKeySet<String>()
+    private var sseJob: Job? = null
+    private var fallbackPollJob: Job? = null
+    private var approvalPollJob: Job? = null
+    @Volatile
+    private var currentSseCall: Call? = null
+    @Volatile
+    private var isForeground: Boolean = false
+    private var hasAutoCheckedUpdate: Boolean = false
+
     init {
         refreshCacheSize()
+        viewModelScope.launch {
+            repository.preferences.ensureDeviceIdentity()
+        }
     }
 
     fun consumeSnackbar() {
@@ -91,6 +123,494 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarMessage.value = msg
     }
 
+    // ==================== Lifecycle Auto-Sync, Approval Polling & Live SSE ====================
+    fun onAppForegrounded() {
+        isForeground = true
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            when {
+                p.isCloudApproved -> {
+                    stopApprovalPolling()
+                    syncSilently(notifyOnChanges = true)
+                    startRealtimeListener(p.mcpServerUrl, p.deviceId, p.deviceToken)
+                }
+                p.deviceApprovalStatus == "pending" && p.mcpServerUrl.isNotBlank() -> {
+                    stopRealtimeListener()
+                    startApprovalPolling()
+                }
+                else -> {
+                    stopRealtimeListener()
+                    stopApprovalPolling()
+                }
+            }
+            if (!hasAutoCheckedUpdate) {
+                hasAutoCheckedUpdate = true
+                checkAppUpdate(manual = false)
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        isForeground = false
+        stopRealtimeListener()
+        stopApprovalPolling()
+    }
+
+    private fun startApprovalPolling() {
+        stopApprovalPolling()
+        approvalPollJob = viewModelScope.launch {
+            while (isActive && isForeground) {
+                val p = repository.preferences.preferencesFlow.first()
+                if (p.deviceApprovalStatus != "pending" || p.mcpServerUrl.isBlank()) break
+
+                repository.pollCloudApproval().onSuccess { resp ->
+                    when (resp.status) {
+                        "approved" -> {
+                            val updated = repository.preferences.preferencesFlow.first()
+                            if (updated.isCloudApproved) {
+                                _mcpState.update {
+                                    it.copy(
+                                        statusMessage = "服务器已同意本设备接入，Google Drive 云端书库已解锁！",
+                                        isError = false
+                                    )
+                                }
+                                _snackbarMessage.value = "服务器已同意本设备接入，云端书库功能已解锁！"
+                                startRealtimeListener(updated.mcpServerUrl, updated.deviceId, updated.deviceToken)
+                                syncSilently(notifyOnChanges = true)
+                                stopApprovalPolling()
+                            }
+                        }
+                        "rejected", "revoked" -> {
+                            _mcpState.update {
+                                it.copy(
+                                    statusMessage = "服务器管理员已拒绝或吊销本设备的云端接入，当前仅可使用本地功能",
+                                    isError = true
+                                )
+                            }
+                            _snackbarMessage.value = "接入申请已被拒绝，当前仅可使用本地功能"
+                            stopApprovalPolling()
+                        }
+                    }
+                }
+                delay(5_000L)
+            }
+        }
+    }
+
+    private fun stopApprovalPolling() {
+        approvalPollJob?.cancel()
+        approvalPollJob = null
+    }
+
+    private fun startRealtimeListener(url: String, deviceId: String, deviceToken: String) {
+        stopRealtimeListener()
+        if (url.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) return
+
+        sseJob = viewModelScope.launch(Dispatchers.IO) {
+            var backoffMs = 5_000L
+            while (isActive && isForeground) {
+                var wasRevoked = false
+                try {
+                    repository.mcpClient.listenEventStreamBlocking(
+                        baseUrl = url,
+                        deviceId = deviceId,
+                        deviceToken = deviceToken,
+                        onCallCreated = { call -> currentSseCall = call },
+                        onConnected = {
+                            backoffMs = 5_000L
+                            _mcpState.update { it.copy(isLiveConnected = true) }
+                        },
+                        onRevoked = {
+                            wasRevoked = true
+                            viewModelScope.launch {
+                                repository.preferences.saveDeviceRevoked("revoked")
+                                stopRealtimeListener()
+                                _downloadTasks.value = emptyList()
+                                _mcpState.update {
+                                    it.copy(
+                                        isLiveConnected = false,
+                                        health = null,
+                                        statusMessage = "本设备云端权限已被管理员吊销，已自动切回仅本地模式",
+                                        isError = true
+                                    )
+                                }
+                                _snackbarMessage.value = "云端权限已被服务器吊销，已切换为仅本地模式"
+                            }
+                        },
+                        onAppUpdate = { rawJson ->
+                            val pushed = updateManager.parseServerPushRelease(rawJson, url)
+                            if (pushed != null && pushed.versionCode > BuildConfig.VERSION_CODE) {
+                                _updateState.update {
+                                    it.copy(
+                                        availableRelease = pushed,
+                                        showDialog = true,
+                                        errorMessage = null,
+                                        downloadedApkFile = null
+                                    )
+                                }
+                            }
+                        },
+                        onEvent = { evt ->
+                            if (evt.event == "update") {
+                                viewModelScope.launch {
+                                    syncSilently(notifyOnChanges = true)
+                                }
+                            }
+                        }
+                    )
+                } catch (_: Throwable) {
+                    // Network dropped or canceled
+                } finally {
+                    currentSseCall = null
+                    _mcpState.update { it.copy(isLiveConnected = false) }
+                }
+                if (wasRevoked || !isActive || !isForeground) break
+                delay(backoffMs)
+                backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+            }
+        }
+
+        fallbackPollJob = viewModelScope.launch {
+            while (isActive && isForeground) {
+                delay(30_000L)
+                val p = repository.preferences.preferencesFlow.first()
+                if (!p.isCloudApproved) break
+                if (!_mcpState.value.isLiveConnected) {
+                    syncSilently(notifyOnChanges = true)
+                }
+            }
+        }
+    }
+
+    private fun stopRealtimeListener() {
+        sseJob?.cancel()
+        sseJob = null
+        fallbackPollJob?.cancel()
+        fallbackPollJob = null
+        runCatching { currentSseCall?.cancel() }
+        currentSseCall = null
+        _mcpState.update { it.copy(isLiveConnected = false) }
+    }
+
+    override fun onCleared() {
+        stopRealtimeListener()
+        stopApprovalPolling()
+        super.onCleared()
+    }
+
+    private suspend fun syncSilently(notifyOnChanges: Boolean) {
+        val p = repository.preferences.preferencesFlow.first()
+        if (!p.isCloudApproved) return
+        syncMutex.withLock {
+            repository.syncWithMcp()
+                .onSuccess { outcome ->
+                    if (notifyOnChanges) {
+                        when {
+                            outcome.addedTitles.size == 1 ->
+                                _snackbarMessage.value = "AI 已将《${outcome.addedTitles.first()}》加入书架"
+                            outcome.addedTitles.size > 1 ->
+                                _snackbarMessage.value = "AI 已新增 ${outcome.addedTitles.size} 本书籍至书架"
+                            outcome.removedCount > 0 ->
+                                _snackbarMessage.value = "已同步移出 ${outcome.removedCount} 本书籍"
+                        }
+                    }
+                    refreshDownloadTasks()
+                    if (outcome.pendingTasks.isNotEmpty()) {
+                        enqueueClientFallbackDownloads(outcome.pendingTasks)
+                    }
+                }
+        }
+    }
+
+    private fun refreshDownloadTasks() {
+        viewModelScope.launch {
+            repository.fetchDownloadTasks()
+                .onSuccess { tasks -> _downloadTasks.value = tasks }
+        }
+    }
+
+    private fun enqueueClientFallbackDownloads(tasks: List<ClientDownloadTaskDto>) {
+        for (task in tasks) {
+            if (!activeTaskIds.add(task.id)) continue
+            viewModelScope.launch {
+                try {
+                    val res = repository.executeClientDownloadTask(task) { status ->
+                        _backgroundStatus.value = status
+                    }
+                    res.onSuccess { book ->
+                        _snackbarMessage.value = "手机端已下载《${book.title}》并加入书架（共 ${book.totalChapters} 章）"
+                    }.onFailure { err ->
+                        _snackbarMessage.value = "AI 下发下载失败：${err.message ?: "链接不可用，AI 可改用正文直传"}"
+                    }
+                } finally {
+                    _backgroundStatus.value = null
+                    activeTaskIds.remove(task.id)
+                    refreshDownloadTasks()
+                }
+            }
+        }
+    }
+
+    fun retryDownloadTask(task: ClientDownloadTaskDto) {
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            if (!p.isCloudApproved) {
+                _snackbarMessage.value = "当前仅可使用本地功能，需服务器同意接入后才能下载云端任务"
+                return@launch
+            }
+            enqueueClientFallbackDownloads(listOf(task))
+        }
+    }
+
+    fun downloadBookOffline(bookId: String) {
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            if (!p.isCloudApproved) {
+                _snackbarMessage.value = "当前仅可使用本地功能，请先在「MCP 互联」完成服务器审批"
+                return@launch
+            }
+            val book = repository.getBookById(bookId) ?: return@launch
+            _backgroundStatus.value = "正在从云端离线下载《${book.title}》全文…"
+            val res = repository.downloadFullBookOffline(bookId) { cached, total ->
+                _backgroundStatus.value = "正在离线缓存《${book.title}》：$cached / $total 章"
+            }
+            _backgroundStatus.value = null
+            res.onSuccess { count ->
+                _snackbarMessage.value = "《${book.title}》整本离线缓存完成（共 $count 章）"
+                refreshCacheSize()
+            }.onFailure { err ->
+                _snackbarMessage.value = "离线下载失败：${err.message}"
+            }
+        }
+    }
+
+    fun triggerQuickSync() {
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            if (!p.isCloudApproved) {
+                _snackbarMessage.value = if (p.deviceApprovalStatus == "pending") {
+                    "等待服务器管理员同意（核对码 ${p.pairingCode}），当前仅可使用本地功能"
+                } else {
+                    "当前处于仅本地模式，请先前往「MCP 互联」申请接入云端书库"
+                }
+                return@launch
+            }
+            syncWithMcp()
+        }
+    }
+
+    // ==================== Device Approval Actions ====================
+    fun requestCloudAccess(serverUrl: String, deviceName: String) {
+        viewModelScope.launch {
+            _mcpState.update { it.copy(isRequestingAccess = true, statusMessage = null, isError = false) }
+            repository.requestCloudAccess(serverUrl, deviceName)
+                .onSuccess { resp ->
+                    val updated = repository.preferences.preferencesFlow.first()
+                    if (updated.isCloudApproved) {
+                        _mcpState.update {
+                            it.copy(
+                                isRequestingAccess = false,
+                                statusMessage = "本设备已获服务器授权，云端书库已连接",
+                                isError = false
+                            )
+                        }
+                        if (isForeground) {
+                            startRealtimeListener(updated.mcpServerUrl, updated.deviceId, updated.deviceToken)
+                        }
+                        syncSilently(notifyOnChanges = true)
+                    } else {
+                        _mcpState.update {
+                            it.copy(
+                                isRequestingAccess = false,
+                                statusMessage = resp.message.ifBlank {
+                                    "已提交接入申请（核对码 ${resp.pairingCode}），请等待服务器管理员同意"
+                                },
+                                isError = false
+                            )
+                        }
+                        if (isForeground) {
+                            startApprovalPolling()
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _mcpState.update {
+                        it.copy(
+                            isRequestingAccess = false,
+                            statusMessage = err.message ?: "提交接入申请失败",
+                            isError = true
+                        )
+                    }
+                }
+        }
+    }
+
+    fun checkApprovalNow() {
+        viewModelScope.launch {
+            _mcpState.update { it.copy(isTesting = true, statusMessage = null, isError = false) }
+            repository.pollCloudApproval()
+                .onSuccess { resp ->
+                    val updated = repository.preferences.preferencesFlow.first()
+                    when (resp.status) {
+                        "approved" -> {
+                            _mcpState.update {
+                                it.copy(
+                                    isTesting = false,
+                                    statusMessage = "已获服务器同意，云端书库功能已解锁！",
+                                    isError = false
+                                )
+                            }
+                            if (isForeground && updated.isCloudApproved) {
+                                startRealtimeListener(updated.mcpServerUrl, updated.deviceId, updated.deviceToken)
+                                syncSilently(notifyOnChanges = true)
+                            }
+                        }
+                        "pending" -> {
+                            _mcpState.update {
+                                it.copy(
+                                    isTesting = false,
+                                    statusMessage = "仍在等待服务器管理员同意（核对码：${resp.pairingCode}），审批前仅可使用本地功能",
+                                    isError = false
+                                )
+                            }
+                        }
+                        else -> {
+                            _mcpState.update {
+                                it.copy(
+                                    isTesting = false,
+                                    statusMessage = "接入申请被拒绝或尚未登记，当前仅可使用本地功能",
+                                    isError = true
+                                )
+                            }
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _mcpState.update {
+                        it.copy(
+                            isTesting = false,
+                            statusMessage = err.message ?: "检查审批状态失败",
+                            isError = true
+                        )
+                    }
+                }
+        }
+    }
+
+    fun disconnectCloud() {
+        viewModelScope.launch {
+            stopRealtimeListener()
+            stopApprovalPolling()
+            repository.preferences.disconnectCloud()
+            _downloadTasks.value = emptyList()
+            _mcpState.update {
+                it.copy(
+                    isLiveConnected = false,
+                    health = null,
+                    statusMessage = "已退出云端绑定，当前处于仅本地模式",
+                    isError = false
+                )
+            }
+            _snackbarMessage.value = "已断开云端书库，仅保留本地阅读与听书"
+        }
+    }
+
+    // ==================== Protected Cloud Operations ====================
+    fun testMcpConnection() {
+        viewModelScope.launch {
+            _mcpState.update { it.copy(isTesting = true, statusMessage = null, isError = false) }
+            repository.testMcpConnection()
+                .onSuccess { health ->
+                    val storageHint = when {
+                        health.storage?.configured == true -> " · Google Drive 已连接"
+                        health.storage?.enabled == true -> " · 云盘待授权"
+                        else -> ""
+                    }
+                    _mcpState.update {
+                        it.copy(
+                            isTesting = false,
+                            health = health,
+                            statusMessage = "云端已连接 v${health.version}（书库 ${health.localBooksCount} 本$storageHint）",
+                            isError = false
+                        )
+                    }
+                    val p = repository.preferences.preferencesFlow.first()
+                    if (isForeground && p.isCloudApproved) {
+                        startRealtimeListener(p.mcpServerUrl, p.deviceId, p.deviceToken)
+                    }
+                    syncSilently(notifyOnChanges = true)
+                }
+                .onFailure { err ->
+                    _mcpState.update {
+                        it.copy(
+                            isTesting = false,
+                            health = null,
+                            statusMessage = err.message ?: "连接服务端失败",
+                            isError = true
+                        )
+                    }
+                }
+        }
+    }
+
+    fun syncWithMcp() {
+        viewModelScope.launch {
+            _mcpState.update { it.copy(isSyncing = true, statusMessage = null, isError = false) }
+            syncMutex.withLock {
+                repository.syncWithMcp()
+                    .onSuccess { outcome ->
+                        _mcpState.update {
+                            it.copy(
+                                isSyncing = false,
+                                statusMessage = "同步成功：云端书架共 ${outcome.response.syncedBooks} 本，待下载任务 ${outcome.pendingTasks.size} 个",
+                                isError = false
+                            )
+                        }
+                        val p = repository.preferences.preferencesFlow.first()
+                        if (isForeground && p.isCloudApproved && !_mcpState.value.isLiveConnected) {
+                            startRealtimeListener(p.mcpServerUrl, p.deviceId, p.deviceToken)
+                        }
+                        refreshDownloadTasks()
+                        if (outcome.pendingTasks.isNotEmpty()) {
+                            enqueueClientFallbackDownloads(outcome.pendingTasks)
+                        }
+                    }
+                    .onFailure { err ->
+                        _mcpState.update {
+                            it.copy(
+                                isSyncing = false,
+                                statusMessage = err.message ?: "同步失败",
+                                isError = true
+                            )
+                        }
+                    }
+            }
+        }
+    }
+
+    fun rescanMcpLibrary() {
+        viewModelScope.launch {
+            _mcpState.update { it.copy(isScanning = true, statusMessage = null, isError = false) }
+            repository.triggerMcpRescan()
+                .onSuccess { msg ->
+                    _mcpState.update {
+                        it.copy(isScanning = false, statusMessage = msg, isError = false)
+                    }
+                    syncSilently(notifyOnChanges = true)
+                }
+                .onFailure { err ->
+                    _mcpState.update {
+                        it.copy(
+                            isScanning = false,
+                            statusMessage = err.message ?: "触发重扫失败",
+                            isError = true
+                        )
+                    }
+                }
+        }
+    }
+
+    // ==================== Local Bookshelf Actions (Always Available Offline) ====================
     fun importLocalFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
@@ -105,7 +625,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _importProgress.value = null
             _snackbarMessage.value = when {
-                successCount == uris.size -> "成功导入 $successCount 本书籍至书架"
+                successCount == uris.size -> "成功导入 $successCount 本本地书籍至书架"
                 successCount > 0 -> "已导入 $successCount/${uris.size} 本，部分失败：${lastError.orEmpty()}"
                 else -> "导入失败：${lastError ?: "不支持的文件格式"}"
             }
@@ -146,177 +666,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Discover & Book Source actions
-    fun updateDiscoverQuery(query: String) {
-        _discoverState.update { it.copy(query = query) }
-    }
-
-    fun updateDiscoverFilter(minWords: Long? = null, tag: String? = null) {
-        _discoverState.update {
-            it.copy(
-                minWords = minWords ?: it.minWords,
-                selectedTag = tag ?: it.selectedTag
-            )
-        }
-        loadDiscoverBooks()
-    }
-
-    fun loadDiscoverBooks() {
-        viewModelScope.launch {
-            val current = _discoverState.value
-            _discoverState.update { it.copy(isLoading = true, errorMessage = null) }
-            val result = repository.discoverOrSearch(
-                query = current.query.trim(),
-                minWords = current.minWords,
-                tag = current.selectedTag
-            )
-            result.onSuccess { list ->
-                _discoverState.update {
-                    it.copy(isLoading = false, books = list, errorMessage = null)
-                }
-            }.onFailure { err ->
-                _discoverState.update {
-                    it.copy(isLoading = false, errorMessage = err.message)
-                }
-            }
-        }
-    }
-
-    fun addDiscoverBookToShelf(item: DiscoverBookItem) {
-        viewModelScope.launch {
-            _discoverState.update { it.copy(addingBookIds = it.addingBookIds + item.id) }
-            val res = repository.addDiscoverBookToShelf(item)
-            _discoverState.update { it.copy(addingBookIds = it.addingBookIds - item.id) }
-            res.onSuccess {
-                _snackbarMessage.value = "《${item.title}》已加入书架"
-            }.onFailure { err ->
-                _snackbarMessage.value = "加入书架失败：${err.message}"
-            }
-        }
-    }
-
-    fun upsertBookSource(source: BookSourceEntity) {
-        viewModelScope.launch {
-            repository.upsertBookSource(source)
-            _snackbarMessage.value = "书源「${source.name}」已保存"
-        }
-    }
-
-    fun toggleBookSource(id: String, enabled: Boolean) {
-        viewModelScope.launch {
-            repository.toggleBookSource(id, enabled)
-        }
-    }
-
-    fun deleteBookSource(id: String) {
-        viewModelScope.launch {
-            repository.deleteBookSource(id)
-            _snackbarMessage.value = "书源已删除"
-        }
-    }
-
-    fun importBookSourcesJson(json: String) {
-        viewModelScope.launch {
-            repository.importBookSourcesFromJson(json)
-                .onSuccess { count -> _snackbarMessage.value = "成功导入 $count 个书源" }
-                .onFailure { err -> _snackbarMessage.value = err.message ?: "书源 JSON 解析失败" }
-        }
-    }
-
-    fun exportBookSourcesJson(onReady: (String) -> Unit) {
-        viewModelScope.launch {
-            val json = repository.exportBookSourcesToJson()
-            onReady(json)
-        }
-    }
-
-    // MCP Connect actions
-    fun saveMcpConfig(url: String, token: String) {
-        viewModelScope.launch {
-            repository.preferences.updateMcpConfig(url, token)
-        }
-    }
-
-    fun testMcpConnection(url: String, token: String) {
-        viewModelScope.launch {
-            repository.preferences.updateMcpConfig(url, token)
-            _mcpState.update { it.copy(isTesting = true, statusMessage = null, isError = false) }
-            repository.testMcpConnection(url, token)
-                .onSuccess { health ->
-                    _mcpState.update {
-                        it.copy(
-                            isTesting = false,
-                            health = health,
-                            statusMessage = "已连接 ${health.serverName.ifBlank { "mcp-server" }} v${health.version}（本地书库 ${health.localBooksCount} 本 · 书源 ${health.sourcesCount} 个）",
-                            isError = false
-                        )
-                    }
-                    loadDiscoverBooks()
-                }
-                .onFailure { err ->
-                    _mcpState.update {
-                        it.copy(
-                            isTesting = false,
-                            health = null,
-                            statusMessage = err.message ?: "连接 MCP 服务端失败",
-                            isError = true
-                        )
-                    }
-                }
-        }
-    }
-
-    fun syncWithMcp(url: String, token: String) {
-        viewModelScope.launch {
-            repository.preferences.updateMcpConfig(url, token)
-            _mcpState.update { it.copy(isSyncing = true, statusMessage = null, isError = false) }
-            repository.syncWithMcp(url, token)
-                .onSuccess { res ->
-                    _mcpState.update {
-                        it.copy(
-                            isSyncing = false,
-                            statusMessage = "双向同步成功：书架 ${res.syncedBooks} 本，书源 ${res.syncedSources} 个",
-                            isError = false
-                        )
-                    }
-                    loadDiscoverBooks()
-                }
-                .onFailure { err ->
-                    _mcpState.update {
-                        it.copy(
-                            isSyncing = false,
-                            statusMessage = err.message ?: "同步失败",
-                            isError = true
-                        )
-                    }
-                }
-        }
-    }
-
-    fun rescanMcpLibrary(url: String, token: String) {
-        viewModelScope.launch {
-            repository.preferences.updateMcpConfig(url, token)
-            _mcpState.update { it.copy(isScanning = true, statusMessage = null, isError = false) }
-            repository.triggerMcpRescan(url, token)
-                .onSuccess { msg ->
-                    _mcpState.update {
-                        it.copy(isScanning = false, statusMessage = msg, isError = false)
-                    }
-                    loadDiscoverBooks()
-                }
-                .onFailure { err ->
-                    _mcpState.update {
-                        it.copy(
-                            isScanning = false,
-                            statusMessage = err.message ?: "触发重扫失败",
-                            isError = true
-                        )
-                    }
-                }
-        }
-    }
-
-    // Me / Settings actions
+    // ==================== Me / Settings Actions ====================
     fun updateTtsConfig(
         engineType: TtsEngineType? = null,
         neuralVoiceId: String? = null,
@@ -367,12 +717,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playbackController.startBookPlayback(bookId)
     }
 
-    fun ensureInitialDiscoverLoaded() {
+    // ==================== In-App Update Check, Push, Download & Install ====================
+    fun checkAppUpdate(manual: Boolean = true) {
         viewModelScope.launch {
-            val p = repository.preferences.preferencesFlow.first()
-            if (p.mcpServerUrl.isNotBlank() && _discoverState.value.books.isEmpty()) {
-                loadDiscoverBooks()
+            if (_updateState.value.isChecking) return@launch
+            _updateState.update { it.copy(isChecking = true, errorMessage = null) }
+            val serverUrl = repository.preferences.preferencesFlow.first().mcpServerUrl
+            updateManager.checkForUpdate(serverUrl)
+                .onSuccess { release ->
+                    val hasNewer = release != null && release.versionCode > BuildConfig.VERSION_CODE
+                    _updateState.update {
+                        it.copy(
+                            isChecking = false,
+                            availableRelease = if (hasNewer) release else it.availableRelease,
+                            showDialog = if (hasNewer) true else it.showDialog
+                        )
+                    }
+                    if (manual && !hasNewer) {
+                        _snackbarMessage.value = "当前已是最新版本 (v${BuildConfig.VERSION_NAME})"
+                    }
+                }
+                .onFailure { err ->
+                    _updateState.update { it.copy(isChecking = false) }
+                    if (manual) {
+                        _snackbarMessage.value = "检查更新失败：${err.message ?: "请检查网络"}"
+                    }
+                }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_updateState.value.isDownloading) return
+        _updateState.update { it.copy(showDialog = false) }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val release = _updateState.value.availableRelease ?: return
+        if (_updateState.value.isDownloading) return
+        viewModelScope.launch {
+            _updateState.update {
+                it.copy(
+                    isDownloading = true,
+                    downloadedBytes = 0L,
+                    totalBytes = release.apkSizeBytes,
+                    errorMessage = null
+                )
             }
+            updateManager.downloadApk(release) { downloaded, total ->
+                _updateState.update {
+                    it.copy(downloadedBytes = downloaded, totalBytes = total)
+                }
+            }.onSuccess { apkFile ->
+                _updateState.update {
+                    it.copy(isDownloading = false, downloadedApkFile = apkFile)
+                }
+                val launched = updateManager.installApk(apkFile)
+                if (!launched) {
+                    _snackbarMessage.value = "请在系统设置中允许「安装未知应用」，返回后点击「立即安装」"
+                }
+            }.onFailure { err ->
+                _updateState.update {
+                    it.copy(
+                        isDownloading = false,
+                        errorMessage = err.message ?: "安装包下载失败"
+                    )
+                }
+            }
+        }
+    }
+
+    fun installDownloadedUpdate() {
+        val file = _updateState.value.downloadedApkFile ?: return
+        val launched = updateManager.installApk(file)
+        if (!launched) {
+            _snackbarMessage.value = "请先在系统设置中开启「安装未知应用」权限"
         }
     }
 }

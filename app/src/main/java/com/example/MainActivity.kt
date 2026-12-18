@@ -14,18 +14,25 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.LibraryBooks
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -34,7 +41,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -48,6 +57,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
@@ -57,9 +69,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.ui.components.FloatingMiniAudioBar
 import com.example.ui.screens.AudioPlayerScreen
-import com.example.ui.screens.BookSourceManagerScreen
 import com.example.ui.screens.BookshelfScreen
-import com.example.ui.screens.DiscoverScreen
 import com.example.ui.screens.McpConnectScreen
 import com.example.ui.screens.MeScreen
 import com.example.ui.screens.ReaderScreen
@@ -71,7 +81,6 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 
 private const val ROUTE_HOME = "home"
-private const val ROUTE_SOURCES = "sources"
 private const val ROUTE_PLAYER = "player"
 private const val ROUTE_READER = "reader/{bookId}?chapter={chapter}&para={para}"
 
@@ -93,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
             MyApplicationTheme(darkTheme = prefs.darkMode) {
                 AiFreeAudioBookRoot(
+                    lifecycleOwner = this@MainActivity,
                     mainViewModel = mainViewModel,
                     openPlayerOnLaunch = openPlayerOnLaunch
                 )
@@ -103,6 +113,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun AiFreeAudioBookRoot(
+    lifecycleOwner: LifecycleOwner,
     mainViewModel: MainViewModel,
     openPlayerOnLaunch: Boolean
 ) {
@@ -111,14 +122,30 @@ private fun AiFreeAudioBookRoot(
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarMessage by mainViewModel.snackbarMessage.collectAsStateWithLifecycle()
     val audioState by mainViewModel.audioState.collectAsStateWithLifecycle()
+    val updateState by mainViewModel.updateState.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var pendingListenAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
+    // Auto-sync & live SSE stream while app is in foreground
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> mainViewModel.onAppForegrounded()
+                Lifecycle.Event.ON_PAUSE -> mainViewModel.onAppBackgrounded()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mainViewModel.onAppBackgrounded()
+        }
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        // Proceed with listening regardless of grant/deny (service degrades gracefully without crashing)
         pendingListenAction?.invoke()
         pendingListenAction = null
     }
@@ -169,7 +196,6 @@ private fun AiFreeAudioBookRoot(
     val tabs = remember {
         listOf(
             BottomTabItem("书架", Icons.Filled.LibraryBooks, Icons.Outlined.LibraryBooks, "tab_bookshelf"),
-            BottomTabItem("书城", Icons.Filled.Explore, Icons.Outlined.Explore, "tab_discover"),
             BottomTabItem("MCP 互联", Icons.Filled.Hub, Icons.Outlined.Hub, "tab_mcp"),
             BottomTabItem("我的", Icons.Filled.Person, Icons.Outlined.Person, "tab_me")
         )
@@ -238,33 +264,20 @@ private fun AiFreeAudioBookRoot(
                             viewModel = mainViewModel,
                             onOpenReader = { bookId -> openReaderRoute(bookId) },
                             onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
-                            onNavigateToDiscover = { selectedTab = 1 },
+                            onNavigateToMcp = { selectedTab = 1 },
                             bottomContentPadding = extraBottom
                         )
-                        1 -> DiscoverScreen(
-                            viewModel = mainViewModel,
-                            onOpenSourceManager = { navController.navigate(ROUTE_SOURCES) },
-                            onNavigateToMcp = { selectedTab = 2 },
-                            bottomContentPadding = extraBottom
-                        )
-                        2 -> McpConnectScreen(
+                        1 -> McpConnectScreen(
                             viewModel = mainViewModel,
                             bottomContentPadding = extraBottom
                         )
-                        3 -> MeScreen(
+                        2 -> MeScreen(
                             viewModel = mainViewModel,
                             bottomContentPadding = extraBottom
                         )
                     }
                 }
             }
-        }
-
-        composable(ROUTE_SOURCES) {
-            BookSourceManagerScreen(
-                viewModel = mainViewModel,
-                onBack = { navController.popBackStack() }
-            )
         }
 
         composable(
@@ -302,5 +315,114 @@ private fun AiFreeAudioBookRoot(
                 }
             )
         }
+    }
+
+    if (updateState.showDialog && updateState.availableRelease != null) {
+        val rel = updateState.availableRelease!!
+        AlertDialog(
+            onDismissRequest = { mainViewModel.dismissUpdateDialog() },
+            title = { Text("发现新版本 ${rel.tagName}") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "当前版本：v${BuildConfig.VERSION_NAME} → 最新版本：v${rel.versionName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TomatoRed
+                    )
+                    if (rel.apkSizeBytes > 0L) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = String.format(
+                                java.util.Locale.US,
+                                "安装包大小：%.2f MB",
+                                rel.apkSizeBytes / (1024.0 * 1024.0)
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = rel.releaseNotes,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (updateState.isDownloading) {
+                        Spacer(Modifier.height(12.dp))
+                        val progress = if (updateState.totalBytes > 0L) {
+                            (updateState.downloadedBytes.toFloat() / updateState.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            -1f
+                        }
+                        if (progress >= 0f) {
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                color = TomatoRed,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = String.format(
+                                    java.util.Locale.US,
+                                    "正在下载：%.2f / %.2f MB (%d%%)",
+                                    updateState.downloadedBytes / (1024.0 * 1024.0),
+                                    updateState.totalBytes / (1024.0 * 1024.0),
+                                    (progress * 100).toInt()
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = TomatoRed,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = String.format(
+                                    java.util.Locale.US,
+                                    "正在下载：%.2f MB…",
+                                    updateState.downloadedBytes / (1024.0 * 1024.0)
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    updateState.errorMessage?.let { err ->
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "下载失败：$err",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (updateState.downloadedApkFile != null && !updateState.isDownloading) {
+                    Button(
+                        onClick = { mainViewModel.installDownloadedUpdate() },
+                        colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
+                    ) {
+                        Text("立即安装")
+                    }
+                } else {
+                    Button(
+                        onClick = { mainViewModel.downloadAndInstallUpdate() },
+                        enabled = !updateState.isDownloading,
+                        colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
+                    ) {
+                        Text(if (updateState.isDownloading) "下载中…" else "立即下载并安装")
+                    }
+                }
+            },
+            dismissButton = {
+                if (!updateState.isDownloading) {
+                    TextButton(onClick = { mainViewModel.dismissUpdateDialog() }) {
+                        Text("稍后再说")
+                    }
+                }
+            }
+        )
     }
 }
