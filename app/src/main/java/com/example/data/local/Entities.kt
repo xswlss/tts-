@@ -33,9 +33,93 @@ enum class PageTurnMode(val label: String) {
 }
 
 enum class TtsEngineType(val displayName: String, val subtitle: String) {
-    SYSTEM_TTS("Android 系统 TTS", "开箱即用 · 兼容系统与 TTS Server"),
-    EDGE_TTS_PROXY("Edge-TTS 代理接口", "兼容 OpenAI /v1/audio/speech · 微软晓晓主力"),
-    AZURE_SPEECH("Azure Speech API", "微软官方 Neural 语音合成")
+    SYSTEM_TTS("Android 系统语音", "离线开箱即用 · 兼容系统与本机语音插件"),
+    EDGE_TTS_PROXY("Edge-TTS / OpenAI 兼容接口", "标准 /v1/audio/speech 协议 · 微软晓晓主力"),
+    AZURE_SPEECH("微软 Azure Speech API", "官方高拟真 Neural 语音合成"),
+    CUSTOM_HTTP("自定义 HTTP TTS 接口", "自由对接 GPT-SoVITS / Fish-Speech / CosyVoice / 火山 / MiniMax 等")
+}
+
+data class CustomTtsPreset(
+    val id: String,
+    val name: String,
+    val method: String,
+    val urlHint: String,
+    val headersTemplate: String,
+    val bodyTemplate: String,
+    val defaultVoice: String,
+    val responseFormat: String, // "audio" | "json_base64" | "json_hex" | "json_url"
+    val jsonAudioField: String
+)
+
+object CustomTtsPresets {
+    val all = listOf(
+        CustomTtsPreset(
+            id = "openai_compat",
+            name = "OpenAI / 兼容接口",
+            method = "POST",
+            urlHint = "https://api.openai.com/v1/audio/speech",
+            headersTemplate = "Authorization: Bearer YOUR_API_KEY",
+            bodyTemplate = """{"model":"tts-1-hd","input":"{{text}}","voice":"{{voice}}","speed":{{speed}},"response_format":"mp3"}""",
+            defaultVoice = "alloy",
+            responseFormat = "audio",
+            jsonAudioField = ""
+        ),
+        CustomTtsPreset(
+            id = "gpt_sovits",
+            name = "GPT-SoVITS",
+            method = "POST",
+            urlHint = "http://127.0.0.1:9880/tts",
+            headersTemplate = "",
+            bodyTemplate = """{"text":"{{text}}","text_lang":"zh","ref_audio_path":"{{voice}}","prompt_lang":"zh","speed_factor":{{speed}},"media_type":"mp3"}""",
+            defaultVoice = "ref.wav",
+            responseFormat = "audio",
+            jsonAudioField = ""
+        ),
+        CustomTtsPreset(
+            id = "fish_speech",
+            name = "Fish-Speech",
+            method = "POST",
+            urlHint = "http://127.0.0.1:8080/v1/tts",
+            headersTemplate = "Authorization: Bearer YOUR_KEY",
+            bodyTemplate = """{"text":"{{text}}","reference_id":"{{voice}}","format":"mp3"}""",
+            defaultVoice = "default",
+            responseFormat = "audio",
+            jsonAudioField = ""
+        ),
+        CustomTtsPreset(
+            id = "cosyvoice",
+            name = "CosyVoice / IndexTTS",
+            method = "POST",
+            urlHint = "http://127.0.0.1:50000/tts",
+            headersTemplate = "",
+            bodyTemplate = """{"text":"{{text}}","speaker":"{{voice}}","speed":{{speed}}}""",
+            defaultVoice = "中文女",
+            responseFormat = "audio",
+            jsonAudioField = ""
+        ),
+        CustomTtsPreset(
+            id = "minimax",
+            name = "MiniMax 语音",
+            method = "POST",
+            urlHint = "https://api.minimax.chat/v1/t2a_v2",
+            headersTemplate = "Authorization: Bearer YOUR_API_KEY",
+            bodyTemplate = """{"model":"speech-02-hd","text":"{{text}}","voice_setting":{"voice_id":"{{voice}}","speed":{{speed}}},"audio_setting":{"format":"mp3"}}""",
+            defaultVoice = "female-shaonv",
+            responseFormat = "json_hex",
+            jsonAudioField = "data.audio"
+        ),
+        CustomTtsPreset(
+            id = "elevenlabs",
+            name = "ElevenLabs",
+            method = "POST",
+            urlHint = "https://api.elevenlabs.io/v1/text-to-speech/{{voice}}",
+            headersTemplate = "xi-api-key: YOUR_API_KEY\nAccept: audio/mpeg",
+            bodyTemplate = """{"text":"{{text}}","model_id":"eleven_multilingual_v2"}""",
+            defaultVoice = "21m00Tcm4TlvDq8ikWAM",
+            responseFormat = "audio",
+            jsonAudioField = ""
+        )
+    )
 }
 
 enum class SleepTimerMode(val label: String, val minutes: Int?) {
@@ -119,7 +203,8 @@ data class BookEntity(
     val aiWarningNotes: String = "",
     val aiRating: Float = 0f,
     val aiUpdatedAt: Long = 0L,
-    val category: String = "未分类"
+    val category: String = "未分类",
+    val audioChaptersCount: Int = 0
 ) {
     val isLocal: Boolean
         get() = sourceType == BookSourceType.LOCAL_TXT.name || sourceType == BookSourceType.LOCAL_EPUB.name
@@ -154,7 +239,13 @@ data class ChapterEntity(
     val remoteUrl: String? = null,
     val content: String? = null,
     val wordCount: Int = 0,
-    val isCached: Boolean = false
+    val isCached: Boolean = false,
+    val hasCloudAudio: Boolean = false,
+    val audioDurationMs: Long = 0L,
+    val audioVoiceLabel: String? = null,
+    val audioLocalPath: String? = null,
+    val audioAlignmentJson: String? = null,
+    val audioAlignmentMode: String? = null
 )
 
 @Entity(

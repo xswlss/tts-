@@ -7,10 +7,12 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.BookEntity
 import com.example.data.local.BookSourceType
 import com.example.data.local.BookmarkEntity
+import com.example.data.local.BuiltinGuideSeeder
 import com.example.data.local.ChapterEntity
 import com.example.data.local.ReadingStatsEntity
 import com.example.data.local.TotalStatsSummary
 import com.example.data.local.UserPreferencesRepository
+import com.example.data.network.ChapterAudioCueDto
 import com.example.data.network.ClientDownloadTaskDto
 import com.example.data.network.DeviceNotApprovedException
 import com.example.data.network.DeviceRequestResponse
@@ -22,9 +24,12 @@ import com.example.data.network.toSyncDto
 import com.example.data.parser.BookImportMetadata
 import com.example.data.parser.BookImporter
 import com.example.data.parser.ImportProgress
+import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -33,6 +38,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 data class SyncOutcome(
@@ -40,6 +46,14 @@ data class SyncOutcome(
     val addedTitles: List<String>,
     val removedCount: Int,
     val pendingTasks: List<ClientDownloadTaskDto>
+)
+
+data class ResolvedChapterAudio(
+    val audioFile: File,
+    val durationMs: Long,
+    val voiceLabel: String,
+    val alignmentMode: String,
+    val cues: List<ChapterAudioCueDto>
 )
 
 class BookRepository(
@@ -50,6 +64,10 @@ class BookRepository(
 ) {
     private val importer = BookImporter(context, database)
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeAudioDownloads = ConcurrentHashMap<String, Deferred<ResolvedChapterAudio?>>()
+    private val chapterAudioCacheDir: File by lazy {
+        File(context.cacheDir, "chapter_audio").apply { mkdirs() }
+    }
 
     fun observeBooks(): Flow<List<BookEntity>> = database.bookDao().observeAllBooks()
 
@@ -93,6 +111,30 @@ class BookRepository(
 
     suspend fun getChapterSummariesOnce(bookId: String): List<ChapterEntity> =
         database.chapterDao().getChapterSummariesOnce(bookId)
+
+    suspend fun getBookChapters(bookId: String): List<ChapterEntity> =
+        database.chapterDao().getChapterSummariesOnce(bookId)
+
+    suspend fun ensureDefaultGuideBookSeeded() = withContext(Dispatchers.IO) {
+        val prefs = preferences.preferencesFlow.first()
+        if (prefs.hasSeededGuideBook) return@withContext
+        val existing = database.bookDao().getBookById(BuiltinGuideSeeder.GUIDE_BOOK_ID)
+        if (existing == null) {
+            val (book, chapters) = BuiltinGuideSeeder.buildGuideBook()
+            database.bookDao().upsertBook(book)
+            database.chapterDao().deleteChaptersForBook(book.id)
+            database.chapterDao().insertChapters(chapters)
+        }
+        preferences.markGuideBookSeeded()
+    }
+
+    suspend fun restoreDefaultGuideBook() = withContext(Dispatchers.IO) {
+        val (book, chapters) = BuiltinGuideSeeder.buildGuideBook()
+        database.bookDao().upsertBook(book)
+        database.chapterDao().deleteChaptersForBook(book.id)
+        database.chapterDao().insertChapters(chapters)
+        preferences.markGuideBookSeeded()
+    }
 
     private suspend fun <T> handleAuthFailure(result: Result<T>): Result<T> {
         val err = result.exceptionOrNull()
@@ -335,8 +377,18 @@ class BookRepository(
         val existingByIndex = database.chapterDao().getAllChaptersOnce(book.id).associateBy { it.chapterIndex }
         val merged = summaries.map { ch ->
             val old = existingByIndex[ch.index]
-            if (old != null && old.isCached && !old.content.isNullOrBlank()) {
-                old.copy(title = ch.title, wordCount = ch.wordCount.takeIf { it > 0 } ?: old.wordCount)
+            if (old != null) {
+                val preserveCache = old.isCached && !old.content.isNullOrBlank()
+                old.copy(
+                    title = ch.title.ifBlank { old.title },
+                    remoteUrl = ch.url ?: old.remoteUrl,
+                    wordCount = ch.wordCount.takeIf { it > 0 } ?: old.wordCount,
+                    isCached = preserveCache,
+                    hasCloudAudio = ch.hasAudio || old.hasCloudAudio,
+                    audioDurationMs = ch.audioDurationMs.takeIf { it > 0L } ?: old.audioDurationMs,
+                    audioVoiceLabel = ch.audioVoiceLabel?.takeIf { it.isNotBlank() } ?: old.audioVoiceLabel,
+                    audioAlignmentMode = ch.alignmentMode?.takeIf { it.isNotBlank() } ?: old.audioAlignmentMode
+                )
             } else {
                 ChapterEntity(
                     bookId = book.id,
@@ -344,12 +396,189 @@ class BookRepository(
                     title = ch.title,
                     remoteUrl = ch.url,
                     wordCount = ch.wordCount,
-                    isCached = false
+                    isCached = false,
+                    hasCloudAudio = ch.hasAudio,
+                    audioDurationMs = ch.audioDurationMs,
+                    audioVoiceLabel = ch.audioVoiceLabel,
+                    audioAlignmentMode = ch.alignmentMode
                 )
             }
         }
         database.chapterDao().insertChapters(merged)
-        database.bookDao().upsertBook(book.copy(totalChapters = summaries.size))
+        val audioCount = merged.count { it.hasCloudAudio }
+        database.bookDao().upsertBook(
+            book.copy(
+                totalChapters = maxOf(book.totalChapters, summaries.size),
+                audioChaptersCount = maxOf(book.audioChaptersCount, audioCount)
+            )
+        )
+    }
+
+    suspend fun resolveChapterAudio(
+        bookId: String,
+        chapterIndex: Int,
+        forceCheckRemote: Boolean = false
+    ): ResolvedChapterAudio? = withContext(Dispatchers.IO) {
+        val key = "$bookId#$chapterIndex"
+        val existingTask = activeAudioDownloads[key]
+        if (existingTask != null && existingTask.isActive) {
+            return@withContext runCatching { existingTask.await() }.getOrNull()
+        }
+
+        val deferred = backgroundScope.async {
+            try {
+                resolveChapterAudioInternal(bookId, chapterIndex, forceCheckRemote)
+            } finally {
+                activeAudioDownloads.remove(key)
+            }
+        }
+        activeAudioDownloads[key] = deferred
+        runCatching { deferred.await() }.getOrNull()
+    }
+
+    private suspend fun resolveChapterAudioInternal(
+        bookId: String,
+        chapterIndex: Int,
+        forceCheckRemote: Boolean
+    ): ResolvedChapterAudio? {
+        val chapter = database.chapterDao().getChapter(bookId, chapterIndex)
+        val existingPath = chapter?.audioLocalPath
+        if (!forceCheckRemote && !existingPath.isNullOrBlank()) {
+            val file = File(existingPath)
+            if (file.exists() && file.length() > 256L) {
+                file.setLastModified(System.currentTimeMillis())
+                val cues = parseAlignmentCues(chapter.audioAlignmentJson)
+                return ResolvedChapterAudio(
+                    audioFile = file,
+                    durationMs = chapter.audioDurationMs,
+                    voiceLabel = chapter.audioVoiceLabel.orEmpty().ifBlank { "云端精制音轨" },
+                    alignmentMode = chapter.audioAlignmentMode.orEmpty().ifBlank { if (cues.isNotEmpty()) "cues" else "auto_weighted" },
+                    cues = cues
+                )
+            }
+        }
+
+        val prefs = preferences.preferencesFlow.first()
+        if (!prefs.isCloudApproved) return null
+
+        val book = database.bookDao().getBookById(bookId)
+        val mayHaveCloudAudio = forceCheckRemote ||
+            chapter?.hasCloudAudio == true ||
+            (book != null && book.audioChaptersCount > 0)
+
+        if (!mayHaveCloudAudio && !forceCheckRemote) {
+            return null
+        }
+
+        val metaResult = handleAuthFailure(
+            mcpClient.fetchChapterAudioMeta(
+                baseUrl = prefs.mcpServerUrl,
+                deviceId = prefs.deviceId,
+                deviceToken = prefs.deviceToken,
+                bookId = bookId,
+                chapterIndex = chapterIndex
+            )
+        )
+        val meta = metaResult.getOrNull() ?: return null
+
+        val safeBookDir = File(chapterAudioCacheDir, sanitizeCacheName(bookId)).apply { mkdirs() }
+        val ext = when {
+            meta.mimeType.contains("wav", ignoreCase = true) -> "wav"
+            meta.mimeType.contains("ogg", ignoreCase = true) -> "ogg"
+            meta.mimeType.contains("opus", ignoreCase = true) -> "opus"
+            meta.mimeType.contains("mp4", ignoreCase = true) || meta.mimeType.contains("m4a", ignoreCase = true) -> "m4a"
+            meta.mimeType.contains("aac", ignoreCase = true) -> "aac"
+            meta.mimeType.contains("flac", ignoreCase = true) -> "flac"
+            else -> "mp3"
+        }
+        val destFile = File(safeBookDir, "ch_${chapterIndex}.$ext")
+        val streamPath = meta.streamPath.ifBlank {
+            val encodedId = java.net.URLEncoder.encode(bookId, "UTF-8")
+            "/api/books/$encodedId/chapter/$chapterIndex/audio/stream"
+        }
+
+        if (!destFile.exists() || destFile.length() <= 256L) {
+            val dl = handleAuthFailure(
+                mcpClient.downloadChapterAudioFile(
+                    baseUrl = prefs.mcpServerUrl,
+                    deviceId = prefs.deviceId,
+                    deviceToken = prefs.deviceToken,
+                    streamPath = streamPath,
+                    destFile = destFile
+                )
+            )
+            if (dl.isFailure || !destFile.exists() || destFile.length() <= 256L) {
+                destFile.delete()
+                return null
+            }
+            trimChapterAudioCacheIfNeeded(keepFile = destFile)
+        } else {
+            destFile.setLastModified(System.currentTimeMillis())
+        }
+
+        val cuesJson = if (meta.cues.isNotEmpty()) mcpClient.gson.toJson(meta.cues) else null
+        database.chapterDao().updateChapterAudio(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            hasCloudAudio = true,
+            durationMs = meta.durationMs,
+            voiceLabel = meta.voiceLabel.ifBlank { "云端精制音轨" },
+            localPath = destFile.absolutePath,
+            alignmentJson = cuesJson,
+            alignmentMode = meta.alignmentMode.ifBlank { if (meta.cues.isNotEmpty()) "cues" else "estimated" }
+        )
+
+        return ResolvedChapterAudio(
+            audioFile = destFile,
+            durationMs = meta.durationMs,
+            voiceLabel = meta.voiceLabel.ifBlank { "云端精制音轨" },
+            alignmentMode = meta.alignmentMode.ifBlank { if (meta.cues.isNotEmpty()) "cues" else "estimated" },
+            cues = meta.cues
+        )
+    }
+
+    fun prefetchUpcomingChapterAudio(bookId: String, currentChapterIndex: Int, totalChapters: Int) {
+        backgroundScope.launch {
+            val prefs = preferences.preferencesFlow.first()
+            if (!prefs.isCloudApproved || !prefs.preferCloudChapterAudio) return@launch
+            val count = prefs.audioPrefetchChapterCount.coerceIn(1, 5)
+            for (offset in 1..count) {
+                val nextIdx = currentChapterIndex + offset
+                if (totalChapters > 0 && nextIdx >= totalChapters) break
+                val ch = database.chapterDao().getChapter(bookId, nextIdx) ?: continue
+                if (!ch.hasCloudAudio) continue
+                val existingFile = ch.audioLocalPath?.let { File(it) }
+                if (existingFile != null && existingFile.exists() && existingFile.length() > 256L) continue
+                runCatching {
+                    resolveChapterAudio(bookId, nextIdx, forceCheckRemote = false)
+                }
+            }
+        }
+    }
+
+    private fun parseAlignmentCues(json: String?): List<ChapterAudioCueDto> {
+        if (json.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val type = object : TypeToken<List<ChapterAudioCueDto>>() {}.type
+            mcpClient.gson.fromJson<List<ChapterAudioCueDto>>(json, type) ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun sanitizeCacheName(raw: String): String =
+        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "book" }
+
+    private fun trimChapterAudioCacheIfNeeded(keepFile: File) {
+        val allFiles = chapterAudioCacheDir.walkTopDown().filter { it.isFile && !it.name.endsWith(".tmp") }.toList()
+        val total = allFiles.sumOf { it.length() }
+        val maxBytes = 180L * 1024L * 1024L // 180 MB LRU cap for pre-rendered chapter audio
+        if (total <= maxBytes) return
+        var current = total
+        for (f in allFiles.sortedBy { it.lastModified() }) {
+            if (current <= maxBytes * 6 / 10) break
+            if (f.absolutePath == keepFile.absolutePath) continue
+            val len = f.length()
+            if (f.delete()) current -= len
+        }
     }
 
     // ==================== Device Approval Pairing Flow ====================
@@ -479,9 +708,11 @@ class BookRepository(
                             aiReviewSummary = if (useRemoteAi) dto.aiReviewSummary else existing.aiReviewSummary,
                             aiWarningNotes = if (useRemoteAi) dto.aiWarningNotes else existing.aiWarningNotes,
                             aiRating = if (useRemoteAi && dto.aiRating > 0f) dto.aiRating else existing.aiRating,
-                            aiUpdatedAt = maxOf(dto.aiUpdatedAt, existing.aiUpdatedAt)
+                            aiUpdatedAt = maxOf(dto.aiUpdatedAt, existing.aiUpdatedAt),
+                            audioChaptersCount = dto.audioChaptersCount
                         )
-                        if (!updatedEntity.isLocal && dto.totalChapters > existing.totalChapters) {
+                        val audioChanged = dto.audioChaptersCount != existing.audioChaptersCount
+                        if ((!updatedEntity.isLocal && dto.totalChapters > existing.totalChapters) || audioChanged) {
                             booksNeedingTocRefresh.add(updatedEntity)
                         }
                         updatedEntity
@@ -508,9 +739,10 @@ class BookRepository(
                             aiWarningNotes = dto.aiWarningNotes,
                             aiRating = dto.aiRating,
                             aiUpdatedAt = dto.aiUpdatedAt,
-                            category = dto.category
+                            category = dto.category,
+                            audioChaptersCount = dto.audioChaptersCount
                         )
-                        if (!newEntity.isLocal) {
+                        if (!newEntity.isLocal || dto.audioChaptersCount > 0) {
                             booksNeedingTocRefresh.add(newEntity)
                         }
                         newEntity
@@ -611,13 +843,16 @@ class BookRepository(
     // Cache Management
     suspend fun calculateCacheSizeBytes(): Long = withContext(Dispatchers.IO) {
         val ttsCacheDir = File(context.cacheDir, "tts_audio")
-        val audioBytes = ttsCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val ttsBytes = ttsCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val chapterAudioBytes = chapterAudioCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
         val chapterBytes = database.chapterDao().getRemoteCacheBytes()
-        audioBytes + chapterBytes
+        ttsBytes + chapterAudioBytes + chapterBytes
     }
 
     suspend fun clearLocalCaches() = withContext(Dispatchers.IO) {
         File(context.cacheDir, "tts_audio").deleteRecursively()
+        chapterAudioCacheDir.deleteRecursively()
+        chapterAudioCacheDir.mkdirs()
         database.chapterDao().clearRemoteChapterCaches()
     }
 }

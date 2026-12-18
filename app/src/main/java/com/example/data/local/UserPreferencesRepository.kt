@@ -41,6 +41,18 @@ data class AppPreferences(
     val azureRegion: String = "eastasia",
     val edgeProxyUrl: String = "",
     val edgeProxyApiKey: String = "",
+    // Custom HTTP TTS & Cloud Audio Smart Scheduling
+    val customTtsName: String = "自定义 HTTP TTS",
+    val customTtsUrl: String = "",
+    val customTtsMethod: String = "POST",
+    val customTtsHeaders: String = "",
+    val customTtsBodyTemplate: String = """{"text":"{{text}}","voice":"{{voice}}","speed":{{speed}}}""",
+    val customTtsVoice: String = "default",
+    val customTtsResponseFormat: String = "audio", // "audio" | "json_base64" | "json_hex" | "json_url"
+    val customTtsJsonAudioField: String = "data.audio",
+    val preferCloudChapterAudio: Boolean = true,
+    val autoFallbackToSystemTts: Boolean = true,
+    val audioPrefetchChapterCount: Int = 2,
     // Cloud server & per-device approval credentials
     val mcpServerUrl: String = "",
     val mcpAuthToken: String = "",
@@ -50,7 +62,8 @@ data class AppPreferences(
     val deviceToken: String = "",
     val deviceApprovalStatus: String = "unregistered", // unregistered | pending | approved | rejected | revoked
     val pairingCode: String = "",
-    val lastMcpSyncTime: Long = 0L
+    val lastMcpSyncTime: Long = 0L,
+    val hasSeededGuideBook: Boolean = false
 ) {
     val isCloudApproved: Boolean
         get() = mcpServerUrl.isNotBlank() &&
@@ -92,6 +105,17 @@ class UserPreferencesRepository(private val context: Context) {
         val AZURE_REGION = stringPreferencesKey("azure_region")
         val EDGE_PROXY_URL = stringPreferencesKey("edge_proxy_url")
         val EDGE_PROXY_KEY = stringPreferencesKey("edge_proxy_key")
+        val CUSTOM_TTS_NAME = stringPreferencesKey("custom_tts_name")
+        val CUSTOM_TTS_URL = stringPreferencesKey("custom_tts_url")
+        val CUSTOM_TTS_METHOD = stringPreferencesKey("custom_tts_method")
+        val CUSTOM_TTS_HEADERS = stringPreferencesKey("custom_tts_headers")
+        val CUSTOM_TTS_BODY = stringPreferencesKey("custom_tts_body")
+        val CUSTOM_TTS_VOICE = stringPreferencesKey("custom_tts_voice")
+        val CUSTOM_TTS_FORMAT = stringPreferencesKey("custom_tts_format")
+        val CUSTOM_TTS_JSON_FIELD = stringPreferencesKey("custom_tts_json_field")
+        val PREFER_CLOUD_AUDIO = booleanPreferencesKey("prefer_cloud_chapter_audio")
+        val AUTO_FALLBACK_SYSTEM = booleanPreferencesKey("auto_fallback_system_tts")
+        val AUDIO_PREFETCH_COUNT = intPreferencesKey("audio_prefetch_chapter_count")
 
         val MCP_URL = stringPreferencesKey("mcp_server_url")
         val MCP_TOKEN = stringPreferencesKey("mcp_auth_token")
@@ -102,6 +126,7 @@ class UserPreferencesRepository(private val context: Context) {
         val DEVICE_STATUS = stringPreferencesKey("cloud_device_status")
         val PAIRING_CODE = stringPreferencesKey("cloud_pairing_code")
         val LAST_MCP_SYNC = longPreferencesKey("last_mcp_sync")
+        val HAS_SEEDED_GUIDE_BOOK = booleanPreferencesKey("has_seeded_guide_book")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.appDataStore.data.map { prefs ->
@@ -130,6 +155,18 @@ class UserPreferencesRepository(private val context: Context) {
             azureRegion = prefs[Keys.AZURE_REGION] ?: "eastasia",
             edgeProxyUrl = prefs[Keys.EDGE_PROXY_URL] ?: "",
             edgeProxyApiKey = prefs[Keys.EDGE_PROXY_KEY] ?: "",
+            customTtsName = prefs[Keys.CUSTOM_TTS_NAME] ?: "自定义 HTTP TTS",
+            customTtsUrl = prefs[Keys.CUSTOM_TTS_URL] ?: "",
+            customTtsMethod = prefs[Keys.CUSTOM_TTS_METHOD] ?: "POST",
+            customTtsHeaders = prefs[Keys.CUSTOM_TTS_HEADERS] ?: "",
+            customTtsBodyTemplate = prefs[Keys.CUSTOM_TTS_BODY]
+                ?: """{"text":"{{text}}","voice":"{{voice}}","speed":{{speed}}}""",
+            customTtsVoice = prefs[Keys.CUSTOM_TTS_VOICE] ?: "default",
+            customTtsResponseFormat = prefs[Keys.CUSTOM_TTS_FORMAT] ?: "audio",
+            customTtsJsonAudioField = prefs[Keys.CUSTOM_TTS_JSON_FIELD] ?: "data.audio",
+            preferCloudChapterAudio = prefs[Keys.PREFER_CLOUD_AUDIO] ?: true,
+            autoFallbackToSystemTts = prefs[Keys.AUTO_FALLBACK_SYSTEM] ?: true,
+            audioPrefetchChapterCount = (prefs[Keys.AUDIO_PREFETCH_COUNT] ?: 2).coerceIn(1, 5),
             mcpServerUrl = prefs[Keys.MCP_URL] ?: "",
             mcpAuthToken = prefs[Keys.MCP_TOKEN] ?: "",
             deviceId = prefs[Keys.DEVICE_ID] ?: "",
@@ -138,7 +175,8 @@ class UserPreferencesRepository(private val context: Context) {
             deviceToken = prefs[Keys.DEVICE_TOKEN] ?: "",
             deviceApprovalStatus = prefs[Keys.DEVICE_STATUS] ?: "unregistered",
             pairingCode = prefs[Keys.PAIRING_CODE] ?: "",
-            lastMcpSyncTime = prefs[Keys.LAST_MCP_SYNC] ?: 0L
+            lastMcpSyncTime = prefs[Keys.LAST_MCP_SYNC] ?: 0L,
+            hasSeededGuideBook = prefs[Keys.HAS_SEEDED_GUIDE_BOOK] ?: false
         )
     }
 
@@ -233,7 +271,18 @@ class UserPreferencesRepository(private val context: Context) {
         azureApiKey: String? = null,
         azureRegion: String? = null,
         edgeProxyUrl: String? = null,
-        edgeProxyApiKey: String? = null
+        edgeProxyApiKey: String? = null,
+        customTtsName: String? = null,
+        customTtsUrl: String? = null,
+        customTtsMethod: String? = null,
+        customTtsHeaders: String? = null,
+        customTtsBodyTemplate: String? = null,
+        customTtsVoice: String? = null,
+        customTtsResponseFormat: String? = null,
+        customTtsJsonAudioField: String? = null,
+        preferCloudChapterAudio: Boolean? = null,
+        autoFallbackToSystemTts: Boolean? = null,
+        audioPrefetchChapterCount: Int? = null
     ) {
         context.appDataStore.edit { prefs ->
             engineType?.let { prefs[Keys.TTS_ENGINE] = it.name }
@@ -244,6 +293,17 @@ class UserPreferencesRepository(private val context: Context) {
             azureRegion?.let { prefs[Keys.AZURE_REGION] = it.trim().ifEmpty { "eastasia" } }
             edgeProxyUrl?.let { prefs[Keys.EDGE_PROXY_URL] = it.trim() }
             edgeProxyApiKey?.let { prefs[Keys.EDGE_PROXY_KEY] = it.trim() }
+            customTtsName?.let { prefs[Keys.CUSTOM_TTS_NAME] = it.trim().ifEmpty { "自定义 HTTP TTS" } }
+            customTtsUrl?.let { prefs[Keys.CUSTOM_TTS_URL] = it.trim() }
+            customTtsMethod?.let { prefs[Keys.CUSTOM_TTS_METHOD] = if (it.equals("GET", true)) "GET" else "POST" }
+            customTtsHeaders?.let { prefs[Keys.CUSTOM_TTS_HEADERS] = it.trim() }
+            customTtsBodyTemplate?.let { prefs[Keys.CUSTOM_TTS_BODY] = it.trim() }
+            customTtsVoice?.let { prefs[Keys.CUSTOM_TTS_VOICE] = it.trim().ifEmpty { "default" } }
+            customTtsResponseFormat?.let { prefs[Keys.CUSTOM_TTS_FORMAT] = it.trim() }
+            customTtsJsonAudioField?.let { prefs[Keys.CUSTOM_TTS_JSON_FIELD] = it.trim() }
+            preferCloudChapterAudio?.let { prefs[Keys.PREFER_CLOUD_AUDIO] = it }
+            autoFallbackToSystemTts?.let { prefs[Keys.AUTO_FALLBACK_SYSTEM] = it }
+            audioPrefetchChapterCount?.let { prefs[Keys.AUDIO_PREFETCH_COUNT] = it.coerceIn(1, 5) }
         }
     }
 
@@ -259,6 +319,12 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun updateLastMcpSyncTime(timestamp: Long) {
         context.appDataStore.edit { prefs ->
             prefs[Keys.LAST_MCP_SYNC] = timestamp
+        }
+    }
+
+    suspend fun markGuideBookSeeded() {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.HAS_SEEDED_GUIDE_BOOK] = true
         }
     }
 

@@ -212,6 +212,46 @@ export class CloudStorageManager {
     }
   }
 
+  async uploadRelativeFile(localPath: string): Promise<{ uploaded: boolean; cloudPath?: string }> {
+    const configured = await this.isConfigured();
+    if (!configured || !fs.existsSync(localPath)) {
+      return { uploaded: false };
+    }
+    try {
+      const rel = this.toRelativePath(localPath);
+      await this.rcloneCopyTo(localPath, this.remoteTarget(rel));
+      return { uploaded: true, cloudPath: rel };
+    } catch (err: any) {
+      console.error(`[CloudStorage] Audio/file upload failed (${localPath}):`, err?.message ?? err);
+      return { uploaded: false };
+    }
+  }
+
+  async ensureRelativeFileLocal(localPath: string | undefined, cloudPath: string | undefined): Promise<string | null> {
+    if (localPath && fs.existsSync(localPath)) {
+      return localPath;
+    }
+    if (!cloudPath) return null;
+    const configured = await this.isConfigured();
+    if (!configured) return null;
+    try {
+      const dest = localPath ? path.resolve(localPath) : path.join(this.booksDir, cloudPath);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      await this.rcloneCopyTo(this.remoteTarget(cloudPath), dest);
+      return fs.existsSync(dest) ? dest : null;
+    } catch (err: any) {
+      console.error(`[CloudStorage] Audio/file download failed (${cloudPath}):`, err?.message ?? err);
+      return null;
+    }
+  }
+
+  async deleteRelativeFile(cloudPath: string | undefined): Promise<void> {
+    if (!cloudPath) return;
+    const configured = await this.isConfigured();
+    if (!configured) return;
+    await this.rcloneDeleteFile(this.remoteTarget(cloudPath));
+  }
+
   /**
    * Evicts least-recently-used local cached files for books that are safely backed up on Google Drive.
    * Never deletes files that have NOT yet been uploaded to Google Drive.

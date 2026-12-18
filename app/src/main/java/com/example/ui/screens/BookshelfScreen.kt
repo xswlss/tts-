@@ -8,6 +8,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
@@ -56,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -400,6 +403,81 @@ fun BookshelfScreen(
             }
         }
 
+        // Quick 1-tap Resume / Listen strip for the most recent book
+        val recentBook = filteredBooks.firstOrNull()
+        AnimatedVisibility(visible = !manageMode && searchQuery.isBlank() && recentBook != null) {
+            recentBook?.let { topBook ->
+                Card(
+                    onClick = { onOpenReader(topBook.id) },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("bookshelf_quick_resume_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "最近在看 · ${topBook.title}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "第 ${topBook.currentChapterIndex + 1} 章 · 已读 ${topBook.progressPercent}%（点卡片续读）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            onClick = { onStartListening(topBook.id) },
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color.Transparent,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("quick_resume_listen_button")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(vertical = 6.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(TomatoGradientBrush)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Headphones,
+                                        contentDescription = "一键听书",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = "一键听书",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (filteredBooks.isEmpty()) {
             EmptyBookshelfView(
                 isSearchResult = searchQuery.isNotBlank(),
@@ -441,6 +519,7 @@ fun BookshelfScreen(
                                 selectedIds = setOf(book.id)
                             }
                         },
+                        onQuickListen = { onStartListening(book.id) },
                         onOpenDetail = { detailBook = book }
                     )
                 }
@@ -475,6 +554,7 @@ fun BookshelfScreen(
                                 selectedIds = setOf(book.id)
                             }
                         },
+                        onQuickListen = { onStartListening(book.id) },
                         onOpenDetail = { detailBook = book }
                     )
                 }
@@ -518,6 +598,7 @@ private fun BookshelfGridItem(
     isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onQuickListen: () -> Unit,
     onOpenDetail: () -> Unit
 ) {
     val hasAi = book.aiReviewSummary.isNotBlank() || book.aiTagsJson.length > 4
@@ -578,6 +659,32 @@ private fun BookshelfGridItem(
                     }
                 }
             }
+            if (!manageMode) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onQuickListen)
+                        .testTag("grid_quick_listen_${book.id}"),
+                    contentAlignment = Alignment.BottomEnd
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(6.dp)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.58f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Headphones,
+                            contentDescription = "快速听书 ${book.title}",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(6.dp))
@@ -627,6 +734,7 @@ private fun BookshelfListItem(
     isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onQuickListen: () -> Unit,
     onOpenDetail: () -> Unit
 ) {
     val aiTags = remember(book.aiTagsJson) { parseAiTags(book.aiTagsJson) }
@@ -707,6 +815,16 @@ private fun BookshelfListItem(
                 }
             }
             if (!manageMode) {
+                IconButton(
+                    onClick = onQuickListen,
+                    modifier = Modifier.testTag("list_quick_listen_${book.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Headphones,
+                        contentDescription = "直接听书",
+                        tint = TomatoRed
+                    )
+                }
                 IconButton(onClick = onOpenDetail) {
                     Icon(
                         imageVector = Icons.Filled.MoreVert,

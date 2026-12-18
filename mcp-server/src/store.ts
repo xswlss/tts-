@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   BookRecord,
+  ChapterAudioRecord,
   ClientDownloadTask,
   ClientDownloadTaskStatus,
   DeviceApprovalStatus,
@@ -40,16 +41,19 @@ export class JsonStore {
 
   private load(): PersistedStoreData {
     if (!fs.existsSync(this.storePath)) {
-      return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {} };
+      return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {}, chapterAudio: {} };
     }
     try {
       const raw = fs.readFileSync(this.storePath, "utf-8");
       const parsed = JSON.parse(raw) as Partial<PersistedStoreData>;
       const books = parsed.books ?? {};
+      const chapterAudio = parsed.chapterAudio ?? {};
       for (const b of Object.values(books)) {
         if (!b.updatedAt) {
           b.updatedAt = b.lastReadTime || Date.now();
         }
+        const audioMap = chapterAudio[b.id];
+        b.audioChaptersCount = audioMap ? Object.keys(audioMap).length : (b.audioChaptersCount ?? 0);
       }
       return {
         revision: Number(parsed.revision) || 1,
@@ -57,9 +61,10 @@ export class JsonStore {
         deletedBookIds: parsed.deletedBookIds ?? {},
         downloadTasks: parsed.downloadTasks ?? {},
         devices: parsed.devices ?? {},
+        chapterAudio,
       };
     } catch {
-      return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {} };
+      return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {}, chapterAudio: {} };
     }
   }
 
@@ -195,6 +200,7 @@ export class JsonStore {
         aiWarningNotes: useIncomingAi ? book.aiWarningNotes : existing.aiWarningNotes,
         aiRating: useIncomingAi && book.aiRating > 0 ? book.aiRating : existing.aiRating,
         aiUpdatedAt: Math.max(book.aiUpdatedAt || 0, existing.aiUpdatedAt || 0),
+        audioChaptersCount: this.getChapterAudioCount(book.id),
       };
     }
 
@@ -283,6 +289,21 @@ export class JsonStore {
           }
         }
       }
+      const audioMap = this.data.chapterAudio?.[bookId];
+      if (audioMap) {
+        for (const rec of Object.values(audioMap)) {
+          if (rec.localAudioPath && fs.existsSync(rec.localAudioPath)) {
+            try {
+              fs.unlinkSync(rec.localAudioPath);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+    if (this.data.chapterAudio) {
+      delete this.data.chapterAudio[bookId];
     }
     delete this.data.books[bookId];
     this.data.deletedBookIds[bookId] = now;
@@ -295,6 +316,79 @@ export class JsonStore {
     }
     this.save(options?.emitReason ?? "book_deleted", { bookId });
     return existing;
+  }
+
+  // ==================== Chapter TTS Audio & Timeline Metadata ====================
+  private ensureChapterAudioMap(): Record<string, Record<number, ChapterAudioRecord>> {
+    if (!this.data.chapterAudio) {
+      this.data.chapterAudio = {};
+    }
+    return this.data.chapterAudio;
+  }
+
+  getChapterAudioCount(bookId: string): number {
+    const map = this.data.chapterAudio?.[bookId];
+    return map ? Object.keys(map).length : 0;
+  }
+
+  upsertChapterAudio(record: ChapterAudioRecord): ChapterAudioRecord {
+    const root = this.ensureChapterAudioMap();
+    if (!root[record.bookId]) {
+      root[record.bookId] = {};
+    }
+    root[record.bookId][record.chapterIndex] = record;
+    const book = this.data.books[record.bookId];
+    if (book) {
+      book.audioChaptersCount = Object.keys(root[record.bookId]).length;
+      book.updatedAt = Date.now();
+    }
+    this.save("audio_updated", { bookId: record.bookId });
+    return record;
+  }
+
+  getChapterAudio(bookId: string, chapterIndex: number): ChapterAudioRecord | undefined {
+    return this.data.chapterAudio?.[bookId]?.[chapterIndex];
+  }
+
+  listChapterAudioForBook(bookId: string): ChapterAudioRecord[] {
+    const map = this.data.chapterAudio?.[bookId];
+    if (!map) return [];
+    return Object.values(map).sort((a, b) => a.chapterIndex - b.chapterIndex);
+  }
+
+  deleteChapterAudio(bookId: string, chapterIndex?: number): ChapterAudioRecord[] {
+    const root = this.ensureChapterAudioMap();
+    const map = root[bookId];
+    if (!map) return [];
+    const removed: ChapterAudioRecord[] = [];
+    if (chapterIndex !== undefined) {
+      const rec = map[chapterIndex];
+      if (rec) {
+        removed.push(rec);
+        delete map[chapterIndex];
+      }
+    } else {
+      removed.push(...Object.values(map));
+      delete root[bookId];
+    }
+    for (const rec of removed) {
+      if (rec.localAudioPath && fs.existsSync(rec.localAudioPath)) {
+        try {
+          fs.unlinkSync(rec.localAudioPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const book = this.data.books[bookId];
+    if (book) {
+      book.audioChaptersCount = this.getChapterAudioCount(bookId);
+      book.updatedAt = Date.now();
+    }
+    if (removed.length > 0) {
+      this.save("audio_updated", { bookId });
+    }
+    return removed;
   }
 
   // ==================== Client Download Tasks ====================

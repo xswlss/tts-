@@ -3,6 +3,11 @@ package com.example.audio
 import com.example.data.local.SleepTimerMode
 import com.example.data.local.TtsEngineType
 
+enum class AudioPlaybackMode {
+    CHAPTER_AUDIO,
+    TTS_STREAM
+}
+
 data class SystemVoiceInfo(
     val name: String,
     val locale: String,
@@ -21,6 +26,13 @@ data class AudioPlaybackState(
     val totalChapters: Int = 0,
     val paragraphs: List<String> = emptyList(),
     val currentParagraphIndex: Int = 0,
+    val activeHighlightStart: Int = 0,
+    val activeHighlightEnd: Int = 0,
+    val playbackMode: AudioPlaybackMode = AudioPlaybackMode.TTS_STREAM,
+    val isExactTimelineAligned: Boolean = false,
+    val audioPositionMs: Long = 0L,
+    val audioDurationMs: Long = 0L,
+    val activeSourceBadge: String = "",
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val engineType: TtsEngineType = TtsEngineType.SYSTEM_TTS,

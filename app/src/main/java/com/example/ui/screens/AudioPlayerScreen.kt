@@ -1,13 +1,24 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,39 +28,50 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.filled.FastForward
-import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,713 +80,1347 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
+import com.example.audio.AudioPlaybackMode
+import com.example.audio.AudioPlaybackState
 import com.example.audio.TtsPlaybackController
+import com.example.data.local.ChapterEntity
 import com.example.data.local.SleepTimerMode
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
 import com.example.ui.components.AnimatedAudioWave
 import com.example.ui.components.BookCoverCard
-import com.example.ui.theme.CoverPalettePairs
-import com.example.ui.theme.TomatoGradientBrush
-import com.example.ui.theme.TomatoOrange
+import com.example.ui.components.rememberCoverAdaptiveTheme
 import com.example.ui.theme.TomatoRed
-import java.io.File
 import java.util.Locale
-import kotlin.math.abs
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun AudioPlayerScreen(
     controller: TtsPlaybackController,
-    onBack: () -> Unit,
-    onViewOriginal: (bookId: String, chapterIndex: Int, paragraphIndex: Int) -> Unit
+    onCollapse: () -> Unit,
+    onViewOriginalText: (bookId: String, chapterIndex: Int, paragraphIndex: Int) -> Unit
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
+    val adaptiveTheme = rememberCoverAdaptiveTheme(state.coverUrl, state.coverColorSeed)
 
-    var showFollowAlongView by remember { mutableStateOf(false) }
+    var showFollowAlongLyrics by remember { mutableStateOf(false) }
     var showVoiceSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showTimerSheet by remember { mutableStateOf(false) }
+    var showChapterSheet by remember { mutableStateOf(false) }
+    var bookChapters by remember { mutableStateOf<List<ChapterEntity>>(emptyList()) }
 
-    val followListState = rememberLazyListState()
-
-    // Smoothly keep spoken paragraph centered in follow-along view
-    LaunchedEffect(state.currentParagraphIndex, showFollowAlongView) {
-        if (showFollowAlongView && state.paragraphs.isNotEmpty()) {
-            val target = (state.currentParagraphIndex - 1).coerceAtLeast(0)
-            followListState.animateScrollToItem(target)
+    LaunchedEffect(showChapterSheet, state.bookId) {
+        if (showChapterSheet && state.bookId.isNotBlank()) {
+            bookChapters = controller.getCurrentBookChapters()
         }
     }
 
-    val palette = CoverPalettePairs[abs(state.coverColorSeed) % CoverPalettePairs.size]
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        // Blurred Book Cover Backdrop
-        val coverModel: Any? = remember(state.coverUrl) {
-            when {
-                state.coverUrl.isNullOrBlank() -> null
-                state.coverUrl!!.startsWith("http") -> state.coverUrl
-                else -> File(state.coverUrl!!).takeIf { it.exists() }
-            }
-        }
-        if (coverModel != null) {
-            AsyncImage(
-                model = coverModel,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .blur(28.dp)
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                palette.first.copy(alpha = 0.92f),
-                                Color(0xFF1A1416),
-                                Color(0xFF0E0D10)
-                            )
-                        )
-                    )
-            )
-        }
-
-        // Rich dark readability scrim
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            Color.Black.copy(alpha = 0.56f),
-                            Color.Black.copy(alpha = 0.68f),
-                            Color(0xEE111114)
-                        )
-                    )
-                )
+    val backgroundBrush = Brush.verticalGradient(
+        colors = listOf(
+            adaptiveTheme.topColor,
+            adaptiveTheme.midColor,
+            adaptiveTheme.bottomColor
         )
+    )
 
-        Column(
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(backgroundBrush)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp)
+            .testTag("tomato_audio_player_screen")
+    ) {
+        // 1. Tomato-Style Top Bar: Collapse | Mode/Progress Pill | View Original + Stop
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .fillMaxWidth()
+                .padding(top = 6.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Top Bar + Cover / Follow-along Switch
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            IconButton(
+                onClick = onCollapse,
+                modifier = Modifier.testTag("player_collapse_button")
             ) {
-                IconButton(onClick = onBack, modifier = Modifier.testTag("player_minimize_button")) {
-                    Icon(
-                        imageVector = Icons.Filled.KeyboardArrowDown,
-                        contentDescription = "收起听书页",
-                        tint = Color.White,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-
-                // Segmented View Switcher
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = Color.White.copy(alpha = 0.14f)
-                ) {
-                    Row(modifier = Modifier.padding(3.dp)) {
-                        listOf(false to "封面", true to "正文跟读").forEach { (isFollow, label) ->
-                            val selected = showFollowAlongView == isFollow
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(if (selected) TomatoRed else Color.Transparent)
-                                    .clickable { showFollowAlongView = isFollow }
-                                    .padding(horizontal = 16.dp, vertical = 6.dp)
-                                    .testTag(if (isFollow) "player_mode_lyrics" else "player_mode_cover")
-                            ) {
-                                Text(
-                                    text = label,
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.width(48.dp))
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = "收起到悬浮小圆球",
+                    tint = Color.White,
+                    modifier = Modifier.size(30.dp)
+                )
             }
 
-            Spacer(Modifier.height(10.dp))
-
-            // Book & Chapter Heading
-            Text(
-                text = state.bookTitle.ifBlank { "AI 自由听书" },
-                color = Color.White,
-                style = MaterialTheme.typography.titleLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = state.chapterTitle.ifBlank { "第 ${state.chapterIndex + 1} 章" },
-                color = Color.White.copy(alpha = 0.78f),
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // Error / Quick Fallback Banner
-            state.errorMessage?.let { err ->
-                Spacer(Modifier.height(10.dp))
+            // Center Mode Switch Pill (Cover <-> Lyrics)
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xCC3B1814),
-                    modifier = Modifier.fillMaxWidth()
+                    shape = RoundedCornerShape(18.dp),
+                    color = Color.White.copy(alpha = 0.12f)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier.padding(3.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = err,
-                            color = Color(0xFFFFD5CC),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
+                        PlayerModeChip(
+                            text = "封面",
+                            selected = !showFollowAlongLyrics,
+                            onClick = { showFollowAlongLyrics = false },
+                            testTag = "player_mode_cover"
                         )
-                        if (state.engineType != TtsEngineType.SYSTEM_TTS) {
-                            TextButton(
-                                onClick = {
-                                    controller.switchEngineAndReplay(TtsEngineType.SYSTEM_TTS)
-                                }
-                            ) {
-                                Text("切回系统 TTS", color = TomatoOrange)
-                            }
-                        }
+                        PlayerModeChip(
+                            text = "跟读",
+                            selected = showFollowAlongLyrics,
+                            onClick = { showFollowAlongLyrics = true },
+                            testTag = "player_mode_lyrics"
+                        )
                     }
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
-
-            // Center Content: Cover View vs Live Follow-Along Text View
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
+            IconButton(
+                onClick = {
+                    controller.stopAndDismiss()
+                    onCollapse()
+                },
+                modifier = Modifier.testTag("player_stop_dismiss_button")
             ) {
-                if (!showFollowAlongView) {
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        BookCoverCard(
-                            title = state.bookTitle,
-                            author = state.bookAuthor,
-                            coverUrl = state.coverUrl,
-                            colorSeed = state.coverColorSeed,
-                            cornerRadius = 14.dp,
-                            modifier = Modifier.width(188.dp)
-                        )
-                        Spacer(Modifier.height(18.dp))
-
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = Color.White.copy(alpha = 0.12f)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                AnimatedAudioWave(isPlaying = state.isPlaying, barColor = TomatoOrange)
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "${state.engineType.displayName} · ${state.voiceDisplayName}",
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(16.dp))
-
-                        val activeLine = state.paragraphs.getOrNull(state.currentParagraphIndex).orEmpty()
-                        if (activeLine.isNotBlank()) {
-                            Text(
-                                text = activeLine,
-                                color = Color.White.copy(alpha = 0.9f),
-                                style = MaterialTheme.typography.bodyMedium,
-                                lineHeight = 22.sp,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { showFollowAlongView = true }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-                } else {
-                    LazyColumn(
-                        state = followListState,
-                        contentPadding = PaddingValues(vertical = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        itemsIndexed(state.paragraphs) { index, para ->
-                            val isSpeaking = index == state.currentParagraphIndex
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (isSpeaking) TomatoRed.copy(alpha = 0.24f) else Color.Transparent,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { controller.jumpToParagraph(index) }
-                                    .testTag("follow_paragraph_$index")
-                            ) {
-                                Text(
-                                    text = para,
-                                    color = if (isSpeaking) Color.White else Color.White.copy(alpha = 0.56f),
-                                    fontSize = if (isSpeaking) 18.sp else 15.5.sp,
-                                    fontWeight = if (isSpeaking) FontWeight.SemiBold else FontWeight.Normal,
-                                    lineHeight = 27.sp,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            // Paragraph Progress Indicator
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "第 ${state.currentParagraphIndex + 1} / ${state.paragraphs.size.coerceAtLeast(1)} 段",
-                    color = Color.White.copy(alpha = 0.72f),
-                    style = MaterialTheme.typography.labelSmall
-                )
-                Text(
-                    text = "第 ${state.chapterIndex + 1} / ${state.totalChapters.coerceAtLeast(1)} 章",
-                    color = Color.White.copy(alpha = 0.72f),
-                    style = MaterialTheme.typography.labelSmall
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "停止并关闭听书",
+                    tint = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier.size(22.dp)
                 )
             }
-            if (state.paragraphs.size > 1) {
-                Slider(
-                    value = state.currentParagraphIndex.toFloat(),
-                    onValueChange = { controller.jumpToParagraph(it.toInt()) },
-                    valueRange = 0f..(state.paragraphs.lastIndex).toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = TomatoOrange,
-                        activeTrackColor = TomatoRed,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+        }
+
+        // 2. Center Stage: Tomato Cover View OR Full-Screen Follow-Along Lyrics View
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            AnimatedContent(
+                targetState = showFollowAlongLyrics,
+                transitionSpec = {
+                    fadeIn(tween(240)) togetherWith fadeOut(tween(200))
+                },
+                label = "tomatoPlayerCenterStage"
+            ) { lyricsMode ->
+                if (!lyricsMode) {
+                    TomatoCoverCenterStage(
+                        state = state,
+                        accentColor = adaptiveTheme.accentColor,
+                        onOpenVoicePicker = { showVoiceSheet = true },
+                        onOpenLyrics = { showFollowAlongLyrics = true }
                     )
+                } else {
+                    TomatoFollowAlongLyricsStage(
+                        state = state,
+                        accentColor = adaptiveTheme.accentColor,
+                        onJumpParagraph = { controller.jumpToParagraph(it) },
+                        onBackToCover = { showFollowAlongLyrics = false }
+                    )
+                }
+            }
+        }
+
+        // Error banner with quick System TTS fallback
+        state.errorMessage?.let { err ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = TomatoRed.copy(alpha = 0.25f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .border(1.dp, TomatoRed.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = err,
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (state.engineType != TtsEngineType.SYSTEM_TTS) {
+                        TextButton(
+                            onClick = { controller.switchEngineAndReplay(TtsEngineType.SYSTEM_TTS) }
+                        ) {
+                            Text("切系统TTS", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Tomato-Style Progress Slider (Real-time audio timeline in CHAPTER_AUDIO mode; paragraph slider in TTS_STREAM mode)
+        val isChapterAudio = state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && state.audioDurationMs > 0L
+        val totalParas = state.paragraphs.size.coerceAtLeast(1)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (isChapterAudio) {
+                val maxMs = state.audioDurationMs.coerceAtLeast(1000L).toFloat()
+                Slider(
+                    value = state.audioPositionMs.toFloat().coerceIn(0f, maxMs),
+                    onValueChange = { controller.seekAudioPosition(it.toLong()) },
+                    valueRange = 0f..maxMs,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = Color.White,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.24f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("player_audio_time_slider")
+                )
+            } else {
+                Slider(
+                    value = state.currentParagraphIndex.toFloat().coerceIn(0f, (totalParas - 1).toFloat()),
+                    onValueChange = { controller.jumpToParagraph(it.toInt()) },
+                    valueRange = 0f..(totalParas - 1).coerceAtLeast(1).toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = Color.White,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.24f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("player_paragraph_slider")
                 )
             }
-
-            // Main Transport Controls: Prev Chapter, Prev Para, Play/Pause, Next Para, Next Chapter
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceEvenly
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = { controller.previousChapter() },
-                    modifier = Modifier.testTag("player_prev_chapter")
-                ) {
-                    Icon(Icons.Filled.SkipPrevious, contentDescription = "上一章", tint = Color.White, modifier = Modifier.size(30.dp))
+                Text(
+                    text = if (isChapterAudio) {
+                        "${formatDurationMs(state.audioPositionMs)} / ${formatDurationMs(state.audioDurationMs)}"
+                    } else {
+                        "第 ${state.currentParagraphIndex + 1} / $totalParas 段"
+                    },
+                    color = Color.White.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.labelSmall
+                )
+                val chapterDisplay = if (state.totalChapters > 0) {
+                    "第 ${state.chapterIndex + 1} / ${state.totalChapters} 章"
+                } else {
+                    "第 ${state.chapterIndex + 1} 章"
                 }
-                IconButton(
-                    onClick = { controller.stepParagraph(-1) },
-                    modifier = Modifier.testTag("player_prev_paragraph")
-                ) {
-                    Icon(Icons.Filled.FastRewind, contentDescription = "快退一段", tint = Color.White, modifier = Modifier.size(28.dp))
-                }
+                Text(
+                    text = chapterDisplay,
+                    color = Color.White.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+        }
 
-                Box(
-                    modifier = Modifier
-                        .size(68.dp)
-                        .clip(CircleShape)
-                        .background(TomatoGradientBrush)
-                        .clickable { controller.togglePlayPause() }
-                        .testTag("player_toggle_play"),
-                    contentAlignment = Alignment.Center
-                ) {
+        Spacer(Modifier.height(10.dp))
+
+        // 4. Primary Transport Controls
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = { controller.previousChapter() },
+                modifier = Modifier.testTag("player_prev_chapter")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.SkipPrevious,
+                    contentDescription = "上一章",
+                    tint = Color.White,
+                    modifier = Modifier.size(32.dp)
+                )
+            }
+
+            IconButton(
+                onClick = {
+                    if (isChapterAudio) controller.stepAudioSeconds(-15)
+                    else controller.stepParagraph(-1)
+                },
+                modifier = Modifier.testTag("player_prev_para")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Replay10,
+                    contentDescription = if (isChapterAudio) "后退 15 秒" else "回退一段",
+                    tint = Color.White.copy(alpha = 0.92f),
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+
+            // Iconic High-Contrast Tomato Circular Play/Pause Button
+            Surface(
+                onClick = { controller.togglePlayPause() },
+                shape = CircleShape,
+                color = Color.White,
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .size(68.dp)
+                    .testTag("player_play_pause_button")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
                     if (state.isBuffering) {
                         CircularProgressIndicator(
-                            color = Color.White,
+                            color = adaptiveTheme.topColor,
                             strokeWidth = 3.dp,
                             modifier = Modifier.size(28.dp)
                         )
                     } else {
                         Icon(
                             imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (state.isPlaying) "暂停" else "播放",
-                            tint = Color.White,
-                            modifier = Modifier.size(38.dp)
+                            contentDescription = if (state.isPlaying) "暂停朗读" else "开始朗读",
+                            tint = adaptiveTheme.bottomColor,
+                            modifier = Modifier.size(36.dp)
                         )
                     }
                 }
-
-                IconButton(
-                    onClick = { controller.stepParagraph(1) },
-                    modifier = Modifier.testTag("player_next_paragraph")
-                ) {
-                    Icon(Icons.Filled.FastForward, contentDescription = "快进一段", tint = Color.White, modifier = Modifier.size(28.dp))
-                }
-                IconButton(
-                    onClick = { controller.nextChapter() },
-                    modifier = Modifier.testTag("player_next_chapter")
-                ) {
-                    Icon(Icons.Filled.SkipNext, contentDescription = "下一章", tint = Color.White, modifier = Modifier.size(30.dp))
-                }
             }
 
-            Spacer(Modifier.height(6.dp))
-
-            // Quick Action Row: Voice, Speed, Sleep Timer, View Original
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 6.dp),
-                horizontalArrangement = Arrangement.SpaceAround
+            IconButton(
+                onClick = {
+                    if (isChapterAudio) controller.stepAudioSeconds(15)
+                    else controller.stepParagraph(1)
+                },
+                modifier = Modifier.testTag("player_next_para")
             ) {
-                PlayerQuickTool(
-                    icon = Icons.Filled.RecordVoiceOver,
-                    label = "音色",
-                    onClick = { showVoiceSheet = true },
-                    testTag = "player_voice_button"
+                Icon(
+                    imageVector = Icons.Filled.Forward10,
+                    contentDescription = if (isChapterAudio) "快进 15 秒" else "快进一段",
+                    tint = Color.White.copy(alpha = 0.92f),
+                    modifier = Modifier.size(28.dp)
                 )
-                PlayerQuickTool(
-                    icon = Icons.Filled.Speed,
-                    label = String.format(Locale.US, "%.1fx", state.speechRate),
-                    onClick = { showSpeedSheet = true },
-                    testTag = "player_speed_button"
-                )
-                val timerLabel = when {
-                    state.sleepTimerMode == SleepTimerMode.END_OF_CHAPTER -> "播完本章"
-                    state.sleepRemainingSeconds > 0 -> "${(state.sleepRemainingSeconds + 59) / 60}分"
-                    else -> "定时"
-                }
-                PlayerQuickTool(
-                    icon = Icons.Filled.Timer,
-                    label = timerLabel,
-                    active = state.sleepTimerMode != SleepTimerMode.OFF,
-                    onClick = { showTimerSheet = true },
-                    testTag = "player_timer_button"
-                )
-                PlayerQuickTool(
-                    icon = Icons.AutoMirrored.Filled.MenuBook,
-                    label = "查看原文",
-                    onClick = {
-                        if (state.bookId.isNotBlank()) {
-                            onViewOriginal(state.bookId, state.chapterIndex, state.currentParagraphIndex)
-                        }
-                    },
-                    testTag = "player_view_original_button"
+            }
+
+            IconButton(
+                onClick = { controller.nextChapter() },
+                modifier = Modifier.testTag("player_next_chapter")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.SkipNext,
+                    contentDescription = "下一章",
+                    tint = Color.White,
+                    modifier = Modifier.size(32.dp)
                 )
             }
         }
+
+        Spacer(Modifier.height(16.dp))
+
+        // 5. Tomato Bottom 5-Action Utility Bar: 目录 | 倍速 | 音色 | 定时 | 原文
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TomatoUtilityButton(
+                icon = Icons.AutoMirrored.Filled.FormatListBulleted,
+                label = "目录",
+                highlighted = false,
+                accentColor = adaptiveTheme.accentColor,
+                onClick = { showChapterSheet = true },
+                testTag = "player_toc_button"
+            )
+            TomatoUtilityButton(
+                icon = Icons.Filled.Speed,
+                label = String.format(Locale.US, "%.1fx", state.speechRate),
+                highlighted = state.speechRate != 1.0f,
+                accentColor = adaptiveTheme.accentColor,
+                onClick = { showSpeedSheet = true },
+                testTag = "player_speed_button"
+            )
+            TomatoUtilityButton(
+                icon = Icons.Filled.RecordVoiceOver,
+                label = "音色",
+                highlighted = false,
+                accentColor = adaptiveTheme.accentColor,
+                onClick = { showVoiceSheet = true },
+                testTag = "player_voice_button"
+            )
+            val timerLabel = when {
+                state.sleepTimerMode == SleepTimerMode.END_OF_CHAPTER -> "播完本章"
+                state.sleepRemainingSeconds > 0 -> {
+                    val m = state.sleepRemainingSeconds / 60
+                    val s = state.sleepRemainingSeconds % 60
+                    String.format(Locale.US, "%02d:%02d", m, s)
+                }
+                else -> "定时"
+            }
+            TomatoUtilityButton(
+                icon = Icons.Filled.Bedtime,
+                label = timerLabel,
+                highlighted = state.sleepTimerMode != SleepTimerMode.OFF,
+                accentColor = adaptiveTheme.accentColor,
+                onClick = { showTimerSheet = true },
+                testTag = "player_timer_button"
+            )
+            TomatoUtilityButton(
+                icon = Icons.AutoMirrored.Filled.MenuBook,
+                label = "原文",
+                highlighted = false,
+                accentColor = adaptiveTheme.accentColor,
+                onClick = {
+                    if (state.bookId.isNotBlank()) {
+                        onViewOriginalText(state.bookId, state.chapterIndex, state.currentParagraphIndex)
+                    }
+                },
+                testTag = "player_view_original_button"
+            )
+        }
     }
 
-    // Voice Picker Bottom Sheet
+    // Inline Chapter Directory Sheet (Jump chapters without leaving the player!)
+    if (showChapterSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showChapterSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ) {
+            PlayerChapterListSheet(
+                bookTitle = state.bookTitle,
+                chapters = bookChapters,
+                currentChapterIndex = state.chapterIndex,
+                onSelectChapter = { idx ->
+                    controller.jumpToChapter(idx)
+                    showChapterSheet = false
+                }
+            )
+        }
+    }
+
+    // Voice & Engine Picker Sheet
     if (showVoiceSheet) {
-        ModalBottomSheet(onDismissRequest = { showVoiceSheet = false }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text("选择听书引擎与音色", style = MaterialTheme.typography.titleLarge)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    TtsEngineType.entries.forEach { engine ->
-                        FilterChip(
-                            selected = state.engineType == engine,
-                            onClick = { controller.switchEngineAndReplay(engine) },
-                            label = {
-                                Text(
-                                    when (engine) {
-                                        TtsEngineType.SYSTEM_TTS -> "系统 TTS"
-                                        TtsEngineType.EDGE_TTS_PROXY -> "Edge 代理"
-                                        TtsEngineType.AZURE_SPEECH -> "Azure"
-                                    }
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = TomatoRed,
-                                selectedLabelColor = Color.White
-                            ),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
+        ModalBottomSheet(
+            onDismissRequest = { showVoiceSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ) {
+            VoiceAndEnginePickerSheet(
+                state = state,
+                onSelectEngine = { controller.switchEngineAndReplay(it) },
+                onSelectNeuralVoice = { voiceId ->
+                    val targetEngine = if (state.engineType == TtsEngineType.SYSTEM_TTS) {
+                        TtsEngineType.EDGE_TTS_PROXY
+                    } else state.engineType
+                    controller.switchEngineAndReplay(targetEngine, neuralVoiceId = voiceId)
+                    showVoiceSheet = false
+                },
+                onSelectSystemVoice = { voiceName ->
+                    controller.switchEngineAndReplay(TtsEngineType.SYSTEM_TTS, systemVoice = voiceName)
+                    showVoiceSheet = false
                 }
-
-                if (state.engineType == TtsEngineType.SYSTEM_TTS) {
-                    Text(
-                        "Android 原生系统 TTS（支持系统内置语音及 TTS Server 插件）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    LazyColumn(modifier = Modifier.height(260.dp)) {
-                        item {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        controller.switchEngineAndReplay(TtsEngineType.SYSTEM_TTS, systemVoice = "")
-                                        showVoiceSheet = false
-                                    }
-                                    .padding(vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = state.voiceDisplayName == "系统默认语音",
-                                    onClick = null,
-                                    colors = RadioButtonDefaults.colors(selectedColor = TomatoRed)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("跟随系统默认中文语音")
-                            }
-                        }
-                        itemsIndexed(state.availableSystemVoices) { _, voice ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        controller.switchEngineAndReplay(TtsEngineType.SYSTEM_TTS, systemVoice = voice.name)
-                                        showVoiceSheet = false
-                                    }
-                                    .padding(vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = state.voiceDisplayName == voice.displayName,
-                                    onClick = null,
-                                    colors = RadioButtonDefaults.colors(selectedColor = TomatoRed)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Column {
-                                    Text(voice.displayName, style = MaterialTheme.typography.bodyMedium)
-                                    Text(voice.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Text(
-                        "精选微软 Neural 音色（自动开启 2~3 段零停顿预加载）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    LazyColumn(modifier = Modifier.height(280.dp)) {
-                        itemsIndexed(TtsVoicePresets.neuralVoices) { _, preset ->
-                            val selected = state.voiceId == preset.id
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        controller.switchEngineAndReplay(state.engineType, neuralVoiceId = preset.id)
-                                        showVoiceSheet = false
-                                    }
-                                    .padding(vertical = 10.dp, horizontal = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = selected,
-                                    onClick = null,
-                                    colors = RadioButtonDefaults.colors(selectedColor = TomatoRed)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("${preset.name}（${preset.gender}）", style = MaterialTheme.typography.titleSmall)
-                                        if (preset.recommended) {
-                                            Spacer(Modifier.width(6.dp))
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = TomatoRed
-                                            ) {
-                                                Text(
-                                                    text = "主力推荐",
-                                                    color = Color.White,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Text(
-                                        preset.tomatoTag,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-            }
+            )
         }
     }
 
-    // Speed Selector Bottom Sheet
+    // Playback Speed Sheet (Primary home for speed adjustment — auto-persisted!)
     if (showSpeedSheet) {
         ModalBottomSheet(onDismissRequest = { showSpeedSheet = false }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("倍速调节 (0.5x ~ 3.0x)", style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        text = String.format(Locale.US, "%.1fx", state.speechRate),
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = TomatoRed
-                    )
-                }
-                Slider(
-                    value = state.speechRate,
-                    onValueChange = { controller.updateSpeechRate(it) },
-                    valueRange = 0.5f..3.0f,
-                    steps = 24,
-                    colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed)
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    listOf(0.8f, 1.0f, 1.2f, 1.5f, 2.0f, 2.5f).forEach { speed ->
-                        FilterChip(
-                            selected = abs(state.speechRate - speed) < 0.05f,
-                            onClick = { controller.updateSpeechRate(speed) },
-                            label = { Text("${speed}x") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = TomatoRed,
-                                selectedLabelColor = Color.White
-                            )
-                        )
-                    }
-                }
-                Spacer(Modifier.height(18.dp))
-            }
+            SpeedAdjustSheet(
+                currentRate = state.speechRate,
+                onChangeRate = { controller.updateSpeechRate(it) },
+                onDone = { showSpeedSheet = false }
+            )
         }
     }
 
-    // Sleep Timer Bottom Sheet
+    // Sleep Timer Sheet
     if (showTimerSheet) {
         ModalBottomSheet(onDismissRequest = { showTimerSheet = false }) {
+            SleepTimerSheet(
+                currentMode = state.sleepTimerMode,
+                onSelect = { mode ->
+                    controller.setSleepTimer(mode)
+                    showTimerSheet = false
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayerModeChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(15.dp))
+            .background(if (selected) Color.White.copy(alpha = 0.24f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 6.dp)
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = if (selected) Color.White else Color.White.copy(alpha = 0.65f),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TomatoCoverCenterStage(
+    state: AudioPlaybackState,
+    accentColor: Color,
+    onOpenVoicePicker: () -> Unit,
+    onOpenLyrics: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceEvenly
+    ) {
+        // Elevated 3:4 Tomato Book Cover with soft ambient halo
+        Box(contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .size(width = 194.dp, height = 258.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(accentColor.copy(alpha = 0.16f))
+            )
+            BookCoverCard(
+                title = state.bookTitle.ifBlank { "AI 自由听书" },
+                author = state.bookAuthor,
+                coverUrl = state.coverUrl,
+                colorSeed = state.coverColorSeed,
+                modifier = Modifier
+                    .width(184.dp)
+                    .shadow(22.dp, RoundedCornerShape(14.dp))
+                    .border(
+                        width = 1.dp,
+                        color = Color.White.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+            )
+        }
+
+        // Book Title, Chapter Subtitle & Tappable Voice Pill
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = state.bookTitle.ifBlank { "未在播放" },
+                color = Color.White,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier
+                    .padding(horizontal = 12.dp)
+                    .basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 1200)
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = buildString {
+                    if (state.bookAuthor.isNotBlank()) append("${state.bookAuthor} · ")
+                    append(state.chapterTitle.ifBlank { "准备就绪" })
+                },
+                color = Color.White.copy(alpha = 0.72f),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            // Tomato Voice / Cloud Audio Source Pill with Live Waveform
+            val pillLabel = if (state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && state.activeSourceBadge.isNotBlank()) {
+                state.activeSourceBadge
+            } else if (state.activeSourceBadge.contains("兜底")) {
+                state.activeSourceBadge
+            } else {
+                "${state.voiceDisplayName} ▾"
+            }
+            Surface(
+                onClick = onOpenVoicePicker,
+                shape = RoundedCornerShape(20.dp),
+                color = if (state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO) {
+                    accentColor.copy(alpha = 0.24f)
+                } else {
+                    Color.White.copy(alpha = 0.14f)
+                },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("player_voice_pill")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (state.isPlaying) {
+                        AnimatedAudioWave(
+                            isPlaying = true,
+                            barColor = accentColor,
+                            modifier = Modifier.size(width = 18.dp, height = 14.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.GraphicEq,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = pillLabel,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // Tomato Live Subtitle Preview Box (Highlights exact spoken sentence with zero drift)
+        val currentText = state.paragraphs.getOrNull(state.currentParagraphIndex)
+            ?: "点击下方播放按钮，开启沉浸式 AI 听书之旅"
+        val nextText = state.paragraphs.getOrNull(state.currentParagraphIndex + 1)
+        val hasSubSpan = state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO &&
+            state.activeHighlightEnd > state.activeHighlightStart &&
+            state.activeHighlightEnd <= currentText.length
+
+        val displaySubtitle = if (hasSubSpan) {
+            val hStart = state.activeHighlightStart.coerceIn(0, currentText.length)
+            val hEnd = state.activeHighlightEnd.coerceIn(hStart, currentText.length)
+            buildAnnotatedString {
+                if (hStart > 0) {
+                    withStyle(SpanStyle(color = Color.White.copy(alpha = 0.48f))) {
+                        append(currentText.substring(0, hStart))
+                    }
+                }
+                withStyle(
+                    SpanStyle(
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        background = accentColor.copy(alpha = 0.28f)
+                    )
+                ) {
+                    append(currentText.substring(hStart, hEnd))
+                }
+                if (hEnd < currentText.length) {
+                    withStyle(SpanStyle(color = Color.White.copy(alpha = 0.52f))) {
+                        append(currentText.substring(hEnd))
+                    }
+                }
+            }
+        } else {
+            buildAnnotatedString {
+                withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.Medium)) {
+                    append(currentText)
+                }
+            }
+        }
+
+        Surface(
+            onClick = onOpenLyrics,
+            shape = RoundedCornerShape(16.dp),
+            color = Color.White.copy(alpha = 0.09f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                .testTag("player_subtitle_preview_card")
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("定时关闭", style = MaterialTheme.typography.titleLarge)
-                SleepTimerMode.entries.forEach { mode ->
-                    val selected = state.sleepTimerMode == mode
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                controller.setSleepTimer(mode)
-                                showTimerSheet = false
-                            }
-                            .padding(vertical = 12.dp, horizontal = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = mode.label,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = if (selected) TomatoRed else MaterialTheme.colorScheme.onSurface
-                        )
-                        RadioButton(
-                            selected = selected,
-                            onClick = null,
-                            colors = RadioButtonDefaults.colors(selectedColor = TomatoRed)
-                        )
-                    }
+                Text(
+                    text = displaySubtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    lineHeight = 23.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+                if (!nextText.isNullOrBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = nextText,
+                        color = Color.White.copy(alpha = 0.45f),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
                 }
-                Spacer(Modifier.height(18.dp))
             }
         }
     }
 }
 
 @Composable
-private fun PlayerQuickTool(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+private fun TomatoFollowAlongLyricsStage(
+    state: AudioPlaybackState,
+    accentColor: Color,
+    onJumpParagraph: (Int) -> Unit,
+    onBackToCover: () -> Unit
+) {
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(state.currentParagraphIndex, state.chapterIndex) {
+        if (state.paragraphs.isNotEmpty()) {
+            val target = (state.currentParagraphIndex - 2).coerceAtLeast(0)
+            listState.animateScrollToItem(target)
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = state.chapterTitle.ifBlank { state.bookTitle },
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO) {
+                        val modeText = if (state.isExactTimelineAligned) "精准时间轴逐句锁定" else "智能语速时间轴对齐"
+                        "$modeText · 轻点任意段落立即跳转"
+                    } else {
+                        "轻点任意段落立即跳转朗读"
+                    },
+                    color = Color.White.copy(alpha = 0.62f),
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            TextButton(onClick = onBackToCover) {
+                Text("返回封面", color = accentColor)
+            }
+        }
+
+        if (state.paragraphs.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "暂无可跟读的正文段落",
+                    color = Color.White.copy(alpha = 0.6f)
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                itemsIndexed(state.paragraphs) { idx, para ->
+                    val isCurrent = idx == state.currentParagraphIndex
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (isCurrent) Color.White.copy(alpha = 0.14f) else Color.Transparent
+                            )
+                            .clickable { onJumpParagraph(idx) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        if (isCurrent &&
+                            state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO &&
+                            state.activeHighlightEnd > state.activeHighlightStart &&
+                            state.activeHighlightEnd <= para.length
+                        ) {
+                            val hStart = state.activeHighlightStart.coerceIn(0, para.length)
+                            val hEnd = state.activeHighlightEnd.coerceIn(hStart, para.length)
+                            val annotated = buildAnnotatedString {
+                                if (hStart > 0) {
+                                    withStyle(SpanStyle(color = Color.White.copy(alpha = 0.56f))) {
+                                        append(para.substring(0, hStart))
+                                    }
+                                }
+                                withStyle(
+                                    SpanStyle(
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        background = accentColor.copy(alpha = 0.34f)
+                                    )
+                                ) {
+                                    append(para.substring(hStart, hEnd))
+                                }
+                                if (hEnd < para.length) {
+                                    withStyle(SpanStyle(color = Color.White.copy(alpha = 0.56f))) {
+                                        append(para.substring(hEnd))
+                                    }
+                                }
+                            }
+                            Text(
+                                text = annotated,
+                                fontSize = 17.sp,
+                                lineHeight = 28.sp
+                            )
+                        } else {
+                            Text(
+                                text = para,
+                                color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.5f),
+                                fontSize = if (isCurrent) 17.sp else 15.sp,
+                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                lineHeight = if (isCurrent) 27.sp else 24.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TomatoUtilityButton(
+    icon: ImageVector,
     label: String,
-    active: Boolean = false,
+    highlighted: Boolean,
+    accentColor: Color,
     onClick: () -> Unit,
     testTag: String
 ) {
     Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp)
-            .testTag(testTag),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag(testTag)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
-            tint = if (active) TomatoOrange else Color.White.copy(alpha = 0.88f),
+            tint = if (highlighted) accentColor else Color.White.copy(alpha = 0.88f),
             modifier = Modifier.size(22.dp)
         )
         Spacer(Modifier.height(4.dp))
         Text(
             text = label,
-            color = if (active) TomatoOrange else Color.White.copy(alpha = 0.82f),
-            style = MaterialTheme.typography.labelSmall
+            color = if (highlighted) accentColor else Color.White.copy(alpha = 0.78f),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1
         )
+    }
+}
+
+@Composable
+private fun PlayerChapterListSheet(
+    bookTitle: String,
+    chapters: List<ChapterEntity>,
+    currentChapterIndex: Int,
+    onSelectChapter: (Int) -> Unit
+) {
+    var searchKeyword by remember { mutableStateOf("") }
+    var reverseOrder by remember { mutableStateOf(false) }
+
+    val filtered = remember(chapters, searchKeyword, reverseOrder) {
+        val base = if (reverseOrder) chapters.reversed() else chapters
+        val q = searchKeyword.trim()
+        if (q.isEmpty()) base else base.filter { it.title.contains(q, ignoreCase = true) }
+    }
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(chapters.size, reverseOrder, searchKeyword) {
+        if (searchKeyword.isBlank() && filtered.isNotEmpty()) {
+            val pos = filtered.indexOfFirst { it.chapterIndex == currentChapterIndex }
+            if (pos >= 0) listState.scrollToItem((pos - 2).coerceAtLeast(0))
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .fillMaxHeight(0.72f)
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "章节目录",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "$bookTitle · 共 ${chapters.size} 章",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(onClick = { reverseOrder = !reverseOrder }) {
+                Icon(
+                    imageVector = Icons.Filled.SwapVert,
+                    contentDescription = if (reverseOrder) "正序排列" else "倒序排列",
+                    tint = TomatoRed
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        TextField(
+            value = searchKeyword,
+            onValueChange = { searchKeyword = it },
+            placeholder = { Text("快速查找章节") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            singleLine = true,
+            shape = RoundedCornerShape(22.dp),
+            colors = TextFieldDefaults.colors(
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(10.dp))
+
+        if (filtered.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("未找到匹配章节", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f)
+            ) {
+                items(filtered, key = { it.chapterIndex }) { chapter ->
+                    val isCurrent = chapter.chapterIndex == currentChapterIndex
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                else Color.Transparent
+                            )
+                            .clickable { onSelectChapter(chapter.chapterIndex) }
+                            .padding(horizontal = 12.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = chapter.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                            color = if (isCurrent) TomatoRed else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (chapter.hasCloudAudio) {
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = TomatoRed.copy(alpha = 0.12f)
+                            ) {
+                                Text(
+                                    text = "精制音轨",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TomatoRed,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (isCurrent) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "正在听",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TomatoRed,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SpeedAdjustSheet(
+    currentRate: Float,
+    onChangeRate: (Float) -> Unit,
+    onDone: () -> Unit
+) {
+    val presets = listOf(0.8f, 1.0f, 1.2f, 1.5f, 1.8f, 2.0f, 2.5f)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text("播放语速", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "调整后会自动保存，下次听书直接沿用",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                text = String.format(Locale.US, "%.1fx", currentRate),
+                style = MaterialTheme.typography.headlineSmall,
+                color = TomatoRed,
+                fontWeight = FontWeight.ExtraBold
+            )
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        // Quick 1-tap Tomato speed chips
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            presets.forEach { preset ->
+                val selected = kotlin.math.abs(currentRate - preset) < 0.05f
+                FilterChip(
+                    selected = selected,
+                    onClick = { onChangeRate(preset) },
+                    label = {
+                        Text(
+                            text = if (preset == 1.0f) "1.0x 原速" else String.format(Locale.US, "%.1fx", preset),
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = TomatoRed,
+                        selectedLabelColor = Color.White
+                    )
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        // Fine stepper + slider
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedButton(
+                onClick = { onChangeRate((currentRate - 0.1f).coerceAtLeast(0.5f)) },
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text("-0.1x")
+            }
+            Slider(
+                value = currentRate,
+                onValueChange = { onChangeRate(it) },
+                valueRange = 0.5f..3.0f,
+                colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = { onChangeRate((currentRate + 0.1f).coerceAtMost(3.0f)) },
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text("+0.1x")
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = onDone,
+            shape = RoundedCornerShape(24.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            Text("完成")
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VoiceAndEnginePickerSheet(
+    state: AudioPlaybackState,
+    onSelectEngine: (TtsEngineType) -> Unit,
+    onSelectNeuralVoice: (String) -> Unit,
+    onSelectSystemVoice: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+    ) {
+        Text("选择朗读引擎与音色", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(10.dp))
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            TtsEngineType.entries.forEach { engine ->
+                val selected = state.engineType == engine
+                FilterChip(
+                    selected = selected,
+                    onClick = { onSelectEngine(engine) },
+                    label = {
+                        Text(
+                            when (engine) {
+                                TtsEngineType.SYSTEM_TTS -> "系统 TTS"
+                                TtsEngineType.EDGE_TTS_PROXY -> "Edge 代理"
+                                TtsEngineType.AZURE_SPEECH -> "Azure 官方"
+                                TtsEngineType.CUSTOM_HTTP -> "自定义接口"
+                            }
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = TomatoRed,
+                        selectedLabelColor = Color.White
+                    )
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        if (state.engineType == TtsEngineType.SYSTEM_TTS) {
+            Text(
+                text = "已检测本机系统中文语音（若安装了第三方离线语音插件也会自动显示）：",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            if (state.availableSystemVoices.isEmpty()) {
+                Text(
+                    text = "当前使用系统默认语音引擎（开箱即用）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            } else {
+                LazyColumn(modifier = Modifier.height(240.dp)) {
+                    itemsIndexed(state.availableSystemVoices) { _, voice ->
+                        val isSelected = state.voiceDisplayName == voice.displayName
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectSystemVoice(voice.name) }
+                                .padding(vertical = 12.dp, horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(voice.displayName, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    voice.locale,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(Icons.Filled.Check, contentDescription = "已选中", tint = TomatoRed)
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            }
+        } else if (state.engineType == TtsEngineType.CUSTOM_HTTP) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "当前自定义接口：${state.voiceDisplayName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "支持 GPT-SoVITS、Fish-Speech、CosyVoice、OpenAI、MiniMax、ElevenLabs 及任意自建云端 HTTP TTS，可在「我的 → 听书引擎与音色」修改模板并试听。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        } else {
+            Text(
+                text = "推荐微软自然情感音色（可在「我的 → 听书引擎与音色」配置接口地址）：",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(modifier = Modifier.height(270.dp)) {
+                itemsIndexed(TtsVoicePresets.neuralVoices) { _, preset ->
+                    val isSelected = state.voiceId == preset.id
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                else Color.Transparent
+                            )
+                            .clickable { onSelectNeuralVoice(preset.id) }
+                            .padding(horizontal = 10.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(preset.name, style = MaterialTheme.typography.titleMedium)
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    preset.gender,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (preset.recommended) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(4.dp),
+                                        color = TomatoRed
+                                    ) {
+                                        Text(
+                                            "主力推荐",
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = preset.tomatoTag,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (isSelected) {
+                            Icon(Icons.Filled.Check, contentDescription = "已选中", tint = TomatoRed)
+                        }
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun SleepTimerSheet(
+    currentMode: SleepTimerMode,
+    onSelect: (SleepTimerMode) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+    ) {
+        Text("睡眠定时关闭", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        SleepTimerMode.entries.forEach { mode ->
+            val selected = currentMode == mode
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        else Color.Transparent
+                    )
+                    .clickable { onSelect(mode) }
+                    .padding(horizontal = 12.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = mode.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (selected) TomatoRed else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                if (selected) {
+                    Icon(Icons.Filled.Check, contentDescription = "已选中", tint = TomatoRed)
+                }
+            }
+            HorizontalDivider()
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+}
+
+private fun formatDurationMs(ms: Long): String {
+    val totalSec = (ms.coerceAtLeast(0L) / 1000L).toInt()
+    val hours = totalSec / 3600
+    val minutes = (totalSec % 3600) / 60
+    val seconds = totalSec % 60
+    return if (hours > 0) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
     }
 }

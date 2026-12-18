@@ -97,6 +97,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
+    private val _isTestingCustomTts = MutableStateFlow(false)
+    val isTestingCustomTts: StateFlow<Boolean> = _isTestingCustomTts.asStateFlow()
+
     private val syncMutex = Mutex()
     private val activeTaskIds = ConcurrentHashMap.newKeySet<String>()
     private var sseJob: Job? = null
@@ -112,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshCacheSize()
         viewModelScope.launch {
             repository.preferences.ensureDeviceIdentity()
+            repository.ensureDefaultGuideBookSeeded()
         }
     }
 
@@ -251,7 +255,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         },
                         onEvent = { evt ->
-                            if (evt.event == "update") {
+                            if (evt.event == "update" || evt.event == "audio_updated") {
                                 viewModelScope.launch {
                                     syncSilently(notifyOnChanges = true)
                                 }
@@ -675,7 +679,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         azureRegion: String? = null,
         edgeProxyUrl: String? = null,
         edgeProxyKey: String? = null,
-        speechRate: Float? = null
+        speechRate: Float? = null,
+        customTtsName: String? = null,
+        customTtsUrl: String? = null,
+        customTtsMethod: String? = null,
+        customTtsHeaders: String? = null,
+        customTtsBodyTemplate: String? = null,
+        customTtsVoice: String? = null,
+        customTtsResponseFormat: String? = null,
+        customTtsJsonAudioField: String? = null,
+        preferCloudChapterAudio: Boolean? = null,
+        autoFallbackToSystemTts: Boolean? = null,
+        audioPrefetchChapterCount: Int? = null,
+        silent: Boolean = false
     ) {
         viewModelScope.launch {
             repository.preferences.updateTtsSettings(
@@ -686,9 +702,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 azureRegion = azureRegion,
                 edgeProxyUrl = edgeProxyUrl,
                 edgeProxyApiKey = edgeProxyKey,
-                speechRate = speechRate
+                speechRate = speechRate,
+                customTtsName = customTtsName,
+                customTtsUrl = customTtsUrl,
+                customTtsMethod = customTtsMethod,
+                customTtsHeaders = customTtsHeaders,
+                customTtsBodyTemplate = customTtsBodyTemplate,
+                customTtsVoice = customTtsVoice,
+                customTtsResponseFormat = customTtsResponseFormat,
+                customTtsJsonAudioField = customTtsJsonAudioField,
+                preferCloudChapterAudio = preferCloudChapterAudio,
+                autoFallbackToSystemTts = autoFallbackToSystemTts,
+                audioPrefetchChapterCount = audioPrefetchChapterCount
             )
-            _snackbarMessage.value = "TTS 听书设置已更新"
+            if (!silent) {
+                _snackbarMessage.value = "听书引擎与调度配置已保存"
+            }
+        }
+    }
+
+    fun saveAndTestCustomTts(
+        name: String,
+        url: String,
+        method: String,
+        headers: String,
+        bodyTemplate: String,
+        voice: String,
+        responseFormat: String,
+        jsonAudioField: String
+    ) {
+        if (_isTestingCustomTts.value) return
+        viewModelScope.launch {
+            _isTestingCustomTts.value = true
+            repository.preferences.updateTtsSettings(
+                engineType = TtsEngineType.CUSTOM_HTTP,
+                customTtsName = name,
+                customTtsUrl = url,
+                customTtsMethod = method,
+                customTtsHeaders = headers,
+                customTtsBodyTemplate = bodyTemplate,
+                customTtsVoice = voice,
+                customTtsResponseFormat = responseFormat,
+                customTtsJsonAudioField = jsonAudioField
+            )
+            val updated = repository.preferences.preferencesFlow.first()
+            val result = playbackController.engineManager.testCustomHttpTts(updated)
+            _isTestingCustomTts.value = false
+            result.onSuccess { latencyMs ->
+                _snackbarMessage.value = "接口试听成功（响应 ${latencyMs} ms），正在播放试听语音"
+            }.onFailure { err ->
+                _snackbarMessage.value = "试听失败：${err.message ?: "请检查接口地址、请求头与返回格式"}"
+            }
         }
     }
 
@@ -715,6 +779,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startListeningBook(bookId: String) {
         playbackController.startBookPlayback(bookId)
+    }
+
+    fun restoreDefaultGuideBook() {
+        viewModelScope.launch {
+            repository.restoreDefaultGuideBook()
+            _snackbarMessage.value = "已将《AI 自由听书 · 快速上手手册》放回书架"
+        }
     }
 
     // ==================== In-App Update Check, Push, Download & Install ====================

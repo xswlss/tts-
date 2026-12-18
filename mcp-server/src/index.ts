@@ -11,6 +11,7 @@ import { CloudStorageManager } from "./cloudStorage.js";
 import { AppUpdateManager } from "./appUpdate.js";
 import { createAudiobookMcpServer } from "./mcpTools.js";
 import { pushBookText } from "./downloader.js";
+import { attachChapterAudio } from "./chapterAudio.js";
 import { BookRecord, ClientDownloadTaskStatus, DeviceApprovalStatus } from "./types.js";
 
 const PORT = Number(process.env.PORT ?? 3456);
@@ -143,7 +144,7 @@ async function handleMcpPost(req: Request, res: Response): Promise<void> {
     const rpcMethod = typeof req.body?.method === "string" ? req.body.method : "unknown";
     const toolName = typeof req.body?.params?.name === "string" ? ` (${req.body.params.name})` : "";
     console.log(`[MCP] POST /mcp -> ${rpcMethod}${toolName}`);
-    const server = createAudiobookMcpServer(store, scanner, cloudStorage);
+    const server = createAudiobookMcpServer(store, scanner, cloudStorage, BOOKS_DIR);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -405,9 +406,171 @@ app.get("/api/books/:id/chapters", deviceAuthMiddleware, async (req: Request, re
       return;
     }
     await cloudStorage.ensureBookLocal(book, store);
-    res.json({ ok: true, chapters: scanner.getLocalChapters(book) });
+    const audioByChapter = new Map(store.listChapterAudioForBook(bookId).map((a) => [a.chapterIndex, a]));
+    const chapters = scanner.getLocalChapters(book).map((ch) => {
+      const a = audioByChapter.get(ch.index);
+      return a
+        ? {
+            ...ch,
+            hasAudio: true,
+            audioDurationMs: a.durationMs ?? 0,
+            audioVoiceLabel: a.voiceLabel ?? "云端精制音轨",
+            alignmentMode: a.alignmentMode,
+          }
+        : ch;
+    });
+    res.json({ ok: true, chapters });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message ?? "Failed to load chapters" });
+  }
+});
+
+// ==================== Chapter TTS Audio Manifest, Timeline Meta & Range Streaming ====================
+app.get("/api/books/:id/audio", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const bookId = decodeURIComponent(String(req.params.id));
+  const book = store.getBook(bookId);
+  if (!book) {
+    res.status(404).json({ ok: false, error: "Book not found" });
+    return;
+  }
+  const list = store.listChapterAudioForBook(bookId).map((a) => ({
+    chapterIndex: a.chapterIndex,
+    chapterTitle: a.chapterTitle,
+    durationMs: a.durationMs ?? 0,
+    voiceLabel: a.voiceLabel ?? "云端精制音轨",
+    alignmentMode: a.alignmentMode,
+    cuesCount: a.alignmentCues?.length ?? 0,
+    mimeType: a.mimeType,
+    fileSizeBytes: a.fileSizeBytes ?? 0,
+    updatedAt: a.updatedAt,
+  }));
+  res.json({ ok: true, bookId, audioChaptersCount: list.length, chapters: list });
+});
+
+app.get("/api/books/:id/chapter/:index/audio/meta", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const bookId = decodeURIComponent(String(req.params.id));
+  const chapterIndex = Number(req.params.index);
+  const rec = store.getChapterAudio(bookId, chapterIndex);
+  if (!rec) {
+    res.status(404).json({ ok: false, hasAudio: false, error: "Chapter audio not available" });
+    return;
+  }
+  res.json({
+    ok: true,
+    hasAudio: true,
+    audio: {
+      bookId: rec.bookId,
+      chapterIndex: rec.chapterIndex,
+      chapterTitle: rec.chapterTitle,
+      mimeType: rec.mimeType,
+      durationMs: rec.durationMs ?? 0,
+      fileSizeBytes: rec.fileSizeBytes ?? 0,
+      voiceLabel: rec.voiceLabel ?? "云端精制音轨",
+      alignmentMode: rec.alignmentMode,
+      bodyCoverageRatio: rec.bodyCoverageRatio ?? 0,
+      streamPath: `/api/books/${encodeURIComponent(bookId)}/chapter/${chapterIndex}/audio/stream`,
+      externalUrl: rec.audioUrl ?? null,
+      cues: rec.alignmentCues ?? [],
+      updatedAt: rec.updatedAt,
+    },
+  });
+});
+
+app.get("/api/books/:id/chapter/:index/audio/stream", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = decodeURIComponent(String(req.params.id));
+    const chapterIndex = Number(req.params.index);
+    const rec = store.getChapterAudio(bookId, chapterIndex);
+    if (!rec) {
+      res.status(404).json({ ok: false, error: "Chapter audio not found" });
+      return;
+    }
+
+    const localFile = await cloudStorage.ensureRelativeFileLocal(rec.localAudioPath, rec.cloudAudioPath);
+    if (localFile && fs.existsSync(localFile)) {
+      const stat = fs.statSync(localFile);
+      const total = stat.size;
+      res.setHeader("Content-Type", rec.mimeType || "audio/mpeg");
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Cache-Control", "private, max-age=86400");
+
+      const range = req.headers.range;
+      if (range && range.startsWith("bytes=")) {
+        const [startStr, endStr] = range.replace(/^bytes=/, "").split("-");
+        const start = parseInt(startStr, 10);
+        const end = endStr ? parseInt(endStr, 10) : total - 1;
+        if (!Number.isFinite(start) || start < 0 || start >= total || end >= total || end < start) {
+          res.status(416).setHeader("Content-Range", `bytes */${total}`).end();
+          return;
+        }
+        res.status(206);
+        res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+        res.setHeader("Content-Length", String(end - start + 1));
+        fs.createReadStream(localFile, { start, end }).pipe(res);
+      } else {
+        res.status(200);
+        res.setHeader("Content-Length", String(total));
+        fs.createReadStream(localFile).pipe(res);
+      }
+      return;
+    }
+
+    if (rec.audioUrl) {
+      const upstream = await fetch(rec.audioUrl, {
+        redirect: "follow",
+        headers: {
+          ...(rec.headers ?? {}),
+          ...(req.headers.range ? { Range: String(req.headers.range) } : {}),
+        },
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!upstream.ok || !upstream.body) {
+        res.status(502).json({ ok: false, error: `上游音频拉取失败 (HTTP ${upstream.status})` });
+        return;
+      }
+      res.status(upstream.status);
+      res.setHeader("Content-Type", upstream.headers.get("content-type") || rec.mimeType || "audio/mpeg");
+      const contentLen = upstream.headers.get("content-length");
+      if (contentLen) res.setHeader("Content-Length", contentLen);
+      const contentRange = upstream.headers.get("content-range");
+      if (contentRange) res.setHeader("Content-Range", contentRange);
+      res.setHeader("Accept-Ranges", "bytes");
+      Readable.fromWeb(upstream.body as any).pipe(res);
+      return;
+    }
+
+    res.status(404).json({ ok: false, error: "Audio file missing on server and cloud" });
+  } catch (err: any) {
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, error: err?.message ?? "Failed to stream chapter audio" });
+    }
+  }
+});
+
+// Direct Cloud Auto-TTS Worker Push Endpoint (authenticated via MCP_AUTH_TOKEN)
+app.post("/api/books/:id/chapter/:index/audio", mcpAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = decodeURIComponent(String(req.params.id));
+    const chapterIndex = Number(req.params.index);
+    const result = await attachChapterAudio(store, scanner, cloudStorage, BOOKS_DIR, {
+      bookId,
+      chapterIndex,
+      chapterTitle: typeof req.body?.chapterTitle === "string" ? req.body.chapterTitle : undefined,
+      audioUrl: typeof req.body?.audioUrl === "string" ? req.body.audioUrl : undefined,
+      headers: req.body?.headers && typeof req.body.headers === "object" ? req.body.headers : undefined,
+      downloadToServer: req.body?.downloadToServer !== false,
+      audioBase64: typeof req.body?.audioBase64 === "string" ? req.body.audioBase64 : undefined,
+      serverFilePath: typeof req.body?.serverFilePath === "string" ? req.body.serverFilePath : undefined,
+      mimeType: typeof req.body?.mimeType === "string" ? req.body.mimeType : undefined,
+      durationMs: typeof req.body?.durationMs === "number" ? req.body.durationMs : undefined,
+      voiceLabel: typeof req.body?.voiceLabel === "string" ? req.body.voiceLabel : undefined,
+      cues: Array.isArray(req.body?.cues) ? req.body.cues : undefined,
+      subtitleText: typeof req.body?.subtitleText === "string" ? req.body.subtitleText : undefined,
+      subtitleFormat: req.body?.subtitleFormat,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
   }
 });
 

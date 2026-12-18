@@ -34,6 +34,8 @@ export interface BookRecord {
   aiRating: number;
   aiUpdatedAt: number;
   category: string;
+  /** Number of chapters that currently have bound cloud/AI TTS audio */
+  audioChaptersCount?: number;
 }
 
 export interface ChapterSummary {
@@ -41,10 +43,44 @@ export interface ChapterSummary {
   title: string;
   url?: string | null;
   wordCount: number;
+  hasAudio?: boolean;
+  audioDurationMs?: number;
+  audioVoiceLabel?: string;
+  alignmentMode?: ChapterAudioAlignmentMode;
 }
 
 export interface ChapterContent extends ChapterSummary {
   content: string;
+}
+
+export type ChapterAudioAlignmentMode = "exact_cues" | "subtitle_parsed" | "auto_weighted";
+
+export interface ChapterAudioCue {
+  startMs: number;
+  endMs: number;
+  text: string;
+  paragraphIndex?: number;
+  charStart?: number;
+  charEnd?: number;
+}
+
+export interface ChapterAudioRecord {
+  bookId: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  audioUrl?: string | null;
+  headers?: Record<string, string>;
+  localAudioPath?: string;
+  cloudAudioPath?: string;
+  mimeType: string;
+  fileSizeBytes?: number;
+  durationMs?: number;
+  voiceLabel?: string;
+  spokenTextHash?: string;
+  alignmentCues?: ChapterAudioCue[];
+  alignmentMode: ChapterAudioAlignmentMode;
+  bodyCoverageRatio?: number;
+  updatedAt: number;
 }
 
 export type ClientDownloadTaskStatus =
@@ -100,6 +136,7 @@ export interface PersistedStoreData {
   deletedBookIds: Record<string, number>;
   downloadTasks: Record<string, ClientDownloadTask>;
   devices: Record<string, DeviceRecord>;
+  chapterAudio?: Record<string, Record<number, ChapterAudioRecord>>;
 }
 
 export interface StoreChangeEvent {

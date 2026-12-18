@@ -9,9 +9,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -67,12 +64,14 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.example.ui.components.FloatingMiniAudioBar
+import com.example.ui.components.FloatingAudioOrbOverlay
 import com.example.ui.screens.AudioPlayerScreen
 import com.example.ui.screens.BookshelfScreen
 import com.example.ui.screens.McpConnectScreen
 import com.example.ui.screens.MeScreen
 import com.example.ui.screens.ReaderScreen
+import com.example.ui.screens.ReadingImportSettingsScreen
+import com.example.ui.screens.TtsSettingsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
@@ -83,6 +82,8 @@ import java.net.URLEncoder
 private const val ROUTE_HOME = "home"
 private const val ROUTE_PLAYER = "player"
 private const val ROUTE_READER = "reader/{bookId}?chapter={chapter}&para={para}"
+private const val ROUTE_TTS_SETTINGS = "settings/tts"
+private const val ROUTE_IMPORT_SETTINGS = "settings/import"
 
 private data class BottomTabItem(
     val label: String,
@@ -207,24 +208,10 @@ private fun AiFreeAudioBookRoot(
         modifier = Modifier.fillMaxSize()
     ) {
         composable(ROUTE_HOME) {
-            Scaffold(
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                bottomBar = {
-                    Column {
-                        AnimatedVisibility(
-                            visible = audioState.isActive,
-                            enter = slideInVertically { it },
-                            exit = slideOutVertically { it }
-                        ) {
-                            FloatingMiniAudioBar(
-                                state = audioState,
-                                onOpenPlayer = {
-                                    navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
-                                },
-                                onTogglePlay = { mainViewModel.playbackController.togglePlayPause() },
-                                onClose = { mainViewModel.playbackController.stopAndDismiss() }
-                            )
-                        }
+            Box(modifier = Modifier.fillMaxSize()) {
+                Scaffold(
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    bottomBar = {
                         NavigationBar(
                             containerColor = MaterialTheme.colorScheme.surface,
                             tonalElevation = 4.dp
@@ -251,31 +238,49 @@ private fun AiFreeAudioBookRoot(
                             }
                         }
                     }
-                }
-            ) { innerPadding ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(bottom = innerPadding.calculateBottomPadding())
-                ) {
-                    val extraBottom = if (audioState.isActive) 8.dp else 0.dp
-                    when (selectedTab) {
-                        0 -> BookshelfScreen(
-                            viewModel = mainViewModel,
-                            onOpenReader = { bookId -> openReaderRoute(bookId) },
-                            onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
-                            onNavigateToMcp = { selectedTab = 1 },
-                            bottomContentPadding = extraBottom
-                        )
-                        1 -> McpConnectScreen(
-                            viewModel = mainViewModel,
-                            bottomContentPadding = extraBottom
-                        )
-                        2 -> MeScreen(
-                            viewModel = mainViewModel,
-                            bottomContentPadding = extraBottom
-                        )
+                ) { innerPadding ->
+                    val bottomBarHeight = innerPadding.calculateBottomPadding()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(bottom = bottomBarHeight)
+                    ) {
+                        val extraBottom = if (audioState.isActive) 72.dp else 0.dp
+                        when (selectedTab) {
+                            0 -> BookshelfScreen(
+                                viewModel = mainViewModel,
+                                onOpenReader = { bookId -> openReaderRoute(bookId) },
+                                onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
+                                onNavigateToMcp = { selectedTab = 1 },
+                                bottomContentPadding = extraBottom
+                            )
+                            1 -> McpConnectScreen(
+                                viewModel = mainViewModel,
+                                bottomContentPadding = extraBottom
+                            )
+                            2 -> MeScreen(
+                                viewModel = mainViewModel,
+                                onOpenTtsSettings = {
+                                    navController.navigate(ROUTE_TTS_SETTINGS) { launchSingleTop = true }
+                                },
+                                onOpenImportSettings = {
+                                    navController.navigate(ROUTE_IMPORT_SETTINGS) { launchSingleTop = true }
+                                },
+                                bottomContentPadding = extraBottom
+                            )
+                        }
                     }
+
+                    // Tomato-style draggable & expandable floating audiobook orb with marquee full title
+                    FloatingAudioOrbOverlay(
+                        state = audioState,
+                        bottomReservedHeight = bottomBarHeight + 8.dp,
+                        onOpenPlayer = {
+                            navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
+                        },
+                        onTogglePlayPause = { mainViewModel.playbackController.togglePlayPause() },
+                        onClose = { mainViewModel.playbackController.stopAndDismiss() }
+                    )
                 }
             }
         }
@@ -309,10 +314,24 @@ private fun AiFreeAudioBookRoot(
         composable(ROUTE_PLAYER) {
             AudioPlayerScreen(
                 controller = mainViewModel.playbackController,
-                onBack = { navController.popBackStack() },
-                onViewOriginal = { id, chIdx, paraIdx ->
+                onCollapse = { navController.popBackStack() },
+                onViewOriginalText = { id, chIdx, paraIdx ->
                     openReaderRoute(id, chIdx, paraIdx)
                 }
+            )
+        }
+
+        composable(ROUTE_TTS_SETTINGS) {
+            TtsSettingsScreen(
+                viewModel = mainViewModel,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(ROUTE_IMPORT_SETTINGS) {
+            ReadingImportSettingsScreen(
+                viewModel = mainViewModel,
+                onBack = { navController.popBackStack() }
             )
         }
     }

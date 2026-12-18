@@ -62,7 +62,36 @@ data class RemoteChapterSummary(
     val index: Int,
     val title: String,
     val url: String? = null,
-    val wordCount: Int = 0
+    val wordCount: Int = 0,
+    val hasAudio: Boolean = false,
+    val audioDurationMs: Long = 0L,
+    val audioVoiceLabel: String? = null,
+    val alignmentMode: String? = null
+)
+
+data class ChapterAudioCueDto(
+    val startMs: Long = 0L,
+    val endMs: Long = 0L,
+    val text: String = "",
+    val paragraphIndex: Int? = null,
+    val charStart: Int? = null,
+    val charEnd: Int? = null
+)
+
+data class RemoteChapterAudioMeta(
+    val bookId: String = "",
+    val chapterIndex: Int = 0,
+    val chapterTitle: String = "",
+    val mimeType: String = "audio/mpeg",
+    val durationMs: Long = 0L,
+    val fileSizeBytes: Long = 0L,
+    val voiceLabel: String = "云端精制音轨",
+    val alignmentMode: String = "auto_weighted",
+    val bodyCoverageRatio: Float = 0f,
+    val streamPath: String = "",
+    val externalUrl: String? = null,
+    val cues: List<ChapterAudioCueDto> = emptyList(),
+    val updatedAt: Long = 0L
 )
 
 data class RemoteChapterContent(
@@ -114,7 +143,8 @@ data class SyncBookDto(
     val aiWarningNotes: String,
     val aiRating: Float,
     val aiUpdatedAt: Long,
-    val category: String
+    val category: String,
+    val audioChaptersCount: Int = 0
 )
 
 data class SyncPayload(
@@ -384,6 +414,76 @@ class McpApiClient {
                 if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "拉取正文失败")
                 gson.fromJson(bodyStr, RemoteChapterContent::class.java)
                     ?: error("章节正文解析失败")
+            }
+        }
+    }
+
+    suspend fun fetchChapterAudioMeta(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String,
+        chapterIndex: Int
+    ): Result<RemoteChapterAudioMeta?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encodedId = URLEncoder.encode(bookId, "UTF-8")
+            val req = buildRequest(
+                baseUrl,
+                "/api/books/$encodedId/chapter/$chapterIndex/audio/meta",
+                deviceId,
+                deviceToken
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 404) return@runCatching null
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "获取章节音频信息失败")
+                val root = gson.fromJson(bodyStr, JsonObject::class.java)
+                val audioElem = root?.get("audio") ?: return@runCatching null
+                gson.fromJson(audioElem, RemoteChapterAudioMeta::class.java)
+            }
+        }
+    }
+
+    suspend fun downloadChapterAudioFile(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        streamPath: String,
+        destFile: File
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = buildRequest(
+                baseUrl,
+                streamPath,
+                deviceId,
+                deviceToken,
+                accept = "audio/*,application/octet-stream"
+            )
+            downloadClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errText = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                    checkErrorResponse(resp.code, errText, "拉取章节音频失败")
+                }
+                val stream = resp.body?.byteStream() ?: error("音频响应流为空")
+                destFile.parentFile?.mkdirs()
+                val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
+                var total = 0L
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        out.write(buf, 0, n)
+                    }
+                }
+                if (total < 128L) {
+                    tmp.delete()
+                    error("下载到的章节音频为空")
+                }
+                if (destFile.exists()) destFile.delete()
+                tmp.renameTo(destFile)
+                destFile
             }
         }
     }
@@ -700,7 +800,8 @@ fun BookEntity.toSyncDto(gson: Gson): SyncBookDto {
         aiWarningNotes = aiWarningNotes,
         aiRating = aiRating,
         aiUpdatedAt = aiUpdatedAt,
-        category = category
+        category = category,
+        audioChaptersCount = audioChaptersCount
     )
 }
 

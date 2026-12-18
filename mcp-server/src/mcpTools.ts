@@ -4,15 +4,17 @@ import { JsonStore } from "./store.js";
 import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
 import { importBookFromUrl, pushBookText } from "./downloader.js";
+import { attachChapterAudio } from "./chapterAudio.js";
 
 export function createAudiobookMcpServer(
   store: JsonStore,
   scanner: LocalLibraryScanner,
-  cloudStorage: CloudStorageManager
+  cloudStorage: CloudStorageManager,
+  booksDir: string
 ): McpServer {
   const server = new McpServer({
     name: "ai-free-audiobook-mcp",
-    version: "2.1.0",
+    version: "2.2.0",
   });
 
   // 1. Primary AI Delivery Tool: Import full novel from URL (dual-mode with optional phone fallback)
@@ -521,6 +523,237 @@ export function createAudiobookMcpServer(
           {
             type: "text",
             text: JSON.stringify({ ok: true, booksCount: books.length }, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  // 13. Attach TTS Audio to a Specific Chapter (URL / Base64 / Server Local Path + Exact Timeline Alignment)
+  server.tool(
+    "attach_chapter_audio",
+    "【章节音频投喂】为书架中已有书籍的指定章节绑定高质量 TTS 音频（支持音频下载链接 audioUrl、Base64 直传 audioBase64 或服务器本地文件路径 serverFilePath）。【严格规范】：必须准确标注 bookId 与 chapterIndex（从 0 开始），音频朗读文本必须与该章正文逐字一一对应，强烈建议同时传入 cues 逐字/逐句时间戳或 SRT/VTT/LRC 字幕，服务端将自动与正文逐字校准时间轴，确保手机端高亮零错位。",
+    {
+      bookId: z.string().describe("书架上已有书籍的 bookId（可先调用 list_bookshelf 获取）"),
+      chapterIndex: z.number().int().min(0).describe("必须明确标注的章节序号（从 0 开始，与 get_book_chapters 严格一致）"),
+      chapterTitle: z.string().optional().describe("章节标题核对（可选，默认自动取书架目录标题）"),
+      audioUrl: z.string().url().optional().describe("该章节音频的下载直链（mp3/m4a/wav/ogg/opus）"),
+      headers: z.record(z.string()).optional().describe("下载 audioUrl 时所需的请求头（可选）"),
+      downloadToServer: z
+        .boolean()
+        .default(true)
+        .describe("当提供 audioUrl 时是否由服务端下载托管并备份到 Google Drive（默认 true，确保手机按进度稳定拉取）"),
+      audioBase64: z.string().optional().describe("直接传输的章节音频 Base64 编码内容（与 audioUrl / serverFilePath 三选一）"),
+      serverFilePath: z.string().optional().describe("云端自建 TTS 已生成在服务器磁盘上的音频绝对路径（三选一）"),
+      mimeType: z.string().optional().describe("音频 MIME 类型，如 audio/mpeg、audio/mp4、audio/wav"),
+      durationMs: z.number().int().positive().optional().describe("音频总时长（毫秒，可选）"),
+      voiceLabel: z.string().optional().describe("朗读音色/模型名称，如 'CosyVoice 晓晓精制'、'GPT-SoVITS 主播版'"),
+      cues: z
+        .array(
+          z.object({
+            startMs: z.number().min(0).describe("开始时间（毫秒）"),
+            endMs: z.number().min(0).describe("结束时间（毫秒）"),
+            text: z.string().describe("该时间段对应的原文句子/词段（须与正文逐字对应）"),
+          })
+        )
+        .optional()
+        .describe("逐字/逐句精确时间戳数组（优先推荐，手机端将实现毫秒级零错位高亮）"),
+      subtitleText: z.string().optional().describe("可选：SRT / WebVTT / LRC 字幕文本（服务端自动解析为毫秒级时间轴）"),
+      subtitleFormat: z.enum(["srt", "vtt", "lrc"]).optional().describe("字幕格式（不填则自动识别）"),
+    },
+    async (args) => {
+      try {
+        const result = await attachChapterAudio(store, scanner, cloudStorage, booksDir, args);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  bookId: result.record.bookId,
+                  chapterIndex: result.record.chapterIndex,
+                  chapterTitle: result.record.chapterTitle,
+                  voiceLabel: result.record.voiceLabel,
+                  alignmentMode: result.record.alignmentMode,
+                  cuesCount: result.cuesCount,
+                  bodyCoverageRatio: result.bodyCoverageRatio,
+                  durationMs: result.record.durationMs ?? null,
+                  fileSizeBytes: result.record.fileSizeBytes ?? null,
+                  cloudUploaded: result.cloudUploaded,
+                  warnings: result.warnings,
+                  message: `第 ${result.record.chapterIndex + 1} 章《${result.record.chapterTitle}》音频已绑定并推送至已授权手机端，听书时将按进度自动拉取。`,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      } catch (err: any) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `绑定章节音频失败：${err?.message ?? String(err)}` }],
+        };
+      }
+    }
+  );
+
+  // 14. Batch Attach Book Audio (for Whole-Book Cloud Auto-TTS Pipelines)
+  server.tool(
+    "batch_attach_book_audio",
+    "【批量/整本章节音频投喂】一次性为书架指定书籍绑定多个章节（或整本书）的 TTS 音频链接、服务器本地音频路径或 Base64 文件与时间轴。每一项必须准确标注 chapterIndex，且音频内容需与该章正文逐字对应。",
+    {
+      bookId: z.string().describe("目标书籍 ID"),
+      voiceLabel: z.string().optional().describe("统一的音色/模型名称（单章未填时继承）"),
+      downloadToServer: z.boolean().default(true).describe("对 audioUrl 是否由服务端下载托管（默认 true）"),
+      chapters: z
+        .array(
+          z.object({
+            chapterIndex: z.number().int().min(0).describe("章节序号（从 0 开始）"),
+            chapterTitle: z.string().optional(),
+            audioUrl: z.string().url().optional(),
+            headers: z.record(z.string()).optional(),
+            audioBase64: z.string().optional(),
+            serverFilePath: z.string().optional(),
+            mimeType: z.string().optional(),
+            durationMs: z.number().int().positive().optional(),
+            voiceLabel: z.string().optional(),
+            cues: z
+              .array(
+                z.object({
+                  startMs: z.number().min(0),
+                  endMs: z.number().min(0),
+                  text: z.string(),
+                })
+              )
+              .optional(),
+            subtitleText: z.string().optional(),
+            subtitleFormat: z.enum(["srt", "vtt", "lrc"]).optional(),
+          })
+        )
+        .min(1)
+        .max(200)
+        .describe("批量章节音频条目（单次最多 200 章，可分批调用覆盖整本书）"),
+    },
+    async (args) => {
+      const succeeded: Array<{ chapterIndex: number; alignmentMode: string; cuesCount: number; coverage: number }> = [];
+      const failed: Array<{ chapterIndex: number; error: string }> = [];
+      for (const item of args.chapters) {
+        try {
+          const res = await attachChapterAudio(store, scanner, cloudStorage, booksDir, {
+            ...item,
+            bookId: args.bookId,
+            voiceLabel: item.voiceLabel ?? args.voiceLabel,
+            downloadToServer: args.downloadToServer,
+          });
+          succeeded.push({
+            chapterIndex: item.chapterIndex,
+            alignmentMode: res.record.alignmentMode,
+            cuesCount: res.cuesCount,
+            coverage: res.bodyCoverageRatio,
+          });
+        } catch (err: any) {
+          failed.push({ chapterIndex: item.chapterIndex, error: err?.message ?? String(err) });
+        }
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: failed.length === 0,
+                bookId: args.bookId,
+                totalAudioChaptersNow: store.getChapterAudioCount(args.bookId),
+                succeededCount: succeeded.length,
+                failedCount: failed.length,
+                succeeded,
+                failed,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // 15. Inspect Which Chapters Already Have Cloud TTS Audio
+  server.tool(
+    "list_book_audio_status",
+    "查询书架指定书籍的云端章节音频覆盖情况（列出已有音频的章节、时长、对齐模式与音色，以及尚未生成音频的缺失章节列表），方便云端全自动 TTS 任务增量续跑。",
+    {
+      bookId: z.string().describe("书籍 ID"),
+    },
+    async ({ bookId }) => {
+      const book = store.getBook(bookId);
+      if (!book) {
+        return { content: [{ type: "text", text: `书籍 ${bookId} 不存在` }], isError: true };
+      }
+      const audioList = store.listChapterAudioForBook(bookId);
+      const audioSet = new Set(audioList.map((a) => a.chapterIndex));
+      const missingChapters: number[] = [];
+      for (let i = 0; i < book.totalChapters; i++) {
+        if (!audioSet.has(i)) missingChapters.push(i);
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: true,
+                bookId,
+                title: book.title,
+                totalChapters: book.totalChapters,
+                audioChaptersCount: audioList.length,
+                missingCount: missingChapters.length,
+                missingChaptersPreview: missingChapters.slice(0, 100),
+                audioChapters: audioList.map((a) => ({
+                  chapterIndex: a.chapterIndex,
+                  chapterTitle: a.chapterTitle,
+                  voiceLabel: a.voiceLabel,
+                  durationMs: a.durationMs ?? null,
+                  alignmentMode: a.alignmentMode,
+                  cuesCount: a.alignmentCues?.length ?? 0,
+                  bodyCoverageRatio: a.bodyCoverageRatio ?? 0,
+                  updatedAt: a.updatedAt,
+                })),
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // 16. Delete Chapter Audio
+  server.tool(
+    "delete_chapter_audio",
+    "删除指定书籍某一章或全部章节的云端绑定音频（不影响书籍原文）。",
+    {
+      bookId: z.string().describe("书籍 ID"),
+      chapterIndex: z.number().int().min(0).optional().describe("指定章节序号；留空则清空该书全部绑定音频"),
+    },
+    async ({ bookId, chapterIndex }) => {
+      const removed = store.deleteChapterAudio(bookId, chapterIndex);
+      for (const rec of removed) {
+        await cloudStorage.deleteRelativeFile(rec.cloudAudioPath);
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: true,
+              bookId,
+              removedCount: removed.length,
+              remainingAudioChapters: store.getChapterAudioCount(bookId),
+            }),
           },
         ],
       };

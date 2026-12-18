@@ -71,16 +71,33 @@ interface BookDao {
     @Query("DELETE FROM books WHERE id IN (:bookIds)")
     suspend fun deleteBooksByIds(bookIds: List<String>)
 
+    @Query("UPDATE books SET audioChaptersCount = :count WHERE id = :bookId")
+    suspend fun updateAudioChaptersCount(bookId: String, count: Int)
+
     @Query("SELECT COUNT(*) FROM books")
     fun observeBookCount(): Flow<Int>
 }
 
 @Dao
 interface ChapterDao {
-    @Query("SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
+    @Query(
+        """
+        SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached,
+               hasCloudAudio, audioDurationMs, audioVoiceLabel, audioLocalPath,
+               NULL as audioAlignmentJson, audioAlignmentMode
+        FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
+        """
+    )
     fun observeChapterSummaries(bookId: String): Flow<List<ChapterEntity>>
 
-    @Query("SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
+    @Query(
+        """
+        SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached,
+               hasCloudAudio, audioDurationMs, audioVoiceLabel, audioLocalPath,
+               NULL as audioAlignmentJson, audioAlignmentMode
+        FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
+        """
+    )
     suspend fun getChapterSummariesOnce(bookId: String): List<ChapterEntity>
 
     @Query("SELECT * FROM chapters WHERE bookId = :bookId AND chapterIndex = :chapterIndex LIMIT 1")
@@ -96,6 +113,32 @@ interface ChapterDao {
         content: String,
         wordCount: Int
     )
+
+    @Query(
+        """
+        UPDATE chapters
+        SET hasCloudAudio = :hasCloudAudio,
+            audioDurationMs = :durationMs,
+            audioVoiceLabel = :voiceLabel,
+            audioLocalPath = COALESCE(:localPath, audioLocalPath),
+            audioAlignmentJson = COALESCE(:alignmentJson, audioAlignmentJson),
+            audioAlignmentMode = COALESCE(:alignmentMode, audioAlignmentMode)
+        WHERE bookId = :bookId AND chapterIndex = :chapterIndex
+        """
+    )
+    suspend fun updateChapterAudio(
+        bookId: String,
+        chapterIndex: Int,
+        hasCloudAudio: Boolean,
+        durationMs: Long,
+        voiceLabel: String?,
+        localPath: String? = null,
+        alignmentJson: String? = null,
+        alignmentMode: String? = null
+    )
+
+    @Query("UPDATE chapters SET audioLocalPath = NULL WHERE bookId = :bookId AND chapterIndex = :chapterIndex")
+    suspend fun clearChapterAudioLocalPath(bookId: String, chapterIndex: Int)
 
     @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
     suspend fun getAllChaptersOnce(bookId: String): List<ChapterEntity>
