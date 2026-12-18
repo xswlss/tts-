@@ -16,7 +16,6 @@ import com.example.data.network.McpHealthResponse
 import com.example.data.parser.ImportProgress
 import com.example.data.update.AppReleaseInfo
 import com.example.data.update.AppUpdateManager
-import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -49,10 +48,6 @@ data class AppUpdateUiState(
     val isChecking: Boolean = false,
     val availableRelease: AppReleaseInfo? = null,
     val showDialog: Boolean = false,
-    val isDownloading: Boolean = false,
-    val downloadedBytes: Long = 0L,
-    val totalBytes: Long = 0L,
-    val downloadedApkFile: File? = null,
     val errorMessage: String? = null
 )
 
@@ -248,8 +243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     it.copy(
                                         availableRelease = pushed,
                                         showDialog = true,
-                                        errorMessage = null,
-                                        downloadedApkFile = null
+                                        errorMessage = null
                                     )
                                 }
                             }
@@ -818,50 +812,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissUpdateDialog() {
-        if (_updateState.value.isDownloading) return
         _updateState.update { it.copy(showDialog = false) }
     }
 
-    fun downloadAndInstallUpdate() {
+    fun openUpdateReleasePage() {
         val release = _updateState.value.availableRelease ?: return
-        if (_updateState.value.isDownloading) return
-        viewModelScope.launch {
-            _updateState.update {
-                it.copy(
-                    isDownloading = true,
-                    downloadedBytes = 0L,
-                    totalBytes = release.apkSizeBytes,
-                    errorMessage = null
-                )
-            }
-            updateManager.downloadApk(release) { downloaded, total ->
-                _updateState.update {
-                    it.copy(downloadedBytes = downloaded, totalBytes = total)
-                }
-            }.onSuccess { apkFile ->
-                _updateState.update {
-                    it.copy(isDownloading = false, downloadedApkFile = apkFile)
-                }
-                val launched = updateManager.installApk(apkFile)
-                if (!launched) {
-                    _snackbarMessage.value = "请在系统设置中允许「安装未知应用」，返回后点击「立即安装」"
-                }
-            }.onFailure { err ->
-                _updateState.update {
-                    it.copy(
-                        isDownloading = false,
-                        errorMessage = err.message ?: "安装包下载失败"
-                    )
-                }
-            }
-        }
-    }
-
-    fun installDownloadedUpdate() {
-        val file = _updateState.value.downloadedApkFile ?: return
-        val launched = updateManager.installApk(file)
-        if (!launched) {
-            _snackbarMessage.value = "请先在系统设置中开启「安装未知应用」权限"
+        val opened = updateManager.openReleasePage(release)
+        if (opened) {
+            _updateState.update { it.copy(showDialog = false) }
+        } else {
+            _snackbarMessage.value = "无法打开系统浏览器，请手动访问更新发布页"
         }
     }
 }

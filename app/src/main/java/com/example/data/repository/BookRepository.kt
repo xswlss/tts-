@@ -378,10 +378,12 @@ class BookRepository(
         val merged = summaries.map { ch ->
             val old = existingByIndex[ch.index]
             if (old != null) {
-                val preserveCache = old.isCached && !old.content.isNullOrBlank()
+                val wordCountChanged = ch.wordCount > 0 && old.wordCount > 0 && ch.wordCount != old.wordCount
+                val preserveCache = old.isCached && !old.content.isNullOrBlank() && !wordCountChanged
                 old.copy(
                     title = ch.title.ifBlank { old.title },
                     remoteUrl = ch.url ?: old.remoteUrl,
+                    content = if (preserveCache) old.content else null,
                     wordCount = ch.wordCount.takeIf { it > 0 } ?: old.wordCount,
                     isCached = preserveCache,
                     hasCloudAudio = ch.hasAudio || old.hasCloudAudio,
@@ -712,7 +714,9 @@ class BookRepository(
                             audioChaptersCount = dto.audioChaptersCount
                         )
                         val audioChanged = dto.audioChaptersCount != existing.audioChaptersCount
-                        if ((!updatedEntity.isLocal && dto.totalChapters > existing.totalChapters) || audioChanged) {
+                        val contentChanged = !updatedEntity.isLocal &&
+                            (dto.totalChapters != existing.totalChapters || dto.totalWordCount != existing.totalWordCount)
+                        if (contentChanged || audioChanged) {
                             booksNeedingTocRefresh.add(updatedEntity)
                         }
                         updatedEntity

@@ -147,16 +147,28 @@ export class LocalLibraryScanner {
     }));
   }
 
+  private resolveReadableBookPath(book: BookRecord): string | null {
+    if (book.chaptersJsonPath && fs.existsSync(book.chaptersJsonPath)) {
+      return book.localFilePath && fs.existsSync(book.localFilePath)
+        ? book.localFilePath
+        : book.chaptersJsonPath;
+    }
+    if (book.localFilePath && fs.existsSync(book.localFilePath)) {
+      return book.localFilePath;
+    }
+    return null;
+  }
+
   getLocalChapterContent(book: BookRecord, chapterIndex: number): ChapterContent | null {
-    const targetPath = book.localFilePath ?? book.chaptersJsonPath;
-    if (!targetPath || !fs.existsSync(targetPath)) return null;
+    const targetPath = this.resolveReadableBookPath(book);
+    if (!targetPath) return null;
     const parsed = this.parseBookFile(targetPath, book.chaptersJsonPath);
     return parsed.chapters[chapterIndex] ?? null;
   }
 
   getLocalChaptersBatch(book: BookRecord, fromIndex: number, limit: number): ChapterContent[] {
-    const targetPath = book.localFilePath ?? book.chaptersJsonPath;
-    if (!targetPath || !fs.existsSync(targetPath)) return [];
+    const targetPath = this.resolveReadableBookPath(book);
+    if (!targetPath) return [];
     const parsed = this.parseBookFile(targetPath, book.chaptersJsonPath);
     const start = Math.max(0, fromIndex);
     const count = Math.min(Math.max(1, limit), 200);

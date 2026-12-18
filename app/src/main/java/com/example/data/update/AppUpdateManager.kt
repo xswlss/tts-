@@ -3,16 +3,12 @@ package com.example.data.update
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.provider.Settings
-import androidx.core.content.FileProvider
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
 import java.util.concurrent.TimeUnit
 
 data class AppReleaseInfo(
@@ -32,7 +28,7 @@ class AppUpdateManager(private val context: Context) {
     private val gson = Gson()
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -67,12 +63,10 @@ class AppUpdateManager(private val context: Context) {
         withContext(Dispatchers.IO) {
             runCatching {
                 val cleanBase = serverBaseUrl.trim().trimEnd('/')
-                // 1. Prefer server proxy /api/app/latest (fast & immune to GitHub blocks)
                 if (cleanBase.isNotBlank()) {
                     val viaServer = runCatching { fetchFromServer(cleanBase) }.getOrNull()
                     if (viaServer != null) return@runCatching viaServer
                 }
-                // 2. Direct GitHub Releases API fallback (works even in pure local mode!)
                 fetchFromGitHubDirect()
             }
         }
@@ -174,108 +168,22 @@ class AppUpdateManager(private val context: Context) {
         )
     }
 
-    suspend fun downloadApk(
-        release: AppReleaseInfo,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
-    ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val urlsToTry = listOf(release.preferredDownloadUrl, release.apkUrl)
-                .map { it.trim() }
-                .filter { it.startsWith("http") }
-                .distinct()
-            require(urlsToTry.isNotEmpty()) { "该版本未附带可下载的 APK 安装包，请前往 GitHub Releases 查看" }
-
-            val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            // Clean previous cached APKs to save phone storage
-            updatesDir.listFiles()?.forEach { it.delete() }
-
-            val safeName = release.apkName
-                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                .ifBlank { "ai-free-audiobook-${release.tagName}.apk" }
-            val destFile = File(updatesDir, safeName)
-
-            var lastError: Throwable? = null
-            for (url in urlsToTry) {
-                try {
-                    downloadToFile(url, destFile, release.apkSizeBytes, onProgress)
-                    // Verify valid APK (ZIP magic header PK\x03\x04 and > 100KB)
-                    require(destFile.length() > 100 * 1024L) { "下载的安装包体积异常" }
-                    val validZip = destFile.inputStream().use { ins ->
-                        val sig = ByteArray(4)
-                        ins.read(sig) >= 4 && sig[0] == 0x50.toByte() && sig[1] == 0x4B.toByte()
-                    }
-                    require(validZip) { "下载的文件不是有效的 APK 安装包" }
-                    return@runCatching destFile
-                } catch (err: Throwable) {
-                    lastError = err
-                    destFile.delete()
-                }
-            }
-            throw (lastError ?: IllegalStateException("APK 下载失败"))
-        }
-    }
-
-    private fun downloadToFile(
-        url: String,
-        destFile: File,
-        expectedSize: Long,
-        onProgress: (Long, Long) -> Unit
-    ) {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "ai-free-audiobook-android")
-            .get()
-            .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("下载失败 (HTTP ${resp.code})")
-            val total = resp.body?.contentLength()?.takeIf { it > 0L } ?: expectedSize
-            val stream = resp.body?.byteStream() ?: error("下载响应体为空")
-            var downloaded = 0L
-            var lastEmit = 0L
-            destFile.outputStream().use { out ->
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                    val n = stream.read(buf)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    downloaded += n
-                    val now = System.currentTimeMillis()
-                    if (now - lastEmit >= 120L || (total > 0 && downloaded >= total)) {
-                        lastEmit = now
-                        onProgress(downloaded, total)
-                    }
-                }
-            }
-        }
-    }
-
     /**
-     * Launches Android package installer for the downloaded APK.
-     * Returns false if the user first needs to grant "Install unknown apps" permission.
+     * Opens the external release page in the user's browser using a zero-permission ACTION_VIEW intent,
+     * complying with Google Play Creator Program rules (no REQUEST_INSTALL_PACKAGES / in-app APK install).
      */
-    fun installApk(apkFile: File): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-            val settingsIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
-            ).apply {
+    fun openReleasePage(release: AppReleaseInfo): Boolean {
+        val targetUrl = release.htmlUrl
+            .trim()
+            .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: "https://github.com/$DEFAULT_GITHUB_REPO/releases"
+        return runCatching {
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(settingsIntent)
-            return false
-        }
-        val contentUri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile
-        )
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(contentUri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(installIntent)
-        return true
+            context.startActivity(viewIntent)
+            true
+        }.getOrDefault(false)
     }
 
     private fun JsonObject.str(key: String): String {

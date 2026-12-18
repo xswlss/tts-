@@ -29,7 +29,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -365,52 +364,10 @@ private fun AiFreeAudioBookRoot(
                         text = rel.releaseNotes,
                         style = MaterialTheme.typography.bodyMedium
                     )
-                    if (updateState.isDownloading) {
-                        Spacer(Modifier.height(12.dp))
-                        val progress = if (updateState.totalBytes > 0L) {
-                            (updateState.downloadedBytes.toFloat() / updateState.totalBytes.toFloat()).coerceIn(0f, 1f)
-                        } else {
-                            -1f
-                        }
-                        if (progress >= 0f) {
-                            LinearProgressIndicator(
-                                progress = { progress },
-                                color = TomatoRed,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = String.format(
-                                    java.util.Locale.US,
-                                    "正在下载：%.2f / %.2f MB (%d%%)",
-                                    updateState.downloadedBytes / (1024.0 * 1024.0),
-                                    updateState.totalBytes / (1024.0 * 1024.0),
-                                    (progress * 100).toInt()
-                                ),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            LinearProgressIndicator(
-                                color = TomatoRed,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = String.format(
-                                    java.util.Locale.US,
-                                    "正在下载：%.2f MB…",
-                                    updateState.downloadedBytes / (1024.0 * 1024.0)
-                                ),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
                     updateState.errorMessage?.let { err ->
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "下载失败：$err",
+                            text = err,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -418,28 +375,16 @@ private fun AiFreeAudioBookRoot(
                 }
             },
             confirmButton = {
-                if (updateState.downloadedApkFile != null && !updateState.isDownloading) {
-                    Button(
-                        onClick = { mainViewModel.installDownloadedUpdate() },
-                        colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
-                    ) {
-                        Text("立即安装")
-                    }
-                } else {
-                    Button(
-                        onClick = { mainViewModel.downloadAndInstallUpdate() },
-                        enabled = !updateState.isDownloading,
-                        colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
-                    ) {
-                        Text(if (updateState.isDownloading) "下载中…" else "立即下载并安装")
-                    }
+                Button(
+                    onClick = { mainViewModel.openUpdateReleasePage() },
+                    colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
+                ) {
+                    Text("前往查看更新")
                 }
             },
             dismissButton = {
-                if (!updateState.isDownloading) {
-                    TextButton(onClick = { mainViewModel.dismissUpdateDialog() }) {
-                        Text("稍后再说")
-                    }
+                TextButton(onClick = { mainViewModel.dismissUpdateDialog() }) {
+                    Text("稍后再说")
                 }
             }
         )
