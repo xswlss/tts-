@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AiAudioBookApp
+import com.example.data.local.ActivitySessionType
 import com.example.data.local.AppPreferences
 import com.example.data.local.BookEntity
 import com.example.data.local.BookmarkEntity
@@ -11,8 +12,11 @@ import com.example.data.local.ChapterEntity
 import com.example.data.local.PageTurnMode
 import com.example.data.local.ReaderThemeMode
 import com.example.data.parser.TextSegmenter
+import com.example.data.repository.BookKeywordSearchResult
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -31,14 +35,28 @@ data class ReaderUiState(
     val currentChapterTitle: String = "",
     val paragraphs: List<String> = emptyList(),
     val currentParagraphIndex: Int = 0,
+    val currentPageIndex: Int = 0,
+    val savedScrollOffset: Int = 0,
+    val positionRestoreToken: Int = 0,
+    val preferSavedPageIndex: Boolean = true,
     val isLoading: Boolean = true,
     val errorMessage: String? = null,
-    val toastMessage: String? = null
+    val toastMessage: String? = null,
+    // Full-book keyword search state
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val searchScannedChapters: Int = 0,
+    val searchTotalChapters: Int = 0,
+    val searchResult: BookKeywordSearchResult? = null,
+    val activeHighlightKeyword: String = "",
+    val activeMatchIndex: Int = -1,
+    val activeHighlightParagraph: Int = -1
 )
 
 class ReaderViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AiAudioBookApp
     private val repository = app.repository
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val prefs: StateFlow<AppPreferences> = repository.preferences.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences())
@@ -51,12 +69,20 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var observeChaptersJob: Job? = null
     private var observeBookmarksJob: Job? = null
     private var readingTimerJob: Job? = null
+    private var keywordSearchJob: Job? = null
+
+    private var activeSessionId: Long = 0L
+    private var activeSessionChapterIdx: Int = -1
+    private var activeSessionElapsedSec: Long = 0L
+    private var activeSessionLastTickMs: Long = 0L
+    private var hasClosedCurrentExit: Boolean = false
 
     fun openBook(bookId: String, overrideChapter: Int? = null, overrideParagraph: Int? = null) {
-        if (activeBookId == bookId && overrideChapter == null && _uiState.value.paragraphs.isNotEmpty()) {
+        if (activeBookId == bookId && overrideChapter == null && overrideParagraph == null && _uiState.value.paragraphs.isNotEmpty()) {
             return
         }
         activeBookId = bookId
+        hasClosedCurrentExit = false
 
         observeBookJob?.cancel()
         observeChaptersJob?.cancel()
@@ -80,15 +106,31 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             val book = repository.getBookById(bookId)
+            val isExactResume = overrideChapter == null && overrideParagraph == null
             val startChapter = (overrideChapter ?: book?.currentChapterIndex ?: 0).coerceAtLeast(0)
             val startParagraph = (overrideParagraph ?: book?.currentParagraphIndex ?: 0).coerceAtLeast(0)
-            loadChapter(startChapter, startParagraph)
+            val startPage = if (isExactResume) (book?.currentPageIndex ?: 0).coerceAtLeast(0) else 0
+            val startOffset = if (isExactResume) (book?.scrollOffset ?: 0).coerceAtLeast(0) else 0
+
+            loadChapter(
+                chapterIndex = startChapter,
+                paragraphIndex = startParagraph,
+                pageIndex = startPage,
+                scrollOffset = startOffset,
+                preferPageIndex = isExactResume
+            )
         }
 
         startReadingTimer()
     }
 
-    fun loadChapter(chapterIndex: Int, paragraphIndex: Int = 0) {
+    fun loadChapter(
+        chapterIndex: Int,
+        paragraphIndex: Int = 0,
+        pageIndex: Int = 0,
+        scrollOffset: Int = 0,
+        preferPageIndex: Boolean = false
+    ) {
         val bookId = activeBookId ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
@@ -96,17 +138,41 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             result.onSuccess { chapter ->
                 val paras = TextSegmenter.splitParagraphs(chapter.content)
                 val safePara = paragraphIndex.coerceIn(0, (paras.size - 1).coerceAtLeast(0))
+                val safePage = pageIndex.coerceAtLeast(0)
+                val safeOffset = scrollOffset.coerceAtLeast(0)
+                val chapterTitle = chapter.title.ifBlank { "第 ${chapterIndex + 1} 章" }
+
                 _uiState.update {
                     it.copy(
                         currentChapterIndex = chapterIndex,
-                        currentChapterTitle = chapter.title,
+                        currentChapterTitle = chapterTitle,
                         paragraphs = paras,
                         currentParagraphIndex = safePara,
+                        currentPageIndex = safePage,
+                        savedScrollOffset = safeOffset,
+                        preferSavedPageIndex = preferPageIndex,
+                        positionRestoreToken = it.positionRestoreToken + 1,
                         isLoading = false,
                         errorMessage = null
                     )
                 }
-                repository.saveProgress(bookId, chapterIndex, safePara, 0)
+
+                // Switch per-chapter reading session when chapter changes
+                beginOrSwitchReadingSession(
+                    bookId = bookId,
+                    chapterIndex = chapterIndex,
+                    chapterTitle = chapterTitle,
+                    startPage = safePage,
+                    paragraphIndex = safePara
+                )
+
+                repository.saveProgress(
+                    bookId = bookId,
+                    chapterIndex = chapterIndex,
+                    paragraphIndex = safePara,
+                    scrollOffset = safeOffset,
+                    pageIndex = safePage
+                )
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
@@ -122,7 +188,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         val s = _uiState.value
         val maxIdx = (s.chapters.size - 1).coerceAtLeast((s.book?.totalChapters ?: 1) - 1)
         if (s.currentChapterIndex < maxIdx) {
-            loadChapter(s.currentChapterIndex + 1, 0)
+            loadChapter(s.currentChapterIndex + 1, 0, 0, 0, preferPageIndex = false)
         } else {
             _uiState.update { it.copy(toastMessage = "已经是最后一章了") }
         }
@@ -131,22 +197,150 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     fun previousChapter() {
         val s = _uiState.value
         if (s.currentChapterIndex > 0) {
-            loadChapter(s.currentChapterIndex - 1, 0)
+            loadChapter(s.currentChapterIndex - 1, 0, 0, 0, preferPageIndex = false)
         } else {
             _uiState.update { it.copy(toastMessage = "已经是第一章了") }
         }
     }
 
-    fun persistScrollPosition(paragraphIndex: Int, scrollOffset: Int) {
+    fun persistReadingPosition(
+        paragraphIndex: Int,
+        pageIndex: Int,
+        scrollOffset: Int
+    ) {
         val bookId = activeBookId ?: return
         val s = _uiState.value
-        if (paragraphIndex == s.currentParagraphIndex && scrollOffset == 0) return
-        _uiState.update { it.copy(currentParagraphIndex = paragraphIndex) }
-        viewModelScope.launch {
-            repository.saveProgress(bookId, s.currentChapterIndex, paragraphIndex, scrollOffset)
+        val safePara = paragraphIndex.coerceIn(0, (s.paragraphs.size - 1).coerceAtLeast(0))
+        val safePage = pageIndex.coerceAtLeast(0)
+        val safeOffset = scrollOffset.coerceAtLeast(0)
+        if (safePara == s.currentParagraphIndex &&
+            safePage == s.currentPageIndex &&
+            safeOffset == s.savedScrollOffset
+        ) {
+            return
+        }
+        _uiState.update {
+            it.copy(
+                currentParagraphIndex = safePara,
+                currentPageIndex = safePage,
+                savedScrollOffset = safeOffset
+            )
+        }
+        persistScope.launch {
+            repository.saveProgress(
+                bookId = bookId,
+                chapterIndex = s.currentChapterIndex,
+                paragraphIndex = safePara,
+                scrollOffset = safeOffset,
+                pageIndex = safePage
+            )
         }
     }
 
+    // ==================== Full-Book Keyword Search ====================
+    fun searchKeywordInBook(query: String) {
+        val bookId = activeBookId ?: return
+        val trimmed = query.trim()
+        keywordSearchJob?.cancel()
+        if (trimmed.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    searchQuery = "",
+                    isSearching = false,
+                    searchResult = null,
+                    activeHighlightKeyword = "",
+                    activeMatchIndex = -1,
+                    activeHighlightParagraph = -1
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                searchQuery = trimmed,
+                isSearching = true,
+                searchScannedChapters = 0,
+                searchTotalChapters = it.chapters.size.coerceAtLeast(it.book?.totalChapters ?: 0)
+            )
+        }
+
+        keywordSearchJob = viewModelScope.launch {
+            val result = repository.searchBookKeyword(
+                bookId = bookId,
+                rawKeyword = trimmed,
+                syncUncachedRemote = true
+            ) { scanned, total ->
+                _uiState.update {
+                    it.copy(searchScannedChapters = scanned, searchTotalChapters = total)
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    isSearching = false,
+                    searchScannedChapters = result.scannedChaptersCount,
+                    searchTotalChapters = result.totalChaptersCount,
+                    searchResult = result
+                )
+            }
+        }
+    }
+
+    fun jumpToSearchMatch(matchIndex: Int) {
+        val s = _uiState.value
+        val result = s.searchResult ?: return
+        if (result.matches.isEmpty()) return
+        val safeIdx = ((matchIndex % result.matches.size) + result.matches.size) % result.matches.size
+        val match = result.matches[safeIdx]
+
+        _uiState.update {
+            it.copy(
+                activeHighlightKeyword = result.keyword,
+                activeMatchIndex = safeIdx,
+                activeHighlightParagraph = match.paragraphIndex
+            )
+        }
+
+        if (match.chapterIndex == s.currentChapterIndex && s.paragraphs.isNotEmpty()) {
+            val safePara = match.paragraphIndex.coerceIn(0, s.paragraphs.lastIndex)
+            _uiState.update {
+                it.copy(
+                    currentParagraphIndex = safePara,
+                    savedScrollOffset = 0,
+                    preferSavedPageIndex = false,
+                    positionRestoreToken = it.positionRestoreToken + 1
+                )
+            }
+        } else {
+            loadChapter(
+                chapterIndex = match.chapterIndex,
+                paragraphIndex = match.paragraphIndex,
+                pageIndex = 0,
+                scrollOffset = 0,
+                preferPageIndex = false
+            )
+        }
+    }
+
+    fun stepSearchMatch(delta: Int) {
+        val s = _uiState.value
+        val total = s.searchResult?.matches?.size ?: 0
+        if (total == 0) return
+        val base = if (s.activeMatchIndex < 0) 0 else s.activeMatchIndex
+        jumpToSearchMatch(base + delta)
+    }
+
+    fun clearSearchHighlight() {
+        _uiState.update {
+            it.copy(
+                activeHighlightKeyword = "",
+                activeMatchIndex = -1,
+                activeHighlightParagraph = -1
+            )
+        }
+    }
+
+    // ==================== Bookmarks, AI Review & Typography ====================
     fun addBookmarkAtCurrent() {
         val bookId = activeBookId ?: return
         val s = _uiState.value
@@ -208,18 +402,134 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(toastMessage = null) }
     }
 
+    // ==================== Per-Chapter Reading Session Logger ====================
+    private fun beginOrSwitchReadingSession(
+        bookId: String,
+        chapterIndex: Int,
+        chapterTitle: String,
+        startPage: Int,
+        paragraphIndex: Int
+    ) {
+        if (activeSessionId > 0L && activeSessionChapterIdx == chapterIndex) return
+        val prevId = activeSessionId
+        val prevElapsed = activeSessionElapsedSec
+        val prevState = _uiState.value
+        val extraBeforeSwitch = if (prevId > 0L && activeSessionLastTickMs > 0L) {
+            ((System.currentTimeMillis() - activeSessionLastTickMs) / 1000L).coerceIn(0L, 5L)
+        } else {
+            0L
+        }
+
+        activeSessionId = 0L
+        activeSessionChapterIdx = chapterIndex
+        activeSessionElapsedSec = 0L
+        activeSessionLastTickMs = System.currentTimeMillis()
+
+        persistScope.launch {
+            if (prevId > 0L) {
+                val totalPrev = (prevElapsed + extraBeforeSwitch).coerceAtLeast(1L)
+                if (extraBeforeSwitch > 0L) {
+                    repository.recordDurationSeconds(readingDelta = extraBeforeSwitch)
+                }
+                repository.updateActivitySession(
+                    sessionId = prevId,
+                    durationSeconds = totalPrev,
+                    endPage = prevState.currentPageIndex,
+                    paragraphIndex = prevState.currentParagraphIndex,
+                    exitedBook = false
+                )
+            }
+            val newId = repository.startActivitySession(
+                bookId = bookId,
+                sessionType = ActivitySessionType.READING,
+                chapterIndex = chapterIndex,
+                chapterTitle = chapterTitle,
+                startPage = startPage,
+                paragraphIndex = paragraphIndex
+            )
+            if (activeSessionChapterIdx == chapterIndex && !hasClosedCurrentExit) {
+                activeSessionId = newId
+                activeSessionLastTickMs = System.currentTimeMillis()
+            }
+        }
+    }
+
     private fun startReadingTimer() {
         readingTimerJob?.cancel()
         readingTimerJob = viewModelScope.launch(Dispatchers.IO) {
+            activeSessionLastTickMs = System.currentTimeMillis()
             while (isActive) {
-                delay(15_000L)
-                repository.recordDurationSeconds(readingDelta = 15L)
+                delay(5_000L)
+                val s = _uiState.value
+                if (s.isLoading || s.paragraphs.isEmpty()) {
+                    activeSessionLastTickMs = System.currentTimeMillis()
+                    continue
+                }
+                val now = System.currentTimeMillis()
+                val deltaSec = ((now - activeSessionLastTickMs) / 1000L).coerceIn(1L, 10L)
+                activeSessionLastTickMs = now
+
+                repository.recordDurationSeconds(readingDelta = deltaSec)
+                val sid = activeSessionId
+                if (sid > 0L) {
+                    activeSessionElapsedSec += deltaSec
+                    repository.updateActivitySession(
+                        sessionId = sid,
+                        durationSeconds = activeSessionElapsedSec,
+                        endPage = s.currentPageIndex,
+                        paragraphIndex = s.currentParagraphIndex,
+                        exitedBook = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun onExitReader() {
+        if (hasClosedCurrentExit) return
+        hasClosedCurrentExit = true
+        readingTimerJob?.cancel()
+        readingTimerJob = null
+
+        val bookId = activeBookId
+        val s = _uiState.value
+        val sid = activeSessionId
+        val elapsed = activeSessionElapsedSec
+        val extra = if (sid > 0L && activeSessionLastTickMs > 0L) {
+            ((System.currentTimeMillis() - activeSessionLastTickMs) / 1000L).coerceIn(0L, 5L)
+        } else {
+            0L
+        }
+        activeSessionId = 0L
+        activeSessionElapsedSec = 0L
+
+        persistScope.launch {
+            if (!bookId.isNullOrBlank() && s.paragraphs.isNotEmpty()) {
+                repository.saveProgress(
+                    bookId = bookId,
+                    chapterIndex = s.currentChapterIndex,
+                    paragraphIndex = s.currentParagraphIndex,
+                    scrollOffset = s.savedScrollOffset,
+                    pageIndex = s.currentPageIndex
+                )
+            }
+            if (extra > 0L) {
+                repository.recordDurationSeconds(readingDelta = extra)
+            }
+            if (sid > 0L) {
+                repository.updateActivitySession(
+                    sessionId = sid,
+                    durationSeconds = (elapsed + extra).coerceAtLeast(1L),
+                    endPage = s.currentPageIndex,
+                    paragraphIndex = s.currentParagraphIndex,
+                    exitedBook = true
+                )
             }
         }
     }
 
     override fun onCleared() {
-        readingTimerJob?.cancel()
+        onExitReader()
         super.onCleared()
     }
 }

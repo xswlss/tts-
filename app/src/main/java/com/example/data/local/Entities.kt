@@ -195,6 +195,7 @@ data class BookEntity(
     val totalChapters: Int = 0,
     val currentChapterIndex: Int = 0,
     val currentParagraphIndex: Int = 0,
+    val currentPageIndex: Int = 0,
     val scrollOffset: Int = 0,
     val lastReadTime: Long = System.currentTimeMillis(),
     val addedTime: Long = System.currentTimeMillis(),
@@ -280,4 +281,36 @@ data class ReadingStatsEntity(
 data class TotalStatsSummary(
     val totalReadingSeconds: Long = 0L,
     val totalListeningSeconds: Long = 0L
+)
+
+enum class ActivitySessionType(val label: String) {
+    READING("看书"),
+    LISTENING("听书")
+}
+
+@Entity(
+    tableName = "reading_activity_sessions",
+    foreignKeys = [
+        ForeignKey(
+            entity = BookEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["bookId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("bookId"), Index(value = ["bookId", "startedAt"])]
+)
+data class ReadingActivitySessionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val bookId: String,
+    val sessionType: String = ActivitySessionType.READING.name,
+    val chapterIndex: Int = 0,
+    val chapterTitle: String = "",
+    val startPage: Int = 0,
+    val endPage: Int = 0,
+    val paragraphIndex: Int = 0,
+    val startedAt: Long = System.currentTimeMillis(),
+    val endedAt: Long = System.currentTimeMillis(),
+    val durationSeconds: Long = 0L,
+    val exitedBook: Boolean = false
 )

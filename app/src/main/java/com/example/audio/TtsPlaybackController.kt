@@ -3,6 +3,7 @@ package com.example.audio
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import com.example.data.local.ActivitySessionType
 import com.example.data.local.AppPreferences
 import com.example.data.local.SleepTimerMode
 import com.example.data.local.TtsEngineType
@@ -40,6 +41,12 @@ class TtsPlaybackController(
     private var activeResolvedAudio: ResolvedChapterAudio? = null
     private var lastSavedParagraph: Int = -1
     private var lastProgressSaveAt: Long = 0L
+
+    private var activeListeningSessionId: Long = 0L
+    private var activeListeningBookId: String = ""
+    private var activeListeningChapterIdx: Int = -1
+    private var activeListeningElapsedSec: Long = 0L
+    private var activeListeningLastTickMs: Long = 0L
 
     init {
         engineManager.initialize { voices ->
@@ -349,13 +356,13 @@ class TtsPlaybackController(
         } else {
             engineManager.stopCurrent()
         }
-        stopListeningTracker()
+        stopListeningTracker(exitedBook = false)
         _state.update { it.copy(isPlaying = false, isBuffering = false) }
     }
 
     fun stopAndDismiss() {
         engineManager.stopCurrent()
-        stopListeningTracker()
+        stopListeningTracker(exitedBook = true)
         cancelSleepTimer()
         currentTimeline = null
         activeResolvedAudio = null
@@ -650,18 +657,94 @@ class TtsPlaybackController(
     private fun startListeningTracker() {
         if (listeningTrackerJob?.isActive == true) return
         listeningTrackerJob = scope.launch(Dispatchers.IO) {
+            activeListeningLastTickMs = System.currentTimeMillis()
             while (isActive) {
-                delay(15_000L)
-                if (_state.value.isPlaying) {
-                    repository.recordDurationSeconds(listeningDelta = 15L)
+                delay(5_000L)
+                val s = _state.value
+                if (!s.isPlaying || s.bookId.isBlank()) {
+                    activeListeningLastTickMs = System.currentTimeMillis()
+                    continue
+                }
+                val now = System.currentTimeMillis()
+                val deltaSec = ((now - activeListeningLastTickMs) / 1000L).coerceIn(1L, 10L)
+                activeListeningLastTickMs = now
+
+                repository.recordDurationSeconds(listeningDelta = deltaSec)
+
+                if (activeListeningSessionId <= 0L ||
+                    activeListeningBookId != s.bookId ||
+                    activeListeningChapterIdx != s.chapterIndex
+                ) {
+                    if (activeListeningSessionId > 0L && activeListeningElapsedSec > 0L) {
+                        repository.updateActivitySession(
+                            sessionId = activeListeningSessionId,
+                            durationSeconds = activeListeningElapsedSec,
+                            endPage = 0,
+                            paragraphIndex = s.currentParagraphIndex,
+                            exitedBook = false
+                        )
+                    }
+                    activeListeningBookId = s.bookId
+                    activeListeningChapterIdx = s.chapterIndex
+                    activeListeningElapsedSec = deltaSec
+                    activeListeningSessionId = repository.startActivitySession(
+                        bookId = s.bookId,
+                        sessionType = ActivitySessionType.LISTENING,
+                        chapterIndex = s.chapterIndex,
+                        chapterTitle = s.chapterTitle,
+                        startPage = 0,
+                        paragraphIndex = s.currentParagraphIndex
+                    )
+                    repository.updateActivitySession(
+                        sessionId = activeListeningSessionId,
+                        durationSeconds = activeListeningElapsedSec,
+                        endPage = 0,
+                        paragraphIndex = s.currentParagraphIndex,
+                        exitedBook = false
+                    )
+                } else {
+                    activeListeningElapsedSec += deltaSec
+                    repository.updateActivitySession(
+                        sessionId = activeListeningSessionId,
+                        durationSeconds = activeListeningElapsedSec,
+                        endPage = 0,
+                        paragraphIndex = s.currentParagraphIndex,
+                        exitedBook = false
+                    )
                 }
             }
         }
     }
 
-    private fun stopListeningTracker() {
+    private fun stopListeningTracker(exitedBook: Boolean = false) {
         listeningTrackerJob?.cancel()
         listeningTrackerJob = null
+        val sid = activeListeningSessionId
+        val elapsed = activeListeningElapsedSec
+        val para = _state.value.currentParagraphIndex
+        if (sid > 0L) {
+            val extra = if (activeListeningLastTickMs > 0L) {
+                ((System.currentTimeMillis() - activeListeningLastTickMs) / 1000L).coerceIn(0L, 5L)
+            } else {
+                0L
+            }
+            val finalElapsed = (elapsed + extra).coerceAtLeast(1L)
+            activeListeningSessionId = 0L
+            activeListeningElapsedSec = 0L
+            activeListeningChapterIdx = -1
+            scope.launch(Dispatchers.IO) {
+                if (extra > 0L) {
+                    repository.recordDurationSeconds(listeningDelta = extra)
+                }
+                repository.updateActivitySession(
+                    sessionId = sid,
+                    durationSeconds = finalElapsed,
+                    endPage = 0,
+                    paragraphIndex = para,
+                    exitedBook = exitedBook
+                )
+            }
+        }
     }
 
     private fun ensurePlaybackServiceStarted() {

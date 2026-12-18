@@ -48,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -63,6 +64,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.ui.components.ExpandableReadingAnalyticsOverlay
 import com.example.ui.components.FloatingAudioOrbOverlay
 import com.example.ui.screens.AudioPlayerScreen
 import com.example.ui.screens.BookshelfScreen
@@ -123,9 +125,15 @@ private fun AiFreeAudioBookRoot(
     val snackbarMessage by mainViewModel.snackbarMessage.collectAsStateWithLifecycle()
     val audioState by mainViewModel.audioState.collectAsStateWithLifecycle()
     val updateState by mainViewModel.updateState.collectAsStateWithLifecycle()
+    val allBooks by mainViewModel.books.collectAsStateWithLifecycle()
+    val totalStats by mainViewModel.stats.collectAsStateWithLifecycle()
+    val allActivitySessions by mainViewModel.allActivitySessions.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var pendingListenAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var showAnalyticsOverlay by remember { mutableStateOf(false) }
+    var analyticsOriginBounds by remember { mutableStateOf<Rect?>(null) }
+    var analyticsInitialBookId by remember { mutableStateOf<String?>(null) }
 
     // Auto-sync & live SSE stream while app is in foreground
     DisposableEffect(lifecycleOwner) {
@@ -265,6 +273,11 @@ private fun AiFreeAudioBookRoot(
                                 onOpenImportSettings = {
                                     navController.navigate(ROUTE_IMPORT_SETTINGS) { launchSingleTop = true }
                                 },
+                                onOpenAnalytics = { bounds ->
+                                    analyticsOriginBounds = bounds
+                                    analyticsInitialBookId = null
+                                    showAnalyticsOverlay = true
+                                },
                                 bottomContentPadding = extraBottom
                             )
                         }
@@ -281,6 +294,17 @@ private fun AiFreeAudioBookRoot(
                         onClose = { mainViewModel.playbackController.stopAndDismiss() }
                     )
                 }
+
+                // Expandable Reading & Listening Analytics Card Overlay (wraps the whole main UI with mask animation)
+                ExpandableReadingAnalyticsOverlay(
+                    visible = showAnalyticsOverlay,
+                    originBounds = analyticsOriginBounds,
+                    books = allBooks,
+                    allSessions = allActivitySessions,
+                    totalStats = totalStats,
+                    initialBookId = analyticsInitialBookId,
+                    onDismiss = { showAnalyticsOverlay = false }
+                )
             }
         }
 

@@ -9,6 +9,7 @@ import com.example.BuildConfig
 import com.example.audio.AudioPlaybackState
 import com.example.data.local.AppPreferences
 import com.example.data.local.BookEntity
+import com.example.data.local.ReadingActivitySessionEntity
 import com.example.data.local.TotalStatsSummary
 import com.example.data.local.TtsEngineType
 import com.example.data.network.ClientDownloadTaskDto
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -32,6 +34,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Call
 import java.util.concurrent.ConcurrentHashMap
+
+data class BookshelfSortLockState(
+    val isLocked: Boolean = false,
+    val remainingSeconds: Int = 0,
+    val lockedOrderIds: List<String> = emptyList()
+)
 
 data class McpUiState(
     val isRequestingAccess: Boolean = false,
@@ -60,6 +68,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val books: StateFlow<List<BookEntity>> = repository.observeBooks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val _sortLockState = MutableStateFlow(BookshelfSortLockState())
+    val sortLockState: StateFlow<BookshelfSortLockState> = _sortLockState.asStateFlow()
+
+    val displayedBooks: StateFlow<List<BookEntity>> = combine(books, _sortLockState) { list, lock ->
+        if (!lock.isLocked || lock.lockedOrderIds.isEmpty()) {
+            list
+        } else {
+            val byId = list.associateBy { it.id }
+            val ordered = ArrayList<BookEntity>(list.size)
+            val seen = HashSet<String>(list.size)
+            for (id in lock.lockedOrderIds) {
+                val b = byId[id]
+                if (b != null) {
+                    ordered.add(b)
+                    seen.add(id)
+                }
+            }
+            for (b in list) {
+                if (b.id !in seen) ordered.add(b)
+            }
+            ordered
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val bookCount: StateFlow<Int> = repository.observeBookCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
@@ -68,6 +100,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val stats: StateFlow<TotalStatsSummary> = repository.observeTotalStats()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TotalStatsSummary())
+
+    val allActivitySessions: StateFlow<List<ReadingActivitySessionEntity>> =
+        repository.observeAllActivitySessions()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val audioState: StateFlow<AudioPlaybackState> = playbackController.state
 
@@ -97,6 +133,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val syncMutex = Mutex()
     private val activeTaskIds = ConcurrentHashMap.newKeySet<String>()
+    private val recentBookSwitchEvents = ArrayDeque<Pair<Long, String>>()
+    private var sortLockCooldownJob: Job? = null
     private var sseJob: Job? = null
     private var fallbackPollJob: Job? = null
     private var approvalPollJob: Job? = null
@@ -120,6 +158,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun showMessage(msg: String) {
         _snackbarMessage.value = msg
+    }
+
+    /**
+     * Frequent-switch sort desensitization:
+     * When the user switches between different books >= 3 times within 60 seconds,
+     * freeze the current bookshelf visual order temporarily so covers stop jumping around.
+     * Automatically resumes normal recency sorting after 2 minutes of calm browsing.
+     */
+    fun recordBookSwitch(bookId: String) {
+        val now = System.currentTimeMillis()
+        while (recentBookSwitchEvents.isNotEmpty() && now - recentBookSwitchEvents.first().first > 60_000L) {
+            recentBookSwitchEvents.removeFirst()
+        }
+        val lastBookId = recentBookSwitchEvents.lastOrNull()?.second
+        if (lastBookId != bookId) {
+            recentBookSwitchEvents.addLast(now to bookId)
+        }
+
+        val distinctRecent = recentBookSwitchEvents.map { it.second }.toSet().size
+        val shouldLock = recentBookSwitchEvents.size >= 3 && distinctRecent >= 2
+
+        if (_sortLockState.value.isLocked) {
+            // Keep order frozen while user continues switching rapidly; reset calm-down timer
+            if (lastBookId != bookId) {
+                restartSortLockCooldown()
+            }
+        } else if (shouldLock) {
+            val currentSnapshot = displayedBooks.value.ifEmpty { books.value }.map { it.id }
+            _sortLockState.value = BookshelfSortLockState(
+                isLocked = true,
+                remainingSeconds = 120,
+                lockedOrderIds = currentSnapshot
+            )
+            restartSortLockCooldown()
+        }
+    }
+
+    fun releaseSortLockNow() {
+        sortLockCooldownJob?.cancel()
+        sortLockCooldownJob = null
+        recentBookSwitchEvents.clear()
+        _sortLockState.value = BookshelfSortLockState()
+    }
+
+    private fun restartSortLockCooldown() {
+        sortLockCooldownJob?.cancel()
+        _sortLockState.update { it.copy(remainingSeconds = 120) }
+        sortLockCooldownJob = viewModelScope.launch {
+            var remaining = 120
+            while (remaining > 0 && isActive) {
+                delay(1_000L)
+                remaining--
+                _sortLockState.update { state ->
+                    if (!state.isLocked) state else state.copy(remainingSeconds = remaining)
+                }
+            }
+            if (_sortLockState.value.isLocked) {
+                recentBookSwitchEvents.clear()
+                _sortLockState.value = BookshelfSortLockState()
+            }
+        }
     }
 
     // ==================== Lifecycle Auto-Sync, Approval Polling & Live SSE ====================

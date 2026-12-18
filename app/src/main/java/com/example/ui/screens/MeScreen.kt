@@ -41,11 +41,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,6 +71,7 @@ fun MeScreen(
     viewModel: MainViewModel,
     onOpenTtsSettings: () -> Unit,
     onOpenImportSettings: () -> Unit,
+    onOpenAnalytics: (originBounds: Rect?) -> Unit = {},
     bottomContentPadding: Dp = 0.dp
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
@@ -72,6 +79,7 @@ fun MeScreen(
     val bookCount by viewModel.bookCount.collectAsStateWithLifecycle()
     val cacheBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    var heroCardBounds by remember { mutableStateOf<Rect?>(null) }
 
     LaunchedEffect(Unit) {
         viewModel.refreshCacheSize()
@@ -112,17 +120,25 @@ fun MeScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Tomato-style Reading & Listening Stats Hero Card
+        // 1. Tomato-style Reading & Listening Stats Hero Card (Tap to expand into full analytics with mask animation)
         item {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onGloballyPositioned { coords ->
+                        heroCardBounds = coords.boundsInRoot()
+                    }
                     .clip(RoundedCornerShape(16.dp))
                     .background(TomatoGradientBrush)
+                    .clickable { onOpenAnalytics(heroCardBounds) }
                     .padding(18.dp)
+                    .testTag("me_stats_hero_card")
             ) {
                 Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Surface(
                             shape = CircleShape,
                             color = Color.White.copy(alpha = 0.22f),
@@ -138,9 +154,9 @@ fun MeScreen(
                             }
                         }
                         Spacer(Modifier.width(12.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "AI 自由听书",
+                                text = "听读数据档案",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold
@@ -150,6 +166,28 @@ fun MeScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.88f)
                             )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White.copy(alpha = 0.20f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "详情",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "展开听读时长档案",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
                     }
 

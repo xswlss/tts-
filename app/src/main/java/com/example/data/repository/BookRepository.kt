@@ -3,12 +3,14 @@ package com.example.data.repository
 import android.content.Context
 import android.net.Uri
 import com.example.BuildConfig
+import com.example.data.local.ActivitySessionType
 import com.example.data.local.AppDatabase
 import com.example.data.local.BookEntity
 import com.example.data.local.BookSourceType
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.BuiltinGuideSeeder
 import com.example.data.local.ChapterEntity
+import com.example.data.local.ReadingActivitySessionEntity
 import com.example.data.local.ReadingStatsEntity
 import com.example.data.local.TotalStatsSummary
 import com.example.data.local.UserPreferencesRepository
@@ -24,6 +26,7 @@ import com.example.data.network.toSyncDto
 import com.example.data.parser.BookImportMetadata
 import com.example.data.parser.BookImporter
 import com.example.data.parser.ImportProgress
+import com.example.data.parser.TextSegmenter
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -56,6 +59,27 @@ data class ResolvedChapterAudio(
     val cues: List<ChapterAudioCueDto>
 )
 
+data class KeywordSearchMatch(
+    val chapterIndex: Int,
+    val chapterTitle: String,
+    val paragraphIndex: Int,
+    val occurrenceInParagraph: Int,
+    val globalMatchIndex: Int,
+    val snippet: String,
+    val highlightStart: Int,
+    val highlightEnd: Int,
+    val chapterMatchCount: Int
+)
+
+data class BookKeywordSearchResult(
+    val keyword: String,
+    val totalOccurrences: Int,
+    val matchedChaptersCount: Int,
+    val scannedChaptersCount: Int,
+    val totalChaptersCount: Int,
+    val matches: List<KeywordSearchMatch>
+)
+
 class BookRepository(
     private val context: Context,
     val database: AppDatabase,
@@ -83,6 +107,12 @@ class BookRepository(
 
     fun observeTotalStats(): Flow<TotalStatsSummary> =
         database.readingStatsDao().observeTotalStats()
+
+    fun observeActivitySessionsForBook(bookId: String): Flow<List<ReadingActivitySessionEntity>> =
+        database.readingActivityDao().observeSessionsForBook(bookId)
+
+    fun observeAllActivitySessions(): Flow<List<ReadingActivitySessionEntity>> =
+        database.readingActivityDao().observeAllSessions()
 
     suspend fun importLocalBooks(
         uris: List<Uri>,
@@ -271,12 +301,14 @@ class BookRepository(
         bookId: String,
         chapterIndex: Int,
         paragraphIndex: Int,
-        scrollOffset: Int = 0
+        scrollOffset: Int = 0,
+        pageIndex: Int = 0
     ) {
         database.bookDao().updateProgress(
             bookId = bookId,
             chapterIndex = chapterIndex,
             paragraphIndex = paragraphIndex,
+            pageIndex = pageIndex,
             scrollOffset = scrollOffset,
             timestamp = System.currentTimeMillis()
         )
@@ -294,6 +326,184 @@ class BookRepository(
                 )
             }
         }
+    }
+
+    suspend fun startActivitySession(
+        bookId: String,
+        sessionType: ActivitySessionType,
+        chapterIndex: Int,
+        chapterTitle: String,
+        startPage: Int,
+        paragraphIndex: Int
+    ): Long = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        database.readingActivityDao().insertSession(
+            ReadingActivitySessionEntity(
+                bookId = bookId,
+                sessionType = sessionType.name,
+                chapterIndex = chapterIndex,
+                chapterTitle = chapterTitle.ifBlank { "第 ${chapterIndex + 1} 章" },
+                startPage = startPage.coerceAtLeast(0),
+                endPage = startPage.coerceAtLeast(0),
+                paragraphIndex = paragraphIndex.coerceAtLeast(0),
+                startedAt = now,
+                endedAt = now,
+                durationSeconds = 0L,
+                exitedBook = false
+            )
+        )
+    }
+
+    suspend fun updateActivitySession(
+        sessionId: Long,
+        durationSeconds: Long,
+        endPage: Int,
+        paragraphIndex: Int,
+        exitedBook: Boolean = false
+    ) = withContext(Dispatchers.IO) {
+        if (sessionId <= 0L) return@withContext
+        database.readingActivityDao().updateSession(
+            sessionId = sessionId,
+            endedAt = System.currentTimeMillis(),
+            durationSeconds = durationSeconds.coerceAtLeast(0L),
+            endPage = endPage.coerceAtLeast(0),
+            paragraphIndex = paragraphIndex.coerceAtLeast(0),
+            exitedBook = exitedBook
+        )
+    }
+
+    suspend fun searchBookKeyword(
+        bookId: String,
+        rawKeyword: String,
+        syncUncachedRemote: Boolean = true,
+        onProgress: (scanned: Int, total: Int) -> Unit = { _, _ -> }
+    ): BookKeywordSearchResult = withContext(Dispatchers.IO) {
+        val keyword = rawKeyword.trim()
+        if (keyword.isEmpty()) {
+            return@withContext BookKeywordSearchResult("", 0, 0, 0, 0, emptyList())
+        }
+        val book = database.bookDao().getBookById(bookId)
+        val summaries = database.chapterDao().getChapterSummariesOnce(bookId)
+        var totalChapters = maxOf(summaries.size, book?.totalChapters ?: 0)
+
+        // If remote book has uncached chapters and cloud is approved, fetch missing chapters in fast batches so full-book search is complete
+        if (syncUncachedRemote && book != null && !book.isLocal) {
+            val prefs = preferences.preferencesFlow.first()
+            val cachedCount = database.chapterDao().getCachedChapterCount(bookId)
+            if (prefs.isCloudApproved && (totalChapters == 0 || cachedCount < totalChapters)) {
+                runCatching {
+                    if (summaries.isEmpty()) {
+                        refreshRemoteToc(book)
+                        totalChapters = maxOf(
+                            database.chapterDao().getChapterSummariesOnce(bookId).size,
+                            book.totalChapters
+                        )
+                    }
+                    val allNow = database.chapterDao().getAllChaptersOnce(bookId)
+                    val uncachedIndices = allNow.filter { !it.isCached || it.content.isNullOrBlank() }
+                    if (uncachedIndices.isNotEmpty() && totalChapters > 0) {
+                        var offset = uncachedIndices.first().chapterIndex
+                        val batchSize = 80
+                        while (offset < totalChapters) {
+                            onProgress(offset.coerceAtMost(totalChapters), totalChapters)
+                            val batch = mcpClient.fetchRemoteChaptersBatch(
+                                baseUrl = prefs.mcpServerUrl,
+                                deviceId = prefs.deviceId,
+                                deviceToken = prefs.deviceToken,
+                                bookId = bookId,
+                                from = offset,
+                                limit = batchSize
+                            ).getOrNull().orEmpty()
+                            if (batch.isEmpty()) break
+                            val existingMap = database.chapterDao().getAllChaptersOnce(bookId).associateBy { it.chapterIndex }
+                            val entities = batch.map { ch ->
+                                val old = existingMap[ch.index]
+                                ChapterEntity(
+                                    id = old?.id ?: 0,
+                                    bookId = bookId,
+                                    chapterIndex = ch.index,
+                                    title = ch.title.ifBlank { old?.title ?: "第 ${ch.index + 1} 章" },
+                                    remoteUrl = old?.remoteUrl,
+                                    content = ch.content,
+                                    wordCount = ch.wordCount.takeIf { it > 0 } ?: ch.content.count { !it.isWhitespace() },
+                                    isCached = true,
+                                    hasCloudAudio = old?.hasCloudAudio ?: false,
+                                    audioDurationMs = old?.audioDurationMs ?: 0L,
+                                    audioVoiceLabel = old?.audioVoiceLabel,
+                                    audioLocalPath = old?.audioLocalPath,
+                                    audioAlignmentJson = old?.audioAlignmentJson,
+                                    audioAlignmentMode = old?.audioAlignmentMode
+                                )
+                            }
+                            database.chapterDao().insertChapters(entities)
+                            offset += batch.size
+                        }
+                    }
+                }
+            }
+        }
+
+        val scannedCount = database.chapterDao().getCachedChapterCount(bookId)
+        val finalTotal = maxOf(totalChapters, scannedCount)
+        onProgress(scannedCount, finalTotal)
+
+        // Ultra-fast SQLite pre-filter so we only split paragraphs in chapters that actually contain the keyword
+        val candidateChapters = database.chapterDao().searchCachedChapters(bookId, keyword)
+        val matches = ArrayList<KeywordSearchMatch>(candidateChapters.size * 2)
+        var globalIdx = 0
+        var matchedChapters = 0
+
+        for (chapter in candidateChapters) {
+            val paragraphs = TextSegmenter.splitParagraphs(chapter.content)
+            val chapterHits = ArrayList<KeywordSearchMatch>()
+            for ((paraIdx, para) in paragraphs.withIndex()) {
+                var searchFrom = 0
+                var occInPara = 0
+                while (true) {
+                    val foundAt = para.indexOf(keyword, startIndex = searchFrom, ignoreCase = true)
+                    if (foundAt < 0) break
+                    val snippetStart = (foundAt - 22).coerceAtLeast(0)
+                    val snippetEnd = (foundAt + keyword.length + 34).coerceAtMost(para.length)
+                    val prefix = if (snippetStart > 0) "…" else ""
+                    val suffix = if (snippetEnd < para.length) "…" else ""
+                    val snippet = prefix + para.substring(snippetStart, snippetEnd) + suffix
+                    val hlStart = prefix.length + (foundAt - snippetStart)
+                    val hlEnd = hlStart + keyword.length
+
+                    chapterHits.add(
+                        KeywordSearchMatch(
+                            chapterIndex = chapter.chapterIndex,
+                            chapterTitle = chapter.title.ifBlank { "第 ${chapter.chapterIndex + 1} 章" },
+                            paragraphIndex = paraIdx,
+                            occurrenceInParagraph = occInPara,
+                            globalMatchIndex = globalIdx++,
+                            snippet = snippet,
+                            highlightStart = hlStart,
+                            highlightEnd = hlEnd,
+                            chapterMatchCount = 0
+                        )
+                    )
+                    occInPara++
+                    searchFrom = foundAt + keyword.length.coerceAtLeast(1)
+                }
+            }
+            if (chapterHits.isNotEmpty()) {
+                matchedChapters++
+                val chCount = chapterHits.size
+                chapterHits.forEach { hit ->
+                    matches.add(hit.copy(chapterMatchCount = chCount))
+                }
+            }
+        }
+
+        BookKeywordSearchResult(
+            keyword = keyword,
+            totalOccurrences = matches.size,
+            matchedChaptersCount = matchedChapters,
+            scannedChaptersCount = scannedCount,
+            totalChaptersCount = finalTotal,
+            matches = matches
+        )
     }
 
     suspend fun addBookmark(

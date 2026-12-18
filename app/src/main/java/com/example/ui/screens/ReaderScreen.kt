@@ -67,7 +67,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -90,6 +92,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.PageTurnMode
 import com.example.data.local.ReaderThemeMode
 import com.example.ui.components.BookDetailAiSheet
+import com.example.ui.components.ReaderActiveHighlightBar
+import com.example.ui.components.ReaderKeywordSearchOverlay
+import com.example.ui.components.buildHighlightedText
 import com.example.ui.theme.TomatoGradientBrush
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.ReaderViewModel
@@ -115,9 +120,24 @@ fun ReaderScreen(
     var showTypographyPanel by remember { mutableStateOf(false) }
     var showTocDrawer by remember { mutableStateOf(false) }
     var showDetailSheet by remember { mutableStateOf(false) }
+    var showKeywordSearch by remember { mutableStateOf(false) }
+    var restoredToken by remember { mutableIntStateOf(-1) }
+
+    BackHandler(enabled = showKeywordSearch || showTocDrawer) {
+        when {
+            showKeywordSearch -> showKeywordSearch = false
+            showTocDrawer -> showTocDrawer = false
+        }
+    }
 
     LaunchedEffect(bookId, initialChapter, initialParagraph) {
         viewModel.openBook(bookId, initialChapter, initialParagraph)
+    }
+
+    DisposableEffect(bookId) {
+        onDispose {
+            viewModel.onExitReader()
+        }
     }
 
     LaunchedEffect(uiState.toastMessage) {
@@ -133,26 +153,6 @@ fun ReaderScreen(
     val subTextColor = Color(theme.secondaryTextHex)
 
     val listState = rememberLazyListState()
-
-    // Scroll to saved paragraph when chapter loads
-    LaunchedEffect(uiState.currentChapterIndex, uiState.paragraphs.size) {
-        if (uiState.paragraphs.isNotEmpty() && prefs.readerPageTurnMode == PageTurnMode.VERTICAL_SCROLL) {
-            val targetIdx = (uiState.currentParagraphIndex + 1).coerceIn(0, uiState.paragraphs.size)
-            listState.scrollToItem(targetIdx)
-        }
-    }
-
-    // Persist scroll position debounced
-    LaunchedEffect(listState) {
-        snapshotFlow {
-            Pair(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
-        }.debounce(450).collect { (idx, offset) ->
-            if (uiState.paragraphs.isNotEmpty()) {
-                val paraIdx = (idx - 1).coerceIn(0, uiState.paragraphs.lastIndex)
-                viewModel.persistScrollPosition(paraIdx, offset)
-            }
-        }
-    }
 
     // Horizontal mode pages (chunk paragraphs to ~520 chars per page for crisp book feel)
     val horizontalPages = remember(uiState.paragraphs, prefs.readerFontSizeSp) {
@@ -181,18 +181,67 @@ fun ReaderScreen(
 
     val pagerState = rememberPagerState(pageCount = { horizontalPages.size })
 
-    LaunchedEffect(uiState.currentChapterIndex, prefs.readerPageTurnMode) {
-        if (prefs.readerPageTurnMode == PageTurnMode.HORIZONTAL_SLIDE) {
-            val matchPage = horizontalPages.indexOfLast { it.first <= uiState.currentParagraphIndex }
+    // Restore exact saved position (exact horizontal page OR exact vertical paragraph + pixel scroll offset)
+    LaunchedEffect(uiState.positionRestoreToken, prefs.readerPageTurnMode, horizontalPages.size) {
+        if (uiState.paragraphs.isEmpty() || uiState.positionRestoreToken <= 0) return@LaunchedEffect
+        if (prefs.readerPageTurnMode == PageTurnMode.VERTICAL_SCROLL) {
+            val targetItemIdx = if (uiState.currentParagraphIndex == 0 && uiState.savedScrollOffset == 0) {
+                0
+            } else {
+                (uiState.currentParagraphIndex + 1).coerceIn(0, uiState.paragraphs.size)
+            }
+            listState.scrollToItem(targetItemIdx, uiState.savedScrollOffset.coerceAtLeast(0))
+        } else {
+            val savedPage = uiState.currentPageIndex
+            val pageByPara = horizontalPages.indexOfLast { it.first <= uiState.currentParagraphIndex }
                 .coerceAtLeast(0)
-            pagerState.scrollToPage(matchPage)
+            val targetPage = if (uiState.preferSavedPageIndex && savedPage in horizontalPages.indices) {
+                val pageEntry = horizontalPages[savedPage]
+                val paraRangeEnd = pageEntry.first + pageEntry.second.size
+                if (uiState.currentParagraphIndex in pageEntry.first until paraRangeEnd || pageEntry.second.isEmpty()) {
+                    savedPage
+                } else {
+                    pageByPara
+                }
+            } else {
+                pageByPara
+            }
+            pagerState.scrollToPage(targetPage.coerceIn(0, horizontalPages.lastIndex))
+        }
+        restoredToken = uiState.positionRestoreToken
+    }
+
+    // Persist exact vertical scroll position (paragraph + pixel offset + estimated page)
+    LaunchedEffect(listState, prefs.readerPageTurnMode, horizontalPages) {
+        if (prefs.readerPageTurnMode != PageTurnMode.VERTICAL_SCROLL) return@LaunchedEffect
+        snapshotFlow {
+            Pair(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+        }.debounce(300).collect { (idx, offset) ->
+            if (uiState.paragraphs.isNotEmpty() && restoredToken == uiState.positionRestoreToken) {
+                val paraIdx = (idx - 1).coerceIn(0, uiState.paragraphs.lastIndex)
+                val estPage = horizontalPages.indexOfLast { it.first <= paraIdx }.coerceAtLeast(0)
+                viewModel.persistReadingPosition(
+                    paragraphIndex = paraIdx,
+                    pageIndex = estPage,
+                    scrollOffset = offset
+                )
+            }
         }
     }
 
-    LaunchedEffect(pagerState.currentPage, prefs.readerPageTurnMode) {
-        if (prefs.readerPageTurnMode == PageTurnMode.HORIZONTAL_SLIDE && uiState.paragraphs.isNotEmpty()) {
-            val paraStart = horizontalPages.getOrNull(pagerState.currentPage)?.first ?: 0
-            viewModel.persistScrollPosition(paraStart, 0)
+    // Persist exact horizontal page index + start paragraph
+    LaunchedEffect(pagerState.currentPage, prefs.readerPageTurnMode, horizontalPages) {
+        if (prefs.readerPageTurnMode == PageTurnMode.HORIZONTAL_SLIDE &&
+            uiState.paragraphs.isNotEmpty() &&
+            restoredToken == uiState.positionRestoreToken
+        ) {
+            val page = pagerState.currentPage.coerceIn(0, horizontalPages.lastIndex)
+            val paraStart = horizontalPages.getOrNull(page)?.first ?: 0
+            viewModel.persistReadingPosition(
+                paragraphIndex = paraStart,
+                pageIndex = page,
+                scrollOffset = 0
+            )
         }
     }
 
@@ -305,13 +354,27 @@ fun ReaderScreen(
                         )
                     }
 
-                    itemsIndexed(uiState.paragraphs) { _, para ->
+                    itemsIndexed(uiState.paragraphs) { paraIndex, para ->
                         val display = if (prefs.readerFirstLineIndent) "\u3000\u3000$para" else para
+                        val isTargetPara = uiState.activeHighlightKeyword.isNotBlank() &&
+                            paraIndex == uiState.activeHighlightParagraph
+                        val rendered = remember(display, uiState.activeHighlightKeyword) {
+                            buildHighlightedText(display, uiState.activeHighlightKeyword)
+                        }
                         Text(
-                            text = display,
+                            text = rendered,
                             color = textColor,
                             fontSize = prefs.readerFontSizeSp.sp,
-                            lineHeight = (prefs.readerFontSizeSp * prefs.readerLineHeightMultiplier).sp
+                            lineHeight = (prefs.readerFontSizeSp * prefs.readerLineHeightMultiplier).sp,
+                            modifier = if (isTargetPara) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFFFFD54F).copy(alpha = 0.16f))
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            } else {
+                                Modifier.fillMaxWidth()
+                            }
                         )
                     }
 
@@ -347,7 +410,7 @@ fun ReaderScreen(
                     state = pagerState,
                     modifier = Modifier.fillMaxSize()
                 ) { pageIdx ->
-                    val (_, pageParas) = horizontalPages[pageIdx]
+                    val (pageStartPara, pageParas) = horizontalPages[pageIdx]
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -365,13 +428,28 @@ fun ReaderScreen(
                                 modifier = Modifier.padding(bottom = 6.dp)
                             )
                         }
-                        pageParas.forEach { para ->
+                        pageParas.forEachIndexed { localIdx, para ->
+                            val absoluteParaIdx = pageStartPara + localIdx
                             val display = if (prefs.readerFirstLineIndent) "\u3000\u3000$para" else para
+                            val isTargetPara = uiState.activeHighlightKeyword.isNotBlank() &&
+                                absoluteParaIdx == uiState.activeHighlightParagraph
+                            val rendered = remember(display, uiState.activeHighlightKeyword) {
+                                buildHighlightedText(display, uiState.activeHighlightKeyword)
+                            }
                             Text(
-                                text = display,
+                                text = rendered,
                                 color = textColor,
                                 fontSize = prefs.readerFontSizeSp.sp,
-                                lineHeight = (prefs.readerFontSizeSp * prefs.readerLineHeightMultiplier).sp
+                                lineHeight = (prefs.readerFontSizeSp * prefs.readerLineHeightMultiplier).sp,
+                                modifier = if (isTargetPara) {
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFFFFD54F).copy(alpha = 0.16f))
+                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                } else {
+                                    Modifier.fillMaxWidth()
+                                }
                             )
                         }
                     }
@@ -440,6 +518,15 @@ fun ReaderScreen(
                     )
                     IconButton(
                         onClick = {
+                            showMenu = false
+                            showKeywordSearch = true
+                        },
+                        modifier = Modifier.testTag("reader_keyword_search_button")
+                    ) {
+                        Icon(Icons.Filled.Search, contentDescription = "全文关键词检索")
+                    }
+                    IconButton(
+                        onClick = {
                             onStartListening(bookId, uiState.currentChapterIndex, uiState.currentParagraphIndex)
                         },
                         modifier = Modifier.testTag("reader_top_listen_button")
@@ -460,6 +547,27 @@ fun ReaderScreen(
                     }
                 }
             }
+        }
+
+        // Floating Active Keyword Match Navigator (quick prev/next across entire novel)
+        val activeTotalMatches = uiState.searchResult?.matches?.size ?: 0
+        AnimatedVisibility(
+            visible = uiState.activeHighlightKeyword.isNotBlank() && activeTotalMatches > 0 && !showMenu && !showKeywordSearch,
+            enter = fadeIn() + slideInVertically { -it },
+            exit = fadeOut() + slideOutVertically { -it },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+        ) {
+            ReaderActiveHighlightBar(
+                keyword = uiState.activeHighlightKeyword,
+                currentMatchNumber = (uiState.activeMatchIndex + 1).coerceIn(1, activeTotalMatches),
+                totalMatches = activeTotalMatches,
+                onPrevious = { viewModel.stepSearchMatch(-1) },
+                onNext = { viewModel.stepSearchMatch(1) },
+                onOpenResults = { showKeywordSearch = true },
+                onClear = { viewModel.clearSearchHighlight() }
+            )
         }
 
         // Bottom Floating Menu + Optional Typography Panel
@@ -540,6 +648,16 @@ fun ReaderScreen(
                                 showTocDrawer = true
                             },
                             testTag = "reader_toc_button"
+                        )
+                        ReaderMenuActionItem(
+                            icon = Icons.Filled.Search,
+                            label = "搜全文",
+                            active = uiState.activeHighlightKeyword.isNotBlank(),
+                            onClick = {
+                                showMenu = false
+                                showKeywordSearch = true
+                            },
+                            testTag = "reader_bottom_search_button"
                         )
                         ReaderMenuActionItem(
                             icon = if (theme.isDark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
@@ -626,6 +744,28 @@ fun ReaderScreen(
                 },
                 onDeleteBookmark = { viewModel.deleteBookmark(it) },
                 onClose = { showTocDrawer = false }
+            )
+        }
+
+        // Full-Book Keyword Search Overlay
+        AnimatedVisibility(
+            visible = showKeywordSearch,
+            enter = fadeIn() + slideInVertically { it / 6 },
+            exit = fadeOut() + slideOutVertically { it / 6 }
+        ) {
+            ReaderKeywordSearchOverlay(
+                bookTitle = uiState.book?.title.orEmpty(),
+                initialQuery = uiState.searchQuery,
+                isSearching = uiState.isSearching,
+                scannedChapters = uiState.searchScannedChapters,
+                totalChapters = uiState.searchTotalChapters,
+                result = uiState.searchResult,
+                onSearch = { q -> viewModel.searchKeywordInBook(q) },
+                onSelectMatch = { globalIdx ->
+                    showKeywordSearch = false
+                    viewModel.jumpToSearchMatch(globalIdx)
+                },
+                onClose = { showKeywordSearch = false }
             )
         }
 

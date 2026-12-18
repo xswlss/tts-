@@ -36,6 +36,7 @@ interface BookDao {
         UPDATE books
         SET currentChapterIndex = :chapterIndex,
             currentParagraphIndex = :paragraphIndex,
+            currentPageIndex = :pageIndex,
             scrollOffset = :scrollOffset,
             lastReadTime = :timestamp
         WHERE id = :bookId
@@ -45,6 +46,7 @@ interface BookDao {
         bookId: String,
         chapterIndex: Int,
         paragraphIndex: Int,
+        pageIndex: Int,
         scrollOffset: Int,
         timestamp: Long = System.currentTimeMillis()
     )
@@ -153,6 +155,9 @@ interface ChapterDao {
     @Query("SELECT COALESCE(SUM(LENGTH(content)), 0) FROM chapters WHERE bookId IN (SELECT id FROM books WHERE sourceType IN ('REMOTE_LOCAL', 'AI_URL', 'AI_TEXT')) AND isCached = 1")
     suspend fun getRemoteCacheBytes(): Long
 
+    @Query("SELECT * FROM chapters WHERE bookId = :bookId AND content IS NOT NULL AND content LIKE '%' || :keyword || '%' ORDER BY chapterIndex ASC")
+    suspend fun searchCachedChapters(bookId: String, keyword: String): List<ChapterEntity>
+
     @Query("DELETE FROM chapters WHERE bookId = :bookId")
     suspend fun deleteChaptersForBook(bookId: String)
 }
@@ -179,4 +184,36 @@ interface ReadingStatsDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertStats(stats: ReadingStatsEntity)
+}
+
+@Dao
+interface ReadingActivityDao {
+    @Insert
+    suspend fun insertSession(session: ReadingActivitySessionEntity): Long
+
+    @Query(
+        """
+        UPDATE reading_activity_sessions
+        SET endedAt = :endedAt,
+            durationSeconds = :durationSeconds,
+            endPage = :endPage,
+            paragraphIndex = :paragraphIndex,
+            exitedBook = :exitedBook
+        WHERE id = :sessionId
+        """
+    )
+    suspend fun updateSession(
+        sessionId: Long,
+        endedAt: Long,
+        durationSeconds: Long,
+        endPage: Int,
+        paragraphIndex: Int,
+        exitedBook: Boolean
+    )
+
+    @Query("SELECT * FROM reading_activity_sessions WHERE bookId = :bookId ORDER BY startedAt DESC LIMIT 300")
+    fun observeSessionsForBook(bookId: String): Flow<List<ReadingActivitySessionEntity>>
+
+    @Query("SELECT * FROM reading_activity_sessions ORDER BY startedAt DESC LIMIT 600")
+    fun observeAllSessions(): Flow<List<ReadingActivitySessionEntity>>
 }

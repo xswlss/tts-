@@ -97,7 +97,8 @@ fun BookshelfScreen(
     onNavigateToMcp: () -> Unit,
     bottomContentPadding: androidx.compose.ui.unit.Dp = 0.dp
 ) {
-    val books by viewModel.books.collectAsStateWithLifecycle()
+    val books by viewModel.displayedBooks.collectAsStateWithLifecycle()
+    val sortLockState by viewModel.sortLockState.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val importProgress by viewModel.importProgress.collectAsStateWithLifecycle()
     val backgroundStatus by viewModel.backgroundStatus.collectAsStateWithLifecycle()
@@ -132,84 +133,65 @@ fun BookshelfScreen(
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
     ) {
-        // Tomato-style Header with Search, Quick Local Import, View Toggle, Batch Manage
+        // Balanced Top Toolbar: Left = Import Local, Right = Sync / List-Grid / Select
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
-                    Text(
-                        text = "AI 自由听书",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = buildString {
-                            if (books.isEmpty()) {
-                                append(if (prefs.isCloudApproved) "等待外部 AI 投喂或导入本地小说" else "仅本地模式 · 导入 TXT / EPUB 即可听读")
-                            } else {
-                                append("共藏书 ${books.size} 本")
-                            }
-                            when {
-                                prefs.isCloudApproved && mcpState.isLiveConnected -> append(" · 云端实时在线")
-                                prefs.isCloudApproved -> append(" · 云端已授权")
-                                else -> append(" · 仅本地模式")
-                            }
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (prefs.isCloudApproved && mcpState.isLiveConnected) EmeraldOnline else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        onClick = {
-                            safLauncher.launch(
-                                arrayOf(
-                                    "text/plain",
-                                    "application/epub+zip",
-                                    "application/octet-stream",
-                                    "*/*"
-                                )
+                Surface(
+                    onClick = {
+                        safLauncher.launch(
+                            arrayOf(
+                                "text/plain",
+                                "application/epub+zip",
+                                "application/octet-stream",
+                                "*/*"
                             )
-                        },
-                        shape = RoundedCornerShape(22.dp),
-                        color = Color.Transparent,
+                        )
+                    },
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color.Transparent,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("import_local_button")
+                ) {
+                    Box(
                         modifier = Modifier
-                            .height(48.dp)
-                            .testTag("import_local_button")
+                            .padding(vertical = 5.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(TomatoGradientBrush)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .padding(vertical = 6.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(TomatoGradientBrush)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Filled.Add,
-                                    contentDescription = "导入本地",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    text = stringResource(R.string.import_local),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White
-                                )
-                            }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = "导入本地",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.import_local),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 1
+                            )
                         }
                     }
+                }
 
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     IconButton(
                         onClick = {
                             if (prefs.isCloudApproved) viewModel.triggerQuickSync()
@@ -220,7 +202,8 @@ fun BookshelfScreen(
                         Icon(
                             imageVector = Icons.Filled.CloudSync,
                             contentDescription = "同步云端书架",
-                            tint = if (prefs.isCloudApproved && mcpState.isLiveConnected) EmeraldOnline else MaterialTheme.colorScheme.onBackground
+                            tint = if (prefs.isCloudApproved && mcpState.isLiveConnected) EmeraldOnline else MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
 
@@ -231,7 +214,8 @@ fun BookshelfScreen(
                         Icon(
                             imageVector = if (prefs.bookshelfGridMode) Icons.AutoMirrored.Filled.ViewList else Icons.Filled.GridView,
                             contentDescription = "切换宫格或列表视图",
-                            tint = MaterialTheme.colorScheme.onBackground
+                            tint = MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
 
@@ -245,13 +229,14 @@ fun BookshelfScreen(
                         Icon(
                             imageVector = if (manageMode) Icons.Filled.Close else Icons.Filled.SelectAll,
                             contentDescription = if (manageMode) "退出批量管理" else "批量管理书架",
-                            tint = if (manageMode) TomatoRed else MaterialTheme.colorScheme.onBackground
+                            tint = if (manageMode) TomatoRed else MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
 
             // Search Pill
             TextField(
@@ -403,76 +388,47 @@ fun BookshelfScreen(
             }
         }
 
-        // Quick 1-tap Resume / Listen strip for the most recent book
-        val recentBook = filteredBooks.firstOrNull()
-        AnimatedVisibility(visible = !manageMode && searchQuery.isBlank() && recentBook != null) {
-            recentBook?.let { topBook ->
-                Card(
-                    onClick = { onOpenReader(topBook.id) },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        // Compact sort-lock desensitization chip (only visible when rapid book switching is detected)
+        AnimatedVisibility(visible = sortLockState.isLocked && !manageMode) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("sort_desensitize_banner")
+            ) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                        .testTag("bookshelf_quick_resume_card")
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
+                    Text(
+                        text = "检测到频繁切书 · 书架顺序已暂锁（${sortLockState.remainingSeconds}s 后恢复）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        onClick = { viewModel.releaseSortLockNow() },
+                        shape = RoundedCornerShape(8.dp),
+                        color = TomatoRed.copy(alpha = 0.14f),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .minimumInteractiveComponentSize()
+                            .testTag("release_sort_lock_button")
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "最近在看 · ${topBook.title}",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = "第 ${topBook.currentChapterIndex + 1} 章 · 已读 ${topBook.progressPercent}%（点卡片续读）",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Surface(
-                            onClick = { onStartListening(topBook.id) },
-                            shape = RoundedCornerShape(20.dp),
-                            color = Color.Transparent,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("quick_resume_listen_button")
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(vertical = 6.dp)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(TomatoGradientBrush)
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Headphones,
-                                        contentDescription = "一键听书",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        text = "一键听书",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = Color.White
-                                    )
-                                }
-                            }
-                        }
+                        Text(
+                            text = "立即恢复",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TomatoRed,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
                 }
             }
@@ -510,6 +466,7 @@ fun BookshelfScreen(
                             if (manageMode) {
                                 selectedIds = if (isSelected) selectedIds - book.id else selectedIds + book.id
                             } else {
+                                viewModel.recordBookSwitch(book.id)
                                 onOpenReader(book.id)
                             }
                         },
@@ -519,7 +476,10 @@ fun BookshelfScreen(
                                 selectedIds = setOf(book.id)
                             }
                         },
-                        onQuickListen = { onStartListening(book.id) },
+                        onQuickListen = {
+                            viewModel.recordBookSwitch(book.id)
+                            onStartListening(book.id)
+                        },
                         onOpenDetail = { detailBook = book }
                     )
                 }
@@ -545,6 +505,7 @@ fun BookshelfScreen(
                             if (manageMode) {
                                 selectedIds = if (isSelected) selectedIds - book.id else selectedIds + book.id
                             } else {
+                                viewModel.recordBookSwitch(book.id)
                                 onOpenReader(book.id)
                             }
                         },
@@ -554,7 +515,10 @@ fun BookshelfScreen(
                                 selectedIds = setOf(book.id)
                             }
                         },
-                        onQuickListen = { onStartListening(book.id) },
+                        onQuickListen = {
+                            viewModel.recordBookSwitch(book.id)
+                            onStartListening(book.id)
+                        },
                         onOpenDetail = { detailBook = book }
                     )
                 }
@@ -569,10 +533,12 @@ fun BookshelfScreen(
             onDismiss = { detailBook = null },
             onReadNow = {
                 detailBook = null
+                viewModel.recordBookSwitch(latestBook.id)
                 onOpenReader(latestBook.id)
             },
             onListenNow = {
                 detailBook = null
+                viewModel.recordBookSwitch(latestBook.id)
                 onStartListening(latestBook.id)
             },
             onDownloadOffline = if (!latestBook.isLocal && prefs.isCloudApproved) {
