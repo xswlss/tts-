@@ -1,0 +1,6 @@
+{
+  "name": "AI 自由听书",
+  "description": "仿番茄小说视觉风格与听书体验的原生 Android 阅读与双引擎 AI 听书应用，支持本地 TXT/EPUB 导入、在线书源管理与 MCP 互联。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

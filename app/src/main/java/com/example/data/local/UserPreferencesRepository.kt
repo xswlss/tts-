@@ -1,0 +1,174 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.appDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "ai_free_audiobook_prefs"
+)
+
+data class AppPreferences(
+    val darkMode: Boolean = false,
+    val bookshelfGridMode: Boolean = true,
+    // Reader settings
+    val readerFontSizeSp: Float = 19f,
+    val readerLineHeightMultiplier: Float = 1.65f,
+    val readerFirstLineIndent: Boolean = true,
+    val readerThemeMode: ReaderThemeMode = ReaderThemeMode.WARM_CREAM,
+    val readerPageTurnMode: PageTurnMode = PageTurnMode.VERTICAL_SCROLL,
+    val txtChapterRegex: String = DEFAULT_TXT_CHAPTER_REGEX,
+    val preCacheChapterCount: Int = 5,
+    // TTS settings (Default: Android System TTS per confirmed preference)
+    val ttsEngineType: TtsEngineType = TtsEngineType.SYSTEM_TTS,
+    val ttsSpeechRate: Float = 1.0f,
+    val neuralVoiceId: String = "zh-CN-XiaoxiaoNeural",
+    val systemVoiceName: String = "",
+    val azureApiKey: String = "",
+    val azureRegion: String = "eastasia",
+    val edgeProxyUrl: String = "",
+    val edgeProxyApiKey: String = "",
+    // MCP settings
+    val mcpServerUrl: String = "",
+    val mcpAuthToken: String = "",
+    val lastMcpSyncTime: Long = 0L
+) {
+    companion object {
+        const val DEFAULT_TXT_CHAPTER_REGEX =
+            "^\\s*第[零一二三四五六七八九十百千万0-9]+[章回节卷集部篇].*$"
+    }
+}
+
+class UserPreferencesRepository(private val context: Context) {
+
+    private object Keys {
+        val DARK_MODE = booleanPreferencesKey("dark_mode")
+        val BOOKSHELF_GRID = booleanPreferencesKey("bookshelf_grid")
+        val FONT_SIZE = floatPreferencesKey("reader_font_size")
+        val LINE_HEIGHT = floatPreferencesKey("reader_line_height")
+        val FIRST_LINE_INDENT = booleanPreferencesKey("reader_first_line_indent")
+        val READER_THEME = stringPreferencesKey("reader_theme")
+        val PAGE_TURN_MODE = stringPreferencesKey("reader_page_turn_mode")
+        val TXT_REGEX = stringPreferencesKey("txt_chapter_regex")
+        val PRE_CACHE_COUNT = intPreferencesKey("pre_cache_chapter_count")
+
+        val TTS_ENGINE = stringPreferencesKey("tts_engine")
+        val TTS_RATE = floatPreferencesKey("tts_rate")
+        val NEURAL_VOICE_ID = stringPreferencesKey("neural_voice_id")
+        val SYSTEM_VOICE_NAME = stringPreferencesKey("system_voice_name")
+        val AZURE_KEY = stringPreferencesKey("azure_api_key")
+        val AZURE_REGION = stringPreferencesKey("azure_region")
+        val EDGE_PROXY_URL = stringPreferencesKey("edge_proxy_url")
+        val EDGE_PROXY_KEY = stringPreferencesKey("edge_proxy_key")
+
+        val MCP_URL = stringPreferencesKey("mcp_server_url")
+        val MCP_TOKEN = stringPreferencesKey("mcp_auth_token")
+        val LAST_MCP_SYNC = longPreferencesKey("last_mcp_sync")
+    }
+
+    val preferencesFlow: Flow<AppPreferences> = context.appDataStore.data.map { prefs ->
+        AppPreferences(
+            darkMode = prefs[Keys.DARK_MODE] ?: false,
+            bookshelfGridMode = prefs[Keys.BOOKSHELF_GRID] ?: true,
+            readerFontSizeSp = prefs[Keys.FONT_SIZE] ?: 19f,
+            readerLineHeightMultiplier = prefs[Keys.LINE_HEIGHT] ?: 1.65f,
+            readerFirstLineIndent = prefs[Keys.FIRST_LINE_INDENT] ?: true,
+            readerThemeMode = prefs[Keys.READER_THEME]?.let {
+                runCatching { ReaderThemeMode.valueOf(it) }.getOrNull()
+            } ?: ReaderThemeMode.WARM_CREAM,
+            readerPageTurnMode = prefs[Keys.PAGE_TURN_MODE]?.let {
+                runCatching { PageTurnMode.valueOf(it) }.getOrNull()
+            } ?: PageTurnMode.VERTICAL_SCROLL,
+            txtChapterRegex = prefs[Keys.TXT_REGEX] ?: AppPreferences.DEFAULT_TXT_CHAPTER_REGEX,
+            preCacheChapterCount = (prefs[Keys.PRE_CACHE_COUNT] ?: 5).coerceIn(1, 20),
+            ttsEngineType = prefs[Keys.TTS_ENGINE]?.let {
+                runCatching { TtsEngineType.valueOf(it) }.getOrNull()
+            } ?: TtsEngineType.SYSTEM_TTS,
+            ttsSpeechRate = (prefs[Keys.TTS_RATE] ?: 1.0f).coerceIn(0.5f, 3.0f),
+            neuralVoiceId = prefs[Keys.NEURAL_VOICE_ID] ?: "zh-CN-XiaoxiaoNeural",
+            systemVoiceName = prefs[Keys.SYSTEM_VOICE_NAME] ?: "",
+            azureApiKey = prefs[Keys.AZURE_KEY] ?: "",
+            azureRegion = prefs[Keys.AZURE_REGION] ?: "eastasia",
+            edgeProxyUrl = prefs[Keys.EDGE_PROXY_URL] ?: "",
+            edgeProxyApiKey = prefs[Keys.EDGE_PROXY_KEY] ?: "",
+            mcpServerUrl = prefs[Keys.MCP_URL] ?: "",
+            mcpAuthToken = prefs[Keys.MCP_TOKEN] ?: "",
+            lastMcpSyncTime = prefs[Keys.LAST_MCP_SYNC] ?: 0L
+        )
+    }
+
+    suspend fun setDarkMode(enabled: Boolean) {
+        context.appDataStore.edit { it[Keys.DARK_MODE] = enabled }
+    }
+
+    suspend fun setBookshelfGridMode(isGrid: Boolean) {
+        context.appDataStore.edit { it[Keys.BOOKSHELF_GRID] = isGrid }
+    }
+
+    suspend fun updateReaderSettings(
+        fontSizeSp: Float? = null,
+        lineHeightMultiplier: Float? = null,
+        firstLineIndent: Boolean? = null,
+        themeMode: ReaderThemeMode? = null,
+        pageTurnMode: PageTurnMode? = null
+    ) {
+        context.appDataStore.edit { prefs ->
+            fontSizeSp?.let { prefs[Keys.FONT_SIZE] = it.coerceIn(14f, 30f) }
+            lineHeightMultiplier?.let { prefs[Keys.LINE_HEIGHT] = it.coerceIn(1.2f, 2.4f) }
+            firstLineIndent?.let { prefs[Keys.FIRST_LINE_INDENT] = it }
+            themeMode?.let { prefs[Keys.READER_THEME] = it.name }
+            pageTurnMode?.let { prefs[Keys.PAGE_TURN_MODE] = it.name }
+        }
+    }
+
+    suspend fun updateImportAndCacheSettings(regex: String, preCacheCount: Int) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.TXT_REGEX] = regex.ifBlank { AppPreferences.DEFAULT_TXT_CHAPTER_REGEX }
+            prefs[Keys.PRE_CACHE_COUNT] = preCacheCount.coerceIn(1, 20)
+        }
+    }
+
+    suspend fun updateTtsSettings(
+        engineType: TtsEngineType? = null,
+        speechRate: Float? = null,
+        neuralVoiceId: String? = null,
+        systemVoiceName: String? = null,
+        azureApiKey: String? = null,
+        azureRegion: String? = null,
+        edgeProxyUrl: String? = null,
+        edgeProxyApiKey: String? = null
+    ) {
+        context.appDataStore.edit { prefs ->
+            engineType?.let { prefs[Keys.TTS_ENGINE] = it.name }
+            speechRate?.let { prefs[Keys.TTS_RATE] = it.coerceIn(0.5f, 3.0f) }
+            neuralVoiceId?.let { prefs[Keys.NEURAL_VOICE_ID] = it }
+            systemVoiceName?.let { prefs[Keys.SYSTEM_VOICE_NAME] = it }
+            azureApiKey?.let { prefs[Keys.AZURE_KEY] = it.trim() }
+            azureRegion?.let { prefs[Keys.AZURE_REGION] = it.trim().ifEmpty { "eastasia" } }
+            edgeProxyUrl?.let { prefs[Keys.EDGE_PROXY_URL] = it.trim() }
+            edgeProxyApiKey?.let { prefs[Keys.EDGE_PROXY_KEY] = it.trim() }
+        }
+    }
+
+    suspend fun updateMcpConfig(serverUrl: String, authToken: String) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.MCP_URL] = serverUrl.trim().trimEnd('/')
+            prefs[Keys.MCP_TOKEN] = authToken.trim()
+        }
+    }
+
+    suspend fun updateLastMcpSyncTime(timestamp: Long) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.LAST_MCP_SYNC] = timestamp
+        }
+    }
+}
