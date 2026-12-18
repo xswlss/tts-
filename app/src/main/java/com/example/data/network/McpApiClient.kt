@@ -48,6 +48,8 @@ data class DeviceRequestResponse(
     val ok: Boolean = false,
     val status: String = "pending",
     val pairingCode: String = "",
+    val deviceToken: String? = null,
+    val autoRebound: Boolean = false,
     val message: String = ""
 )
 
@@ -241,7 +243,8 @@ class McpApiClient {
         deviceName: String,
         model: String,
         appVersion: String,
-        claimSecret: String
+        claimSecret: String,
+        hardwareFingerprint: String = ""
     ): Result<DeviceRequestResponse> = withContext(Dispatchers.IO) {
         runCatching {
             require(baseUrl.isNotBlank()) { "请先填写服务器地址" }
@@ -251,7 +254,8 @@ class McpApiClient {
                     "deviceName" to deviceName,
                     "model" to model,
                     "appVersion" to appVersion,
-                    "claimSecret" to claimSecret
+                    "claimSecret" to claimSecret,
+                    "hardwareFingerprint" to hardwareFingerprint
                 )
             )
             val req = buildRequest(baseUrl, "/api/devices/request", method = "POST", jsonBody = body)

@@ -470,36 +470,96 @@ export class JsonStore {
     model: string;
     appVersion: string;
     claimSecret: string;
+    hardwareFingerprint?: string;
     ip: string;
-  }): { status: DeviceApprovalStatus; pairingCode: string; alreadyApproved: boolean } {
+  }): {
+    status: DeviceApprovalStatus;
+    pairingCode: string;
+    alreadyApproved: boolean;
+    autoRebound: boolean;
+    deviceToken?: string;
+  } {
     const now = Date.now();
     const deviceId = input.deviceId.trim();
     const claimSecretHash = sha256(input.claimSecret.trim());
+    const fpRaw = (input.hardwareFingerprint ?? "").trim();
+    const fpHash = fpRaw.length >= 16 ? sha256(fpRaw) : undefined;
     const existing = this.data.devices[deviceId];
 
-    // If already approved and same device re-submits with matching claimSecret, keep approved
+    // 1. Already approved and same install (matching claimSecret)
     if (existing && existing.status === "approved" && existing.claimSecretHash === claimSecretHash) {
       existing.deviceName = input.deviceName.trim() || existing.deviceName;
       existing.model = input.model.trim() || existing.model;
       existing.appVersion = input.appVersion.trim() || existing.appVersion;
+      if (fpHash && !existing.hardwareFingerprintHash) {
+        existing.hardwareFingerprintHash = fpHash;
+      }
       existing.lastIp = input.ip;
       existing.lastSeenAt = now;
       this.save();
-      return { status: "approved", pairingCode: existing.pairingCode, alreadyApproved: true };
+      return {
+        status: "approved",
+        pairingCode: existing.pairingCode,
+        alreadyApproved: true,
+        autoRebound: false,
+        deviceToken: existing.claimableToken,
+      };
     }
 
-    // If pending with matching claimSecret, keep same pairing code
-    if (existing && existing.status === "pending" && existing.claimSecretHash === claimSecretHash) {
+    // 2. Already approved physical device after uninstall/reinstall (matching ANDROID_ID hardware fingerprint)
+    if (
+      existing &&
+      existing.status === "approved" &&
+      fpHash &&
+      existing.hardwareFingerprintHash &&
+      existing.hardwareFingerprintHash === fpHash
+    ) {
+      const freshToken = generateDeviceToken();
       existing.deviceName = input.deviceName.trim() || existing.deviceName;
       existing.model = input.model.trim() || existing.model;
       existing.appVersion = input.appVersion.trim() || existing.appVersion;
+      existing.claimSecretHash = claimSecretHash;
+      existing.deviceTokenHash = sha256(freshToken);
+      existing.claimableToken = freshToken;
+      existing.lastIp = input.ip;
+      existing.lastSeenAt = now;
+      this.save("device_approved", { deviceId });
+      console.log(
+        `[DeviceAuth] 识别为已授权同设备重装，已自动重新签发令牌免审批: "${existing.deviceName}" (${deviceId})`
+      );
+      return {
+        status: "approved",
+        pairingCode: existing.pairingCode,
+        alreadyApproved: true,
+        autoRebound: true,
+        deviceToken: freshToken,
+      };
+    }
+
+    // 3. Pending with matching claimSecret or matching hardware fingerprint -> keep same pairing code
+    if (
+      existing &&
+      existing.status === "pending" &&
+      (existing.claimSecretHash === claimSecretHash ||
+        (fpHash && existing.hardwareFingerprintHash && existing.hardwareFingerprintHash === fpHash))
+    ) {
+      existing.deviceName = input.deviceName.trim() || existing.deviceName;
+      existing.model = input.model.trim() || existing.model;
+      existing.appVersion = input.appVersion.trim() || existing.appVersion;
+      existing.claimSecretHash = claimSecretHash;
+      if (fpHash) existing.hardwareFingerprintHash = fpHash;
       existing.lastIp = input.ip;
       existing.lastSeenAt = now;
       this.save();
-      return { status: "pending", pairingCode: existing.pairingCode, alreadyApproved: false };
+      return {
+        status: "pending",
+        pairingCode: existing.pairingCode,
+        alreadyApproved: false,
+        autoRebound: false,
+      };
     }
 
-    // New device, or rejected/revoked device re-applying, or new claimSecret
+    // 4. New device, or rejected/revoked device re-applying -> requires SSH approval
     const pairingCode = generatePairingCode();
     const record: DeviceRecord = {
       deviceId,
@@ -509,6 +569,7 @@ export class JsonStore {
       status: "pending",
       pairingCode,
       claimSecretHash,
+      hardwareFingerprintHash: fpHash,
       deviceTokenHash: undefined,
       claimableToken: undefined,
       lastIp: input.ip,
@@ -521,7 +582,7 @@ export class JsonStore {
       `[DeviceAuth] 新设备申请接入云端书库: "${record.deviceName}" (${record.model}) | 核对码: ${pairingCode} | deviceId: ${deviceId} | IP: ${input.ip}`
     );
     console.log(`[DeviceAuth] 如需同意，请在本服务器 SSH 执行: audiobook-admin approve ${pairingCode}`);
-    return { status: "pending", pairingCode, alreadyApproved: false };
+    return { status: "pending", pairingCode, alreadyApproved: false, autoRebound: false };
   }
 
   checkDeviceStatus(

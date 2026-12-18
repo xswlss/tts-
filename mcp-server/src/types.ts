@@ -120,6 +120,8 @@ export interface DeviceRecord {
   status: DeviceApprovalStatus;
   pairingCode: string;
   claimSecretHash: string;
+  /** SHA-256 hash of Android SSAID hardware fingerprint for uninstall-persistent same-device rebind */
+  hardwareFingerprintHash?: string;
   deviceTokenHash?: string;
   /** Held temporarily until the approved phone claims it and makes its first authenticated call */
   claimableToken?: string;

@@ -251,6 +251,7 @@ app.post("/api/devices/request", (req: Request, res: Response) => {
   const deviceName = String(req.body?.deviceName ?? "").trim();
   const model = String(req.body?.model ?? "").trim();
   const appVersion = String(req.body?.appVersion ?? "").trim();
+  const hardwareFingerprint = String(req.body?.hardwareFingerprint ?? "").trim();
 
   if (deviceId.length < 8 || claimSecret.length < 16) {
     res.status(400).json({ ok: false, error: "Invalid deviceId or claimSecret" });
@@ -263,6 +264,7 @@ app.post("/api/devices/request", (req: Request, res: Response) => {
     model,
     appVersion,
     claimSecret,
+    hardwareFingerprint: hardwareFingerprint || undefined,
     ip: extractClientIp(req),
   });
 
@@ -270,9 +272,13 @@ app.post("/api/devices/request", (req: Request, res: Response) => {
     ok: true,
     status: result.status,
     pairingCode: result.pairingCode,
+    deviceToken: result.deviceToken ?? null,
+    autoRebound: result.autoRebound,
     message:
       result.status === "approved"
-        ? "该设备已获授权"
+        ? result.autoRebound
+          ? "已识别为此前已同意的同一台手机，自动重新连接成功！"
+          : "该设备已获授权"
         : `已提交接入申请（核对码 ${result.pairingCode}），请等待服务器管理员在终端同意`,
   });
 });

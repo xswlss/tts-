@@ -593,12 +593,17 @@ class BookRepository(
             deviceName = identity.deviceName,
             model = identity.model,
             appVersion = BuildConfig.VERSION_NAME,
-            claimSecret = identity.claimSecret
+            claimSecret = identity.claimSecret,
+            hardwareFingerprint = identity.hardwareFingerprint
         )
         res.onSuccess { resp ->
             if (resp.status == "approved") {
-                // Already approved: fetch status to ensure we have token
-                pollCloudApproval(cleanUrl)
+                val directToken = resp.deviceToken?.takeIf { it.isNotBlank() }
+                if (directToken != null) {
+                    preferences.saveDeviceApproved(cleanUrl, directToken)
+                } else {
+                    pollCloudApproval(cleanUrl)
+                }
             } else {
                 preferences.saveDevicePending(cleanUrl, identity.deviceName, resp.pairingCode)
             }

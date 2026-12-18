@@ -1,7 +1,9 @@
 package com.example.data.local
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
+import android.provider.Settings
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -14,6 +16,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 
@@ -81,7 +84,8 @@ data class DeviceIdentity(
     val deviceId: String,
     val claimSecret: String,
     val deviceName: String,
-    val model: String
+    val model: String,
+    val hardwareFingerprint: String = ""
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -180,10 +184,43 @@ class UserPreferencesRepository(private val context: Context) {
         )
     }
 
+    @SuppressLint("HardwareIds")
+    private fun computeStableAndroidIdentity(): Pair<String, String>? {
+        val raw = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull()?.trim().orEmpty()
+        if (raw.length < 8 || raw.equals("9774d56d682e549c", ignoreCase = true)) {
+            return null
+        }
+        val stableDeviceId = "and_${sha256Hex("id|$raw").take(16)}"
+        val hwFingerprint = sha256Hex(
+            "fp|$raw|${Build.BRAND}|${Build.MODEL}|${Build.BOARD}|${Build.HARDWARE}"
+        )
+        return stableDeviceId to hwFingerprint
+    }
+
+    private fun sha256Hex(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return buildString(bytes.size * 2) {
+            for (b in bytes) {
+                val i = b.toInt() and 0xFF
+                if (i < 16) append('0')
+                append(i.toString(16))
+            }
+        }
+    }
+
     suspend fun ensureDeviceIdentity(customName: String? = null): DeviceIdentity {
         val current = preferencesFlow.first()
         val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }
-        val resolvedId = current.deviceId.ifBlank { "and_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
+        val stablePair = computeStableAndroidIdentity()
+        val resolvedId = when {
+            current.isCloudApproved && current.deviceId.isNotBlank() -> current.deviceId
+            stablePair != null -> stablePair.first
+            current.deviceId.isNotBlank() -> current.deviceId
+            else -> "and_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        }
+        val hwFingerprint = stablePair?.second.orEmpty()
         val resolvedSecret = current.claimSecret.ifBlank { generateRandomSecret(32) }
         val resolvedName = customName?.trim()?.takeIf { it.isNotBlank() }
             ?: current.deviceName.takeIf { it.isNotBlank() }
@@ -196,7 +233,7 @@ class UserPreferencesRepository(private val context: Context) {
                 prefs[Keys.DEVICE_NAME] = resolvedName
             }
         }
-        return DeviceIdentity(resolvedId, resolvedSecret, resolvedName, model)
+        return DeviceIdentity(resolvedId, resolvedSecret, resolvedName, model, hwFingerprint)
     }
 
     suspend fun saveDevicePending(serverUrl: String, deviceName: String, pairingCode: String) {
