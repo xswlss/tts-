@@ -2,6 +2,7 @@ package com.example.data.local
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.MediaDrm
 import android.os.Build
 import android.provider.Settings
 import androidx.datastore.core.DataStore
@@ -184,8 +185,40 @@ class UserPreferencesRepository(private val context: Context) {
         )
     }
 
+    private fun computeWidevineHash(): String? {
+        val widevineUuid = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
+        var drm: MediaDrm? = null
+        return try {
+            drm = MediaDrm(widevineUuid)
+            val rawBytes = drm.getPropertyByteArray(MediaDrm.PROPERTY_DEVICE_UNIQUE_ID)
+            if (rawBytes.isEmpty()) null else sha256HexBytes(rawBytes)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    drm?.close()
+                } else {
+                    @Suppress("DEPRECATION")
+                    drm?.release()
+                }
+            }
+        }
+    }
+
     @SuppressLint("HardwareIds")
     private fun computeStableAndroidIdentity(): Pair<String, String>? {
+        // 1. Prefer hardware-backed Widevine MediaDrm ID (persists across uninstall, MagicOS SSAID resets & signing key changes)
+        val widevineHash = computeWidevineHash()
+        if (!widevineHash.isNullOrBlank()) {
+            val stableDeviceId = "and_wv_${sha256Hex("wv_id|$widevineHash").take(16)}"
+            val hwFingerprint = sha256Hex(
+                "wv_fp|$widevineHash|${Build.BRAND}|${Build.MODEL}|${Build.BOARD}|${Build.HARDWARE}"
+            )
+            return stableDeviceId to hwFingerprint
+        }
+
+        // 2. Fallback to Settings.Secure.ANDROID_ID on devices/emulators without Widevine DRM
         val raw = runCatching {
             Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
         }.getOrNull()?.trim().orEmpty()
@@ -199,8 +232,11 @@ class UserPreferencesRepository(private val context: Context) {
         return stableDeviceId to hwFingerprint
     }
 
-    private fun sha256Hex(input: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+    private fun sha256Hex(input: String): String =
+        sha256HexBytes(input.toByteArray(Charsets.UTF_8))
+
+    private fun sha256HexBytes(raw: ByteArray): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(raw)
         return buildString(bytes.size * 2) {
             for (b in bytes) {
                 val i = b.toInt() and 0xFF

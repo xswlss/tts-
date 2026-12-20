@@ -905,6 +905,32 @@ app.post("/api/audio/colab-stop", deviceAuthMiddleware, async (_req: Request, re
   res.json(result);
 });
 
+adminApp.post("/audio/jobs", async (req: Request, res: Response) => {
+  try {
+    const bookId = typeof req.body?.bookId === "string" ? req.body.bookId.trim() : "";
+    const book = store.getBook(bookId);
+    if (!book) { res.status(404).json({ ok: false, error: `book not found: ${bookId}` }); return; }
+    if (!book.cloudFilePath && book.localFilePath && fs.existsSync(book.localFilePath)) {
+      await cloudStorage.uploadBookFiles(book, store);
+    }
+    const latestBook = store.getBook(bookId) ?? book;
+    const chapterStart = Number(req.body?.chapterStart ?? 0);
+    const chapterEnd = Number(req.body?.chapterEnd ?? chapterStart);
+    const result = await audioJobs.createJob({
+      bookId: latestBook.id,
+      bookTitle: latestBook.title,
+      cloudFilePath: latestBook.cloudFilePath,
+      cloudChaptersJsonPath: latestBook.cloudChaptersJsonPath,
+      chapterStart,
+      chapterEnd,
+    });
+    colabDispatcher.triggerQueueProcessing();
+    res.json({ ok: true, autoDispatched: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
 adminApp.get("/audio/colab-status", async (_req: Request, res: Response) => {
   const status = await colabDispatcher.getUsageStatus();
   res.json({ ok: status.available, ...status });
