@@ -49,6 +49,7 @@ export class JsonStore {
       const books = parsed.books ?? {};
       const chapterAudio = parsed.chapterAudio ?? {};
       for (const b of Object.values(books)) {
+        this.normalizeBookIntegers(b);
         if (!b.updatedAt) {
           b.updatedAt = b.lastReadTime || Date.now();
         }
@@ -66,6 +67,21 @@ export class JsonStore {
     } catch {
       return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {}, chapterAudio: {} };
     }
+  }
+
+  private normalizeBookIntegers(b: BookRecord): BookRecord {
+    b.totalWordCount = Math.round(Number(b.totalWordCount) || 0);
+    b.totalChapters = Math.round(Number(b.totalChapters) || 0);
+    b.currentChapterIndex = Math.round(Number(b.currentChapterIndex) || 0);
+    b.currentParagraphIndex = Math.round(Number(b.currentParagraphIndex) || 0);
+    b.scrollOffset = Math.round(Number(b.scrollOffset) || 0);
+    b.lastReadTime = Math.round(Number(b.lastReadTime) || Date.now());
+    b.updatedAt = Math.round(Number(b.updatedAt) || b.lastReadTime || Date.now());
+    b.aiUpdatedAt = Math.round(Number(b.aiUpdatedAt) || 0);
+    if (b.audioChaptersCount !== undefined) {
+      b.audioChaptersCount = Math.round(Number(b.audioChaptersCount) || 0);
+    }
+    return b;
   }
 
   private save(reason?: string, meta?: { bookId?: string; taskId?: string; deviceId?: string }): void {
@@ -204,6 +220,7 @@ export class JsonStore {
       };
     }
 
+    this.normalizeBookIntegers(this.data.books[book.id]);
     this.save(options?.emitReason, { bookId: book.id });
     return this.data.books[book.id];
   }
