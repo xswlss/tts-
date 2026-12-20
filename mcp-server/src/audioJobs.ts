@@ -8,8 +8,16 @@ import { CloudStorageManager } from "./cloudStorage.js";
 const execFileAsync = promisify(execFile);
 
 export type AudioJobStatus = "pending" | "running" | "completed" | "failed" | "stalled";
-export type AudioEnginePreference = "auto" | "fast_1x" | "fast_2x" | "vllm";
-export type ResolvedAudioEngine = "fast_1x" | "fast_2x" | "vllm";
+export type AudioEnginePreference =
+  | "auto"
+  | "t4_1x"
+  | "t4_2x"
+  | "t4_vllm"
+  | "l4_4x"
+  | "fast_1x"
+  | "fast_2x"
+  | "vllm";
+export type ResolvedAudioEngine = "t4_1x" | "t4_2x" | "t4_vllm" | "l4_4x" | "fast_1x" | "fast_2x" | "vllm";
 
 export interface AudioSynthJob {
   jobId: string;
@@ -23,7 +31,9 @@ export interface AudioSynthJob {
   voiceLabel: string;
   enginePreference?: AudioEnginePreference;
   resolvedEngine?: ResolvedAudioEngine;
+  fallbackReason?: string;
   estimatedChars?: number;
+  estimatedCu?: number;
   status: AudioJobStatus;
   totalChapters: number;
   completedChapters: number;
@@ -190,7 +200,9 @@ export class AudioJobManager {
       currentChapterIndex?: number;
       currentChapterTitle?: string;
       resolvedEngine?: ResolvedAudioEngine;
+      fallbackReason?: string;
       estimatedChars?: number;
+      estimatedCu?: number;
       error?: string;
     }
   ): AudioSynthJob | null {
@@ -210,8 +222,14 @@ export class AudioJobManager {
     if (patch.resolvedEngine) {
       job.resolvedEngine = patch.resolvedEngine;
     }
+    if (typeof patch.fallbackReason === "string") {
+      job.fallbackReason = patch.fallbackReason || undefined;
+    }
     if (typeof patch.estimatedChars === "number") {
       job.estimatedChars = patch.estimatedChars;
+    }
+    if (typeof patch.estimatedCu === "number") {
+      job.estimatedCu = Number(patch.estimatedCu.toFixed(4));
     }
     if (typeof patch.error === "string") {
       job.error = patch.error;

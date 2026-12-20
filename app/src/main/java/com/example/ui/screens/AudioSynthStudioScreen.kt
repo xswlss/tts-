@@ -140,7 +140,7 @@ fun AudioSynthStudioScreen(
                     Column {
                         Text("语音压制合成台", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "Colab T4 无头算力仪表盘 · CosyVoice 2",
+                            text = "Colab 四档动态算力调度 · CosyVoice 2",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -324,10 +324,11 @@ fun AudioSynthStudioScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 listOf(
-                                    "auto" to "自动三档（推荐）",
-                                    "fast_1x" to "单进程极速",
-                                    "fast_2x" to "双进程并行",
-                                    "vllm" to "vLLM 加速"
+                                    "auto" to "动态最优（推荐）",
+                                    "t4_1x" to "T4 单进程",
+                                    "t4_2x" to "T4 双进程",
+                                    "t4_vllm" to "T4 vLLM",
+                                    "l4_4x" to "L4 四进程"
                                 ).forEach { (key, label) ->
                                     FilterChip(
                                         selected = enginePreference == key,
@@ -346,12 +347,14 @@ fun AudioSynthStudioScreen(
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
+                                val vllmHint = if (colabStatus?.vllmCacheReady == true) "vLLM 快照已就绪" else "待建 vLLM 快照时自动回落双进程"
                                 Text(
                                     text = when (enginePreference) {
-                                        "auto" -> "三档自动规则：< 800 字走单进程极速；800–8,000 字走双进程并行（1.22×实时）；≥ 8,000 字走 vLLM 加速（不兼容自动降级双进程）。高档热机 3 分钟内向下兼容复用。"
-                                        "fast_1x" -> "单进程极速：仅加载 1 份模型，启动最快，适合序言/极短试听。"
-                                        "fast_2x" -> "双进程并行：T4 双子进程并发压制，吞吐提升 ~65%，适合 1–2 章日常追更。"
-                                        else -> "vLLM 长任务加速：适合 ≥ 3 章大批量屯粮，效率最高最省 CU（不兼容自动降级双进程）。"
+                                        "auto" -> "动态最优：按实测费率与 RTF 计算预期 CU；极短单走 T4 单进程；长单优先对比 L4 与 T4 vLLM，L4 抢卡超时 60s 或开机 5s 高价即熔断切回 T4 最优档（$vllmHint）。3 分钟热机向下兼容复用。"
+                                        "t4_1x" -> "T4 单进程 FP16：仅加载 1 份模型，启动最快、空闲成本最低，适合 < 800 字或短试听。"
+                                        "t4_2x" -> "T4 双进程 FP16：双子进程并发压制（~6.5GB VRAM），零依赖风险的稳健主力。"
+                                        "t4_vllm" -> "T4 vLLM（py3.11 隔离快照）：长任务 T4 最优备胎，若快照未就绪或加载异常自动无感回落 T4 双进程。"
+                                        else -> "L4 四进程 BF16：四子进程并发（~13GB/22.5GB VRAM），有卡且划算时的长任务最高效率档；60s 抢不到自动切回 T4 最优档。"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -464,8 +467,17 @@ private fun DashboardTelemetryHeroCard(
     val idleRemainSec = ((status?.idleShutdownAt ?: 0L) - nowMs).coerceAtLeast(0L) / 1000L
     val canEmergencyStop = activeGpus > 0 || isBusy || hasActiveJob || isWarm
 
-    val estFastHours = status?.estimatedHoursFast ?: balance?.let { it / 1.08 }
-    val estVllmHours = status?.estimatedHoursVllm ?: balance?.let { it / 0.55 }
+    val activeGpu = status?.activeGpuType ?: when (status?.activeEngineMode) {
+        "l4_4x" -> "L4"
+        else -> "T4"
+    }
+    val estT4FastHours = status?.estimatedHoursT4Fast ?: status?.estimatedHoursFast ?: balance?.let { it / 1.08 }
+    val estT4VllmHours = status?.estimatedHoursT4Vllm ?: status?.estimatedHoursVllm ?: balance?.let { it / 0.55 }
+    val estL4Hours = status?.estimatedHoursL4 ?: balance?.let { it / 0.88 }
+    val lastT4Rate = status?.lastT4Rate ?: 1.32
+    val lastL4Rate = status?.lastL4Rate ?: 2.20
+    val l4CooldownRemainMin = ((status?.l4CooldownUntil ?: 0L) - nowMs).coerceAtLeast(0L) / 60_000L
+    val isL4Cooling = (status?.l4CooldownUntil ?: 0L) > nowMs
 
     Box(
         modifier = Modifier
@@ -502,8 +514,8 @@ private fun DashboardTelemetryHeroCard(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = when {
-                            isBusy -> "T4 运行中 · ${String.format(Locale.US, "%.2f", status?.usageRatePerHr ?: 1.32)} CU/hr"
-                            isWarm -> "热机复用待命 · ${idleRemainSec}s 后自动关机"
+                            isBusy -> "$activeGpu 运行中 · ${String.format(Locale.US, "%.2f", status?.usageRatePerHr ?: lastT4Rate)} CU/hr"
+                            isWarm -> "$activeGpu 热机复用 · ${idleRemainSec}s 后关机"
                             activeGpus > 0 -> "检测到 $activeGpus 台显卡在线"
                             else -> "显卡空闲 · 0.00 CU/hr"
                         },
@@ -520,9 +532,10 @@ private fun DashboardTelemetryHeroCard(
                     ) {
                         Text(
                             text = when (mode) {
-                                "vllm" -> "vLLM 加速"
-                                "fast_2x" -> "双进程并行"
-                                "fast_1x" -> "单进程极速"
+                                "l4_4x" -> "L4 四进程"
+                                "t4_vllm", "vllm" -> "T4 vLLM"
+                                "t4_2x", "fast_2x" -> "T4 双进程"
+                                "t4_1x", "fast_1x" -> "T4 单进程"
                                 else -> mode
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -567,10 +580,10 @@ private fun DashboardTelemetryHeroCard(
                 )
             }
 
-            // Dual Estimated Audio Duration Gauges
+            // Triple Estimated Audio Duration Gauges + Measured Rates
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -578,22 +591,22 @@ private fun DashboardTelemetryHeroCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Timer, contentDescription = null, tint = EmeraldOnline, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("双进程模式可压", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.75f))
+                            Icon(Icons.Filled.Timer, contentDescription = null, tint = EmeraldOnline, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("T4 双进程", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f), maxLines = 1)
                         }
                         Text(
-                            text = estFastHours?.let { String.format(Locale.US, "≈ %.1f 小时", it) } ?: "--",
+                            text = estT4FastHours?.let { String.format(Locale.US, "≈%.0fh", it) } ?: "--",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
                         Text(
-                            text = estFastHours?.let { "约 ${(it * 1.74).toInt()} 万字" } ?: "实时预估",
+                            text = String.format(Locale.US, "%.2f/hr", lastT4Rate),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.6f)
                         )
@@ -606,26 +619,69 @@ private fun DashboardTelemetryHeroCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Bolt, contentDescription = null, tint = MewcpBellGold, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("vLLM 加速可压", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.75f))
+                            Icon(Icons.Filled.Bolt, contentDescription = null, tint = MewcpBellGold, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("T4 vLLM", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f), maxLines = 1)
                         }
                         Text(
-                            text = estVllmHours?.let { String.format(Locale.US, "≈ %.1f 小时", it) } ?: "--",
+                            text = estT4VllmHours?.let { String.format(Locale.US, "≈%.0fh", it) } ?: "--",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MewcpBellGold
                         )
                         Text(
-                            text = estVllmHours?.let { "约 ${(it * 1.74).toInt()} 万字" } ?: "长任务自动启用",
+                            text = if (status?.vllmCacheReady == true) "快照已就绪" else "待建快照",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.6f)
                         )
                     }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.White.copy(alpha = 0.09f),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Speed, contentDescription = null, tint = MewcpCatEarBlush, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("L4 四进程", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f), maxLines = 1)
+                        }
+                        Text(
+                            text = estL4Hours?.let { String.format(Locale.US, "≈%.0fh", it) } ?: "--",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MewcpCatEarBlush
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.2f/hr", lastL4Rate),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.6f)
+                        )
+                    }
+                }
+            }
+
+            if (isL4Cooling) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MewcpBellGold.copy(alpha = 0.16f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "L4 冷却保护中（剩 ${l4CooldownRemainMin + 1} 分钟）：${status?.l4CooldownReason ?: "缺卡或费率偏高"}，期间自动切回 T4 最优档。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MewcpBellGold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
                 }
             }
 
@@ -647,7 +703,7 @@ private fun DashboardTelemetryHeroCard(
                 Spacer(Modifier.width(6.dp))
                 Text(
                     text = when {
-                        isStopping -> "正在紧急断开并释放 T4..."
+                        isStopping -> "正在紧急断开并释放显卡..."
                         canEmergencyStop -> "紧急断开运行中任务 & 释放显卡"
                         else -> "当前无运行任务（5 分钟防空烧看门狗守护中）"
                     },
@@ -732,10 +788,11 @@ private fun StudioJobCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     val engineBadge = when (job.resolvedEngine) {
-                        "vllm" -> "vLLM 加速"
-                        "fast_2x" -> "双进程并行"
-                        "fast_1x", "fast" -> "单进程极速"
-                        else -> "自动三档"
+                        "l4_4x" -> "L4 四进程"
+                        "t4_vllm", "vllm" -> "T4 vLLM"
+                        "t4_2x", "fast_2x" -> "T4 双进程"
+                        "t4_1x", "fast_1x", "fast" -> "T4 单进程"
+                        else -> "动态最优"
                     }
                     val charsStr = job.estimatedChars?.let { " · ${it} 字" } ?: ""
                     Text(
@@ -743,6 +800,15 @@ private fun StudioJobCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (!job.fallbackReason.isNullOrBlank()) {
+                        Text(
+                            text = "降级说明：${job.fallbackReason}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MewcpBellGold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     val detail = job.error ?: job.currentChapterTitle
                     if (!detail.isNullOrBlank()) {
                         Text(

@@ -6,27 +6,91 @@ import { JsonStore } from "./store.js";
 import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
 import { attachChapterAudio } from "./chapterAudio.js";
-import { AudioJobManager } from "./audioJobs.js";
+import { AudioEnginePreference, AudioJobManager } from "./audioJobs.js";
 
 const execFileAsync = promisify(execFile);
 
 const SESSION_NAME = "audiobook-tts";
 const COLAB_BIN = process.env.COLAB_CLI_BIN || "/usr/local/bin/colab";
-const WORKER_DIR = "/opt/ai-audiobook/colab-worker";
+const WORKER_DIR = process.env.COLAB_WORKER_DIR || "/opt/ai-audiobook/colab-worker";
 const MAX_JOB_MS = Number(process.env.COLAB_MAX_JOB_MINUTES ?? 60) * 60 * 1000;
 const IDLE_SHUTDOWN_MS = Math.max(30, Number(process.env.COLAB_IDLE_SHUTDOWN_SECONDS ?? 180)) * 1000;
 const FAST2X_CHAR_THRESHOLD = Math.max(300, Number(process.env.COLAB_FAST2X_CHAR_THRESHOLD ?? 800));
 const VLLM_CHAR_THRESHOLD = Math.max(2000, Number(process.env.COLAB_VLLM_CHAR_THRESHOLD ?? 8000));
+const L4_GRAB_TIMEOUT_MS = Math.max(15, Number(process.env.COLAB_L4_GRAB_TIMEOUT_SECONDS ?? 60)) * 1000;
+const L4_STOCK_COOLDOWN_MS = Math.max(5, Number(process.env.COLAB_L4_STOCK_COOLDOWN_MINUTES ?? 30)) * 60_000;
+const L4_PRICE_COOLDOWN_MS = Math.max(10, Number(process.env.COLAB_L4_PRICE_COOLDOWN_MINUTES ?? 120)) * 60_000;
+const CHARS_PER_AUDIO_MIN = Number(process.env.COLAB_CHARS_PER_AUDIO_MIN ?? 290);
+const RTF_EMA_ALPHA = 0.35;
+const BOOT_EMA_ALPHA = 0.3;
 
-// Empirically measured on Colab T4 (1.32 CU/hr):
-// - fast_1x (single worker): ~1.78 CU/hr audio (RTF ~1.35)
-// - fast_2x (dual-process parallel): ~1.08 CU/hr audio (RTF ~0.82)
-// - vllm (long-batch accelerated): ~0.55 CU/hr audio (RTF ~0.40)
-const CU_PER_AUDIO_HOUR_FAST = 1.08;
-const CU_PER_AUDIO_HOUR_VLLM = 0.55;
+const BASE_CACHE_REMOTE = "gdrive:ai-audiobook/cache/cosyvoice2_model_code.tar.zst";
+const VLLM_CACHE_REMOTE = "gdrive:ai-audiobook/cache/cosyvoice2_vllm_py311_bundle.tar.zst";
+const CACHE_CHECK_TTL_MS = 10 * 60_000;
 
-type EngineTier = "fast_1x" | "fast_2x" | "vllm";
-const TIER_RANK: Record<EngineTier, number> = { fast_1x: 1, fast_2x: 2, vllm: 3 };
+export type EngineTier = "t4_1x" | "t4_2x" | "t4_vllm" | "l4_4x";
+export type GpuType = "T4" | "L4";
+
+const TIER_RANK: Record<EngineTier, number> = {
+  t4_1x: 1,
+  t4_2x: 2,
+  t4_vllm: 3,
+  l4_4x: 4,
+};
+
+const TIER_GPU: Record<EngineTier, GpuType> = {
+  t4_1x: "T4",
+  t4_2x: "T4",
+  t4_vllm: "T4",
+  l4_4x: "L4",
+};
+
+const TIER_LABEL: Record<EngineTier, string> = {
+  t4_1x: "T4 单进程 FP16",
+  t4_2x: "T4 双进程 FP16",
+  t4_vllm: "T4 vLLM(py3.11)",
+  l4_4x: "L4 四进程 BF16",
+};
+
+interface TierPrior {
+  ratePerHr: number;
+  rtf: number;
+  bootMin: number;
+}
+
+const DEFAULT_PRIORS: Record<EngineTier, TierPrior> = {
+  t4_1x: { ratePerHr: 1.32, rtf: 1.35, bootMin: 0.6 },
+  t4_2x: { ratePerHr: 1.32, rtf: 0.82, bootMin: 0.9 },
+  t4_vllm: { ratePerHr: 1.32, rtf: 0.4, bootMin: 1.8 },
+  l4_4x: { ratePerHr: 2.2, rtf: 0.4, bootMin: 1.0 },
+};
+
+interface RateSample {
+  gpuType: GpuType;
+  ratePerHr: number;
+  timestamp: number;
+}
+
+interface TierTelemetry {
+  rtf: number;
+  bootMin: number;
+  samples: number;
+  lastUpdatedAt: number;
+}
+
+interface TelemetryState {
+  version: number;
+  lastT4Rate: number;
+  lastT4RateAt: number;
+  lastL4Rate: number;
+  lastL4RateAt: number;
+  l4CooldownUntil: number | null;
+  l4CooldownReason: string | null;
+  vllmCacheReady: boolean;
+  vllmCacheCheckedAt: number;
+  tiers: Record<EngineTier, TierTelemetry>;
+  rateHistory: RateSample[];
+}
 
 export interface ColabUsageStatus {
   available: boolean;
@@ -38,12 +102,88 @@ export interface ColabUsageStatus {
   warmSessionActive: boolean;
   idleShutdownAt: number | null;
   activeEngineMode: EngineTier | null;
+  activeGpuType: GpuType | null;
   fast2xCharThreshold: number;
   vllmCharThreshold: number;
+  lastT4Rate: number;
+  lastL4Rate: number;
+  l4CooldownUntil: number | null;
+  l4CooldownReason: string | null;
+  vllmCacheReady: boolean;
+  estimatedHoursT4Fast: number | null;
+  estimatedHoursT4Vllm: number | null;
+  estimatedHoursL4: number | null;
+  // Backward-compatible aliases for older App builds
   estimatedHoursFast: number | null;
   estimatedHoursVllm: number | null;
+  telemetry: Record<EngineTier, { ratePerHr: number; rtf: number; bootMin: number; samples: number }>;
   rawOutput?: string;
   error?: string;
+}
+
+export function normalizeEnginePreference(raw?: string | null): "auto" | EngineTier {
+  const v = (raw ?? "auto").trim().toLowerCase();
+  if (v === "t4_1x" || v === "fast_1x") return "t4_1x";
+  if (v === "t4_2x" || v === "fast_2x" || v === "fast") return "t4_2x";
+  if (v === "t4_vllm" || v === "vllm") return "t4_vllm";
+  if (v === "l4_4x" || v === "l4") return "l4_4x";
+  return "auto";
+}
+
+function estimateChunkCount(texts: string[], maxChars = 80): number {
+  let chunks = 0;
+  const pat = /[^。！？!?；;…]+[。！？!?；;…]*[”」』"']?/g;
+  for (const body of texts) {
+    if (!body.trim()) continue;
+    const norm = body.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/……/g, "…").replace(/\.\.\./g, "…");
+    const paragraphs = norm.split("\n").map((p) => p.trim()).filter(Boolean);
+    for (const para of paragraphs) {
+      const sents = (para.match(pat) ?? [para]).map((s) => s.trim()).filter(Boolean);
+      let buf = "";
+      for (const s of sents) {
+        if (s.length > maxChars) {
+          if (buf) {
+            chunks++;
+            buf = "";
+          }
+          chunks += Math.ceil(s.length / maxChars);
+        } else if (buf.length + s.length <= maxChars) {
+          buf += s;
+        } else {
+          if (buf) chunks++;
+          buf = s;
+        }
+      }
+      if (buf) chunks++;
+    }
+  }
+  return chunks;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function createDefaultTelemetry(): TelemetryState {
+  const now = 0;
+  return {
+    version: 1,
+    lastT4Rate: DEFAULT_PRIORS.t4_2x.ratePerHr,
+    lastT4RateAt: now,
+    lastL4Rate: DEFAULT_PRIORS.l4_4x.ratePerHr,
+    lastL4RateAt: now,
+    l4CooldownUntil: null,
+    l4CooldownReason: null,
+    vllmCacheReady: false,
+    vllmCacheCheckedAt: 0,
+    tiers: {
+      t4_1x: { rtf: DEFAULT_PRIORS.t4_1x.rtf, bootMin: DEFAULT_PRIORS.t4_1x.bootMin, samples: 0, lastUpdatedAt: now },
+      t4_2x: { rtf: DEFAULT_PRIORS.t4_2x.rtf, bootMin: DEFAULT_PRIORS.t4_2x.bootMin, samples: 0, lastUpdatedAt: now },
+      t4_vllm: { rtf: DEFAULT_PRIORS.t4_vllm.rtf, bootMin: DEFAULT_PRIORS.t4_vllm.bootMin, samples: 0, lastUpdatedAt: now },
+      l4_4x: { rtf: DEFAULT_PRIORS.l4_4x.rtf, bootMin: DEFAULT_PRIORS.l4_4x.bootMin, samples: 0, lastUpdatedAt: now },
+    },
+    rateHistory: [],
+  };
 }
 
 export class ColabHeadlessDispatcher {
@@ -52,11 +192,13 @@ export class ColabHeadlessDispatcher {
   private readonly cloudStorage: CloudStorageManager;
   private readonly audioJobs: AudioJobManager;
   private readonly booksDir: string;
+  private readonly telemetryPath: string;
+  private telemetry: TelemetryState;
   private busy = false;
   private activeJobId: string | null = null;
   private stopRequested = false;
 
-  // Hot-reuse state (keeps T4 warm for IDLE_SHUTDOWN_MS after a batch completes)
+  // Hot-reuse state (keeps GPU warm for IDLE_SHUTDOWN_MS after a batch completes)
   private warmSessionActive = false;
   private warmSessionEngine: EngineTier | null = null;
   private idleShutdownAt: number | null = null;
@@ -67,13 +209,268 @@ export class ColabHeadlessDispatcher {
     scanner: LocalLibraryScanner,
     cloudStorage: CloudStorageManager,
     audioJobs: AudioJobManager,
-    booksDir: string
+    booksDir: string,
+    dataDir = "/opt/ai-audiobook/data"
   ) {
     this.store = store;
     this.scanner = scanner;
     this.cloudStorage = cloudStorage;
     this.audioJobs = audioJobs;
     this.booksDir = booksDir;
+    this.telemetryPath = process.env.COLAB_TELEMETRY_PATH
+      ? path.resolve(process.env.COLAB_TELEMETRY_PATH)
+      : path.join(path.resolve(dataDir), "colab-telemetry.json");
+    this.telemetry = this.loadTelemetry();
+  }
+
+  private loadTelemetry(): TelemetryState {
+    const def = createDefaultTelemetry();
+    try {
+      if (!fs.existsSync(this.telemetryPath)) return def;
+      const raw = JSON.parse(fs.readFileSync(this.telemetryPath, "utf8"));
+      if (!raw || typeof raw !== "object") return def;
+      const tiers = { ...def.tiers };
+      for (const k of ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"] as EngineTier[]) {
+        const src = raw.tiers?.[k];
+        if (src && typeof src === "object") {
+          tiers[k] = {
+            rtf: typeof src.rtf === "number" && Number.isFinite(src.rtf) ? clamp(src.rtf, 0.05, 5.0) : def.tiers[k].rtf,
+            bootMin:
+              typeof src.bootMin === "number" && Number.isFinite(src.bootMin)
+                ? clamp(src.bootMin, 0.2, 6.0)
+                : def.tiers[k].bootMin,
+            samples: typeof src.samples === "number" ? Math.max(0, Math.floor(src.samples)) : 0,
+            lastUpdatedAt: typeof src.lastUpdatedAt === "number" ? src.lastUpdatedAt : 0,
+          };
+        }
+      }
+      return {
+        version: 1,
+        lastT4Rate: typeof raw.lastT4Rate === "number" && raw.lastT4Rate > 0 ? raw.lastT4Rate : def.lastT4Rate,
+        lastT4RateAt: typeof raw.lastT4RateAt === "number" ? raw.lastT4RateAt : 0,
+        lastL4Rate: typeof raw.lastL4Rate === "number" && raw.lastL4Rate > 0 ? raw.lastL4Rate : def.lastL4Rate,
+        lastL4RateAt: typeof raw.lastL4RateAt === "number" ? raw.lastL4RateAt : 0,
+        l4CooldownUntil: typeof raw.l4CooldownUntil === "number" ? raw.l4CooldownUntil : null,
+        l4CooldownReason: typeof raw.l4CooldownReason === "string" ? raw.l4CooldownReason : null,
+        vllmCacheReady: raw.vllmCacheReady === true,
+        vllmCacheCheckedAt: typeof raw.vllmCacheCheckedAt === "number" ? raw.vllmCacheCheckedAt : 0,
+        tiers,
+        rateHistory: Array.isArray(raw.rateHistory) ? raw.rateHistory.slice(-100) : [],
+      };
+    } catch (err) {
+      console.error("[ColabTelemetry] Failed to load telemetry, using priors:", err);
+      return def;
+    }
+  }
+
+  private saveTelemetry(): void {
+    try {
+      fs.mkdirSync(path.dirname(this.telemetryPath), { recursive: true });
+      const tmp = `${this.telemetryPath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.telemetry, null, 2), "utf8");
+      fs.renameSync(tmp, this.telemetryPath);
+    } catch (err) {
+      console.error("[ColabTelemetry] Failed to save telemetry:", err);
+    }
+  }
+
+  private getTierRate(tier: EngineTier): number {
+    return TIER_GPU[tier] === "L4" ? this.telemetry.lastL4Rate : this.telemetry.lastT4Rate;
+  }
+
+  private estimateCu(tier: EngineTier, totalChars: number, rateOverride?: number): number {
+    const rate = rateOverride ?? this.getTierRate(tier);
+    const t = this.telemetry.tiers[tier];
+    const idleMin = IDLE_SHUTDOWN_MS / 60_000;
+    const audioMin = Math.max(0.1, totalChars / Math.max(60, CHARS_PER_AUDIO_MIN));
+    return (rate / 60) * (t.bootMin + t.rtf * audioMin + idleMin);
+  }
+
+  private recordRateSample(gpuType: GpuType, ratePerHr: number): void {
+    if (!Number.isFinite(ratePerHr) || ratePerHr <= 0) return;
+    const now = Date.now();
+    if (gpuType === "L4") {
+      this.telemetry.lastL4Rate = ratePerHr;
+      this.telemetry.lastL4RateAt = now;
+    } else {
+      this.telemetry.lastT4Rate = ratePerHr;
+      this.telemetry.lastT4RateAt = now;
+    }
+    this.telemetry.rateHistory.push({ gpuType, ratePerHr, timestamp: now });
+    if (this.telemetry.rateHistory.length > 100) {
+      this.telemetry.rateHistory = this.telemetry.rateHistory.slice(-100);
+    }
+    this.saveTelemetry();
+  }
+
+  private recordTierRtf(tier: EngineTier, elapsedSec: number, durationMs: number): void {
+    if (!Number.isFinite(elapsedSec) || !Number.isFinite(durationMs) || durationMs < 2000 || elapsedSec < 1) {
+      return;
+    }
+    const measuredRtf = clamp(elapsedSec / (durationMs / 1000), 0.05, 5.0);
+    const cur = this.telemetry.tiers[tier];
+    const alpha = cur.samples === 0 ? 0.6 : RTF_EMA_ALPHA;
+    cur.rtf = Number((cur.rtf * (1 - alpha) + measuredRtf * alpha).toFixed(4));
+    cur.samples += 1;
+    cur.lastUpdatedAt = Date.now();
+    this.saveTelemetry();
+    console.log(
+      `[ColabTelemetry] Updated ${tier} RTF: measured=${measuredRtf.toFixed(3)}, ema=${cur.rtf.toFixed(3)} (samples=${cur.samples})`
+    );
+  }
+
+  private recordTierBootMin(tier: EngineTier, bootSec: number): void {
+    if (!Number.isFinite(bootSec) || bootSec < 5 || bootSec > 600) return;
+    const measuredMin = clamp(bootSec / 60, 0.2, 6.0);
+    const cur = this.telemetry.tiers[tier];
+    cur.bootMin = Number((cur.bootMin * (1 - BOOT_EMA_ALPHA) + measuredMin * BOOT_EMA_ALPHA).toFixed(3));
+    cur.lastUpdatedAt = Date.now();
+    this.saveTelemetry();
+  }
+
+  private setL4Cooldown(durationMs: number, reason: string): void {
+    this.telemetry.l4CooldownUntil = Date.now() + durationMs;
+    this.telemetry.l4CooldownReason = reason;
+    this.saveTelemetry();
+    console.warn(`[ColabDispatcher] L4 cooldown set until ${new Date(this.telemetry.l4CooldownUntil).toISOString()}: ${reason}`);
+  }
+
+  private isL4InCooldown(): boolean {
+    if (!this.telemetry.l4CooldownUntil) return false;
+    if (Date.now() >= this.telemetry.l4CooldownUntil) {
+      this.telemetry.l4CooldownUntil = null;
+      this.telemetry.l4CooldownReason = null;
+      this.saveTelemetry();
+      return false;
+    }
+    return true;
+  }
+
+  private async refreshVllmCacheAvailability(force = false): Promise<boolean> {
+    if (!force && Date.now() - this.telemetry.vllmCacheCheckedAt < CACHE_CHECK_TTL_MS) {
+      return this.telemetry.vllmCacheReady;
+    }
+    try {
+      const { stdout } = await execFileAsync("rclone", ["lsf", VLLM_CACHE_REMOTE], { timeout: 20_000 });
+      const exists = stdout.trim().length > 0;
+      this.telemetry.vllmCacheReady = exists;
+      this.telemetry.vllmCacheCheckedAt = Date.now();
+      this.saveTelemetry();
+      return exists;
+    } catch {
+      this.telemetry.vllmCacheCheckedAt = Date.now();
+      this.saveTelemetry();
+      return this.telemetry.vllmCacheReady;
+    }
+  }
+
+  private selectBestFromPool(pool: EngineTier[], totalChars: number): { tier: EngineTier; estCu: number } {
+    let best = pool[0];
+    let bestCu = this.estimateCu(best, totalChars);
+    for (let i = 1; i < pool.length; i++) {
+      const t = pool[i];
+      const cu = this.estimateCu(t, totalChars);
+      if (cu < bestCu) {
+        best = t;
+        bestCu = cu;
+      }
+    }
+    return { tier: best, estCu: bestCu };
+  }
+
+  private getT4Pool(vllmCacheReady: boolean): EngineTier[] {
+    return vllmCacheReady ? ["t4_1x", "t4_2x", "t4_vllm"] : ["t4_1x", "t4_2x"];
+  }
+
+  private async chooseOptimalTier(
+    prefRaw: AudioEnginePreference | undefined,
+    totalChars: number,
+    chunkCount: number
+  ): Promise<{ tier: EngineTier; estCu: number; fallbackReason?: string }> {
+    const pref = normalizeEnginePreference(prefRaw);
+    const vllmReady = await this.refreshVllmCacheAvailability(false);
+    const t4Pool = this.getT4Pool(vllmReady);
+
+    if (pref !== "auto") {
+      if (pref === "t4_vllm" && !vllmReady) {
+        const est = this.estimateCu("t4_2x", totalChars);
+        return {
+          tier: "t4_2x",
+          estCu: est,
+          fallbackReason: "Drive 尚无 Python 3.11 vLLM 快照，已自动回落 T4 双进程",
+        };
+      }
+      return { tier: pref, estCu: this.estimateCu(pref, totalChars) };
+    }
+
+    // Ultra-short jobs go directly to t4_1x (fastest cold start, lowest idle cost)
+    if (totalChars < FAST2X_CHAR_THRESHOLD || chunkCount <= 4) {
+      return { tier: "t4_1x", estCu: this.estimateCu("t4_1x", totalChars) };
+    }
+
+    const candidates: EngineTier[] = [...t4Pool];
+    let cooldownNote: string | undefined;
+    if (!this.isL4InCooldown()) {
+      candidates.push("l4_4x");
+    } else if (this.telemetry.l4CooldownReason) {
+      cooldownNote = this.telemetry.l4CooldownReason;
+    }
+
+    const best = this.selectBestFromPool(candidates, totalChars);
+    return {
+      tier: best.tier,
+      estCu: best.estCu,
+      fallbackReason: best.tier !== "l4_4x" && cooldownNote ? cooldownNote : undefined,
+    };
+  }
+
+  private buildTelemetrySummary() {
+    return {
+      t4_1x: {
+        ratePerHr: this.telemetry.lastT4Rate,
+        rtf: this.telemetry.tiers.t4_1x.rtf,
+        bootMin: this.telemetry.tiers.t4_1x.bootMin,
+        samples: this.telemetry.tiers.t4_1x.samples,
+      },
+      t4_2x: {
+        ratePerHr: this.telemetry.lastT4Rate,
+        rtf: this.telemetry.tiers.t4_2x.rtf,
+        bootMin: this.telemetry.tiers.t4_2x.bootMin,
+        samples: this.telemetry.tiers.t4_2x.samples,
+      },
+      t4_vllm: {
+        ratePerHr: this.telemetry.lastT4Rate,
+        rtf: this.telemetry.tiers.t4_vllm.rtf,
+        bootMin: this.telemetry.tiers.t4_vllm.bootMin,
+        samples: this.telemetry.tiers.t4_vllm.samples,
+      },
+      l4_4x: {
+        ratePerHr: this.telemetry.lastL4Rate,
+        rtf: this.telemetry.tiers.l4_4x.rtf,
+        bootMin: this.telemetry.tiers.l4_4x.bootMin,
+        samples: this.telemetry.tiers.l4_4x.samples,
+      },
+    };
+  }
+
+  private computeEstimatedHours(balanceUnits: number | null) {
+    if (balanceUnits === null) {
+      return {
+        estimatedHoursT4Fast: null,
+        estimatedHoursT4Vllm: null,
+        estimatedHoursL4: null,
+      };
+    }
+    const t4Rate = this.telemetry.lastT4Rate;
+    const l4Rate = this.telemetry.lastL4Rate;
+    const cuPerHrT4Fast = Math.max(0.05, t4Rate * this.telemetry.tiers.t4_2x.rtf);
+    const cuPerHrT4Vllm = Math.max(0.05, t4Rate * this.telemetry.tiers.t4_vllm.rtf);
+    const cuPerHrL4 = Math.max(0.05, l4Rate * this.telemetry.tiers.l4_4x.rtf);
+    return {
+      estimatedHoursT4Fast: Number((balanceUnits / cuPerHrT4Fast).toFixed(1)),
+      estimatedHoursT4Vllm: Number((balanceUnits / cuPerHrT4Vllm).toFixed(1)),
+      estimatedHoursL4: Number((balanceUnits / cuPerHrL4).toFixed(1)),
+    };
   }
 
   private async runColab(args: string[], timeoutMs = 600_000): Promise<string> {
@@ -83,6 +480,115 @@ export class ColabHeadlessDispatcher {
       env: { ...process.env, HOME: process.env.HOME || "/root" },
     });
     return `${stdout || ""}\n${stderr || ""}`.trim();
+  }
+
+  /**
+   * Executes a Python script detached inside Colab (via start_new_session) and polls its
+   * log/exit-code every 12s with short RPC calls. Immune to google-colab-cli's ~95s
+   * WebSocket drops (RuntimeError: Connection was lost.).
+   */
+  private async runColabExecDetached(
+    localScriptPath: string,
+    env: Record<string, string>,
+    tag: string,
+    maxWaitMs = 900_000
+  ): Promise<string> {
+    const remoteScript = `/content/_job_${tag}.py`;
+    const remoteLog = `/content/_job_${tag}.log`;
+    const remoteRc = `/content/_job_${tag}.rc`;
+    const remoteEnv = `/content/_job_${tag}.env.json`;
+    const localLaunch = `/tmp/colab_launch_${tag}.py`;
+    const localPoll = `/tmp/colab_poll_${tag}.py`;
+    const localEnv = `/tmp/colab_env_${tag}.json`;
+
+    try {
+      fs.writeFileSync(localEnv, JSON.stringify(env), "utf8");
+      await this.runColab(["upload", "-s", SESSION_NAME, localScriptPath, remoteScript], 60_000);
+      await this.runColab(["upload", "-s", SESSION_NAME, localEnv, remoteEnv], 30_000);
+
+      fs.writeFileSync(
+        localLaunch,
+        [
+          "import os, json, subprocess",
+          `for f in (${JSON.stringify(remoteLog)}, ${JSON.stringify(remoteRc)}):`,
+          "    if os.path.exists(f): os.remove(f)",
+          `env = dict(os.environ); env.update(json.load(open(${JSON.stringify(remoteEnv)}, 'r', encoding='utf-8')))`,
+          `cmd = f"python3 -u ${remoteScript} > ${remoteLog} 2>&1; echo $? > ${remoteRc}"`,
+          "p = subprocess.Popen(['bash', '-c', cmd], env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+          "print('LAUNCHED', p.pid)",
+        ].join("\n"),
+        "utf8"
+      );
+      await this.runColab(["exec", "-s", SESSION_NAME, "--timeout", "45", "-f", localLaunch], 60_000);
+
+      fs.writeFileSync(
+        localPoll,
+        [
+          "import os",
+          `rc = open(${JSON.stringify(remoteRc)}).read().strip() if os.path.exists(${JSON.stringify(remoteRc)}) else ''`,
+          `txt = open(${JSON.stringify(remoteLog)}, 'r', encoding='utf-8', errors='replace').read() if os.path.exists(${JSON.stringify(remoteLog)}) else ''`,
+          "print('__RC__:' + rc)",
+          "if rc:",
+          "    print(txt[-12000:])",
+          "else:",
+          "    print(txt[-600:])",
+        ].join("\n"),
+        "utf8"
+      );
+
+      const deadline = Date.now() + maxWaitMs;
+      let consecutiveErrors = 0;
+      while (Date.now() < deadline) {
+        if (this.stopRequested) {
+          throw new Error("用户已手动停止");
+        }
+        await new Promise((r) => setTimeout(r, 12_000));
+        try {
+          const out = await this.runColab(["exec", "-s", SESSION_NAME, "--timeout", "45", "-f", localPoll], 60_000);
+          consecutiveErrors = 0;
+          const m = out.match(/__RC__:(\d+)/);
+          if (m) {
+            const rc = Number(m[1]);
+            const body = out.slice(out.indexOf(m[0]) + m[0].length).trim();
+            if (rc !== 0) {
+              throw new Error(`Colab 脚本 (${tag}) 异常退出 rc=${rc}: ${body.slice(-600)}`);
+            }
+            return body;
+          }
+        } catch (pollErr: any) {
+          if (String(pollErr?.message ?? "").includes("异常退出")) throw pollErr;
+          consecutiveErrors++;
+          console.warn(`[ColabDispatcher] Transient poll error (${tag}, #${consecutiveErrors}):`, pollErr?.message ?? pollErr);
+          if (consecutiveErrors >= 8) {
+            throw pollErr;
+          }
+        }
+      }
+      throw new Error(`Colab 脚本 (${tag}) 超过最大等待时间 (${Math.round(maxWaitMs / 1000)}s)`);
+    } finally {
+      for (const f of [localLaunch, localPoll, localEnv]) {
+        try {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private parseUsageOutput(out: string): {
+    balanceUnits: number | null;
+    usageRatePerHr: number | null;
+    activeAssignments: number;
+  } {
+    const balMatch = out.match(/Current balance:\s*([0-9.]+)/i);
+    const rateMatch = out.match(/Usage rate:\s*([0-9.]+)/i);
+    const activeMatch = out.match(/Active assignments:\s*(\d+)/i);
+    return {
+      balanceUnits: balMatch ? Number(balMatch[1]) : null,
+      usageRatePerHr: rateMatch ? Number(rateMatch[1]) : null,
+      activeAssignments: activeMatch ? Number(activeMatch[1]) : 0,
+    };
   }
 
   private clearIdleTimer(): void {
@@ -97,51 +603,63 @@ export class ColabHeadlessDispatcher {
     this.clearIdleTimer();
     if (!this.warmSessionActive) return;
     this.idleShutdownAt = Date.now() + IDLE_SHUTDOWN_MS;
+    const gpuLabel = this.warmSessionEngine ? TIER_GPU[this.warmSessionEngine] : "GPU";
     console.log(
-      `[ColabDispatcher] Hot-standby enabled: keeping T4 warm for ${Math.round(IDLE_SHUTDOWN_MS / 1000)}s for instant reuse...`
+      `[ColabDispatcher] Hot-standby enabled: keeping ${gpuLabel} (${this.warmSessionEngine}) warm for ${Math.round(
+        IDLE_SHUTDOWN_MS / 1000
+      )}s for instant reuse...`
     );
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       this.idleShutdownAt = null;
       if (this.busy) return;
-      console.log("[ColabDispatcher] Hot-standby expired with no new jobs; releasing Colab T4...");
+      console.log("[ColabDispatcher] Hot-standby expired with no new jobs; releasing Colab GPU...");
       this.warmSessionActive = false;
       this.warmSessionEngine = null;
-      this.runColab(["stop", "-s", SESSION_NAME], 45_000)
-        .catch(() => this.runColab(["stop", "--all"], 45_000).catch(() => {}));
+      this.runColab(["stop", "-s", SESSION_NAME], 45_000).catch(() =>
+        this.runColab(["stop", "--all"], 45_000).catch(() => {})
+      );
     }, IDLE_SHUTDOWN_MS);
     this.idleTimer.unref();
   }
 
   async getUsageStatus(): Promise<ColabUsageStatus> {
+    // Keep vLLM cache flag fresh in background without delaying API when stale
+    this.refreshVllmCacheAvailability(false).catch(() => {});
+    const cooldownActive = this.isL4InCooldown();
     try {
       const out = await this.runColab(["usage"], 30_000);
-      const balMatch = out.match(/Current balance:\s*([0-9.]+)/i);
-      const rateMatch = out.match(/Usage rate:\s*([0-9.]+)/i);
-      const activeMatch = out.match(/Active assignments:\s*(\d+)/i);
-      const balanceUnits = balMatch ? Number(balMatch[1]) : null;
-      const activeAssignments = activeMatch ? Number(activeMatch[1]) : 0;
-      if (activeAssignments === 0 && !this.busy) {
+      const parsed = this.parseUsageOutput(out);
+      if (parsed.activeAssignments === 0 && !this.busy) {
         this.warmSessionActive = false;
         this.warmSessionEngine = null;
         this.clearIdleTimer();
       }
+      const hours = this.computeEstimatedHours(parsed.balanceUnits);
       return {
         available: true,
-        balanceUnits,
-        usageRatePerHr: rateMatch ? Number(rateMatch[1]) : null,
-        activeAssignments,
+        balanceUnits: parsed.balanceUnits,
+        usageRatePerHr: parsed.usageRatePerHr,
+        activeAssignments: parsed.activeAssignments,
         dispatcherBusy: this.busy,
         activeJobId: this.activeJobId,
         warmSessionActive: this.warmSessionActive,
         idleShutdownAt: this.idleShutdownAt,
         activeEngineMode: this.warmSessionEngine,
+        activeGpuType: this.warmSessionEngine ? TIER_GPU[this.warmSessionEngine] : null,
         fast2xCharThreshold: FAST2X_CHAR_THRESHOLD,
         vllmCharThreshold: VLLM_CHAR_THRESHOLD,
-        estimatedHoursFast:
-          balanceUnits !== null ? Number((balanceUnits / CU_PER_AUDIO_HOUR_FAST).toFixed(1)) : null,
-        estimatedHoursVllm:
-          balanceUnits !== null ? Number((balanceUnits / CU_PER_AUDIO_HOUR_VLLM).toFixed(1)) : null,
+        lastT4Rate: this.telemetry.lastT4Rate,
+        lastL4Rate: this.telemetry.lastL4Rate,
+        l4CooldownUntil: cooldownActive ? this.telemetry.l4CooldownUntil : null,
+        l4CooldownReason: cooldownActive ? this.telemetry.l4CooldownReason : null,
+        vllmCacheReady: this.telemetry.vllmCacheReady,
+        estimatedHoursT4Fast: hours.estimatedHoursT4Fast,
+        estimatedHoursT4Vllm: hours.estimatedHoursT4Vllm,
+        estimatedHoursL4: hours.estimatedHoursL4,
+        estimatedHoursFast: hours.estimatedHoursT4Fast,
+        estimatedHoursVllm: hours.estimatedHoursT4Vllm,
+        telemetry: this.buildTelemetrySummary(),
         rawOutput: out,
       };
     } catch (err: any) {
@@ -155,10 +673,20 @@ export class ColabHeadlessDispatcher {
         warmSessionActive: this.warmSessionActive,
         idleShutdownAt: this.idleShutdownAt,
         activeEngineMode: this.warmSessionEngine,
+        activeGpuType: this.warmSessionEngine ? TIER_GPU[this.warmSessionEngine] : null,
         fast2xCharThreshold: FAST2X_CHAR_THRESHOLD,
         vllmCharThreshold: VLLM_CHAR_THRESHOLD,
+        lastT4Rate: this.telemetry.lastT4Rate,
+        lastL4Rate: this.telemetry.lastL4Rate,
+        l4CooldownUntil: cooldownActive ? this.telemetry.l4CooldownUntil : null,
+        l4CooldownReason: cooldownActive ? this.telemetry.l4CooldownReason : null,
+        vllmCacheReady: this.telemetry.vllmCacheReady,
+        estimatedHoursT4Fast: null,
+        estimatedHoursT4Vllm: null,
+        estimatedHoursL4: null,
         estimatedHoursFast: null,
         estimatedHoursVllm: null,
+        telemetry: this.buildTelemetrySummary(),
         error: err?.message ?? String(err),
       };
     }
@@ -188,6 +716,18 @@ export class ColabHeadlessDispatcher {
     if (this.warmSessionActive && this.idleShutdownAt && Date.now() < this.idleShutdownAt) {
       return;
     }
+    const maintLock = "/tmp/colab-maintenance.lock";
+    try {
+      if (fs.existsSync(maintLock)) {
+        const ageMs = Date.now() - fs.statSync(maintLock).mtimeMs;
+        if (ageMs < 30 * 60_000) {
+          console.log(`[ColabWatchdog] Skipping check during active maintenance lock (age=${Math.round(ageMs / 1000)}s).`);
+          return;
+        }
+      }
+    } catch {
+      // ignore lock stat errors
+    }
     const st = await this.getUsageStatus();
     if (st.available && st.activeAssignments > 0) {
       console.warn(
@@ -207,8 +747,12 @@ export class ColabHeadlessDispatcher {
     });
   }
 
-  private async ensureWarmSession(desiredEngine: EngineTier): Promise<EngineTier> {
-    // Hot-reuse rule: if warm session rank >= desiredEngine rank, reuse with 0s cold boot!
+  private async ensureWarmSession(
+    desiredEngine: EngineTier,
+    totalChars: number,
+    isAutoMode: boolean
+  ): Promise<{ engine: EngineTier; fallbackReason?: string }> {
+    // 1) Hot-reuse rule: if warm session rank >= desiredEngine rank, reuse with 0s cold boot!
     if (
       this.warmSessionActive &&
       this.warmSessionEngine &&
@@ -217,9 +761,9 @@ export class ColabHeadlessDispatcher {
       try {
         await this.runColab(["ls", "-s", SESSION_NAME], 20_000);
         console.log(
-          `[ColabDispatcher] Reusing warm Colab T4 session (${this.warmSessionEngine} >= ${desiredEngine}) — 0s cold boot!`
+          `[ColabDispatcher] Reusing warm Colab ${TIER_GPU[this.warmSessionEngine]} session (${this.warmSessionEngine} >= ${desiredEngine}) — 0s cold boot!`
         );
-        return this.warmSessionEngine;
+        return { engine: this.warmSessionEngine };
       } catch {
         console.log("[ColabDispatcher] Warm session unreachable, reprovisioning...");
         this.warmSessionActive = false;
@@ -228,30 +772,117 @@ export class ColabHeadlessDispatcher {
     }
 
     await this.runColab(["stop", "--all"], 30_000).catch(() => {});
-    console.log(`[ColabDispatcher] Booting ephemeral Colab T4 session '${SESSION_NAME}' (engine=${desiredEngine})...`);
-    await this.runColab(["new", "--gpu", "T4", "-s", SESSION_NAME], 180_000);
 
-    // Upload rclone.conf ephemerally so Colab can pull/save 5 TB Google Drive snapshot bundles at 300 MB/s
+    let targetEngine: EngineTier = desiredEngine;
+    let fallbackReason: string | undefined;
+    const vllmReady = await this.refreshVllmCacheAvailability(false);
+    const bootT0 = Date.now();
+
+    // 2) Provision GPU with L4 60s hard grab timeout + 5s high-rate circuit breaker
+    if (targetEngine === "l4_4x") {
+      console.log(
+        `[ColabDispatcher] Requesting L4 session '${SESSION_NAME}' (hard timeout ${Math.round(
+          L4_GRAB_TIMEOUT_MS / 1000
+        )}s)...`
+      );
+      try {
+        await this.runColab(["new", "--gpu", "L4", "-s", SESSION_NAME], L4_GRAB_TIMEOUT_MS);
+      } catch (grabErr: any) {
+        await this.runColab(["stop", "--all"], 30_000).catch(() => {});
+        const msg = String(grabErr?.message ?? grabErr);
+        const reason = `L4 抢卡超时/无库存或配额不足 (${msg.slice(0, 80)})，已冷却 30 分钟并切回 T4 最优档`;
+        this.setL4Cooldown(L4_STOCK_COOLDOWN_MS, reason);
+        const t4Pick = this.selectBestFromPool(this.getT4Pool(vllmReady), totalChars);
+        targetEngine = t4Pick.tier;
+        fallbackReason = reason;
+      }
+
+      if (targetEngine === "l4_4x") {
+        // Wait 5s for Colab billing rate telemetry to populate
+        await new Promise((r) => setTimeout(r, 5_000));
+        try {
+          const usageOut = await this.runColab(["usage"], 20_000);
+          const parsed = this.parseUsageOutput(usageOut);
+          if (parsed.usageRatePerHr && parsed.usageRatePerHr > 0) {
+            this.recordRateSample("L4", parsed.usageRatePerHr);
+            const t4Pick = this.selectBestFromPool(this.getT4Pool(vllmReady), totalChars);
+            const l4Cu = this.estimateCu("l4_4x", totalChars, parsed.usageRatePerHr);
+            console.log(
+              `[ColabDispatcher] L4 5s billing check: rate=${parsed.usageRatePerHr.toFixed(
+                2
+              )}/hr, estCU(l4_4x)=${l4Cu.toFixed(3)} vs estCU(${t4Pick.tier})=${t4Pick.estCu.toFixed(3)}`
+            );
+            if (isAutoMode && l4Cu > t4Pick.estCu) {
+              // High-price fuse: abort BEFORE installing env (~0.005 CU total!)
+              await this.runColab(["stop", "-s", SESSION_NAME], 30_000).catch(() =>
+                this.runColab(["stop", "--all"], 30_000).catch(() => {})
+              );
+              const reason = `L4 实时费率 ${parsed.usageRatePerHr.toFixed(2)} CU/hr 偏高 (预计 ${l4Cu.toFixed(
+                2
+              )} CU > ${TIER_LABEL[t4Pick.tier]} ${t4Pick.estCu.toFixed(2)} CU)，已秒退并冷却 2 小时`;
+              this.setL4Cooldown(L4_PRICE_COOLDOWN_MS, reason);
+              targetEngine = t4Pick.tier;
+              fallbackReason = reason;
+            }
+          }
+        } catch (uErr: any) {
+          console.warn("[ColabDispatcher] L4 post-boot usage check failed (continuing):", uErr?.message ?? uErr);
+        }
+      }
+    }
+
+    // 3) Boot T4 if selected directly or after L4 fallback
+    if (TIER_GPU[targetEngine] === "T4") {
+      console.log(`[ColabDispatcher] Booting ephemeral Colab T4 session '${SESSION_NAME}' (engine=${targetEngine})...`);
+      await this.runColab(["new", "--gpu", "T4", "-s", SESSION_NAME], 180_000);
+      await new Promise((r) => setTimeout(r, 5_000));
+      try {
+        const usageOut = await this.runColab(["usage"], 20_000);
+        const parsed = this.parseUsageOutput(usageOut);
+        if (parsed.usageRatePerHr && parsed.usageRatePerHr > 0) {
+          this.recordRateSample("T4", parsed.usageRatePerHr);
+        }
+      } catch (uErr: any) {
+        console.warn("[ColabDispatcher] T4 post-boot usage check failed:", uErr?.message ?? uErr);
+      }
+    }
+
+    // 4) Upload rclone.conf ephemerally so Colab pulls Drive snapshots at Google internal speed (never drive.mount!)
     const rcloneConf = path.join(process.env.HOME || "/root", ".config", "rclone", "rclone.conf");
     if (fs.existsSync(rcloneConf)) {
       await this.runColab(["upload", "-s", SESSION_NAME, rcloneConf, "/tmp/rclone.conf"], 30_000).catch(() => {});
     }
 
-    console.log(`[ColabDispatcher] Bootstrapping CosyVoice 2 environment (mode=${desiredEngine})...`);
-    await this.runColab(
-      [
-        "exec",
-        "-s",
-        SESSION_NAME,
-        "--timeout",
-        "600",
-        "--env",
-        `COLAB_ENGINE_MODE=${desiredEngine}`,
-        "-f",
-        path.join(WORKER_DIR, "setup_env.py"),
-      ],
+    console.log(`[ColabDispatcher] Bootstrapping CosyVoice 2 environment (mode=${targetEngine})...`);
+    const setupOut = await this.runColabExecDetached(
+      path.join(WORKER_DIR, "setup_env.py"),
+      {
+        COLAB_ENGINE_MODE: targetEngine,
+        COLAB_BASE_CACHE: BASE_CACHE_REMOTE,
+        COLAB_VLLM_CACHE: VLLM_CACHE_REMOTE,
+      },
+      `setup_${Date.now()}`,
       660_000
     );
+
+    // Check if setup_env reported vLLM snapshot fallback
+    const modeMatch = setupOut.match(/\[ColabSetupMetric\]\s*(\{[^\n]+\})/);
+    if (modeMatch) {
+      try {
+        const meta = JSON.parse(modeMatch[1]);
+        if (meta.effectiveMode && ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"].includes(meta.effectiveMode)) {
+          if (meta.effectiveMode !== targetEngine) {
+            fallbackReason = fallbackReason
+              ? `${fallbackReason}; ${meta.fallbackReason || "vLLM 快照不可用已降级"}`
+              : meta.fallbackReason || "vLLM 快照不可用，已自动回落 T4 双进程";
+            targetEngine = meta.effectiveMode as EngineTier;
+          }
+        }
+      } catch {
+        // ignore parse failure
+      }
+    }
+
     await this.runColab(["restart-kernel", "-s", SESSION_NAME], 60_000);
 
     const localRef = path.join(this.booksDir, "voices", "sweet_girl_v1", "ref.wav");
@@ -259,9 +890,12 @@ export class ColabHeadlessDispatcher {
       await this.runColab(["upload", "-s", SESSION_NAME, localRef, "/content/ref_16k.wav"], 60_000);
     }
 
+    const bootSec = (Date.now() - bootT0) / 1000;
+    this.recordTierBootMin(targetEngine, bootSec);
+
     this.warmSessionActive = true;
-    this.warmSessionEngine = desiredEngine;
-    return desiredEngine;
+    this.warmSessionEngine = targetEngine;
+    return { engine: targetEngine, fallbackReason };
   }
 
   private async processPendingJobs(): Promise<void> {
@@ -293,40 +927,39 @@ export class ColabHeadlessDispatcher {
           if (!book) throw new Error(`未找到书籍 ${job.bookId}`);
           await this.cloudStorage.ensureBookLocal(book, this.store);
 
-          // Compute exact total character count for smart auto engine routing
+          // Compute exact character count & chunk count for dynamic CU routing
           let totalChars = 0;
+          const chapterTexts: string[] = [];
           for (let i = job.chapterStart; i <= job.chapterEnd; i++) {
             const ch = this.scanner.getLocalChapterContent(book, i);
-            if (ch?.content) totalChars += ch.content.length;
+            if (ch?.content) {
+              totalChars += ch.content.length;
+              chapterTexts.push(`${ch.title ?? ""}\n${ch.content}`);
+            }
           }
-          const pref = job.enginePreference ?? "auto";
-          let desiredEngine: EngineTier =
-            pref === "vllm"
-              ? "vllm"
-              : pref === "fast_1x"
-                ? "fast_1x"
-                : pref === "fast_2x"
-                  ? "fast_2x"
-                  : totalChars >= VLLM_CHAR_THRESHOLD
-                    ? "vllm"
-                    : totalChars >= FAST2X_CHAR_THRESHOLD
-                      ? "fast_2x"
-                      : "fast_1x";
+          const chunkCount = estimateChunkCount(chapterTexts);
+          const pref = normalizeEnginePreference(job.enginePreference);
+          const isAutoMode = pref === "auto";
+          const route = await this.chooseOptimalTier(pref, totalChars, chunkCount);
 
-          const resolvedEngine = await this.ensureWarmSession(desiredEngine);
-          const engineLabel =
-            resolvedEngine === "vllm"
-              ? "vLLM 长任务加速"
-              : resolvedEngine === "fast_2x"
-                ? "双进程并行"
-                : "单进程秒启";
+          console.log(
+            `[ColabDispatcher] Routing job ${job.jobId}: pref=${pref}, chars=${totalChars}, chunks=${chunkCount} -> ${route.tier} (estCU=${route.estCu.toFixed(
+              3
+            )})${route.fallbackReason ? ` [note: ${route.fallbackReason}]` : ""}`
+          );
+
+          const sessionRes = await this.ensureWarmSession(route.tier, totalChars, isAutoMode);
+          let resolvedEngine: EngineTier = sessionRes.engine;
+          const fallbackReason = sessionRes.fallbackReason || route.fallbackReason;
 
           this.audioJobs.updateFromHeartbeat(job.jobId, {
             status: "running",
             completedChapters: 0,
             resolvedEngine,
+            fallbackReason,
             estimatedChars: totalChars,
-            currentChapterTitle: `已就绪 (${engineLabel})...`,
+            estimatedCu: this.estimateCu(resolvedEngine, totalChars),
+            currentChapterTitle: `已就绪 (${TIER_LABEL[resolvedEngine]})...`,
           });
 
           let completed = 0;
@@ -384,34 +1017,54 @@ export class ColabHeadlessDispatcher {
                 "utf8"
               );
 
+              const chStartTs = Date.now();
               await this.runColab(["upload", "-s", SESSION_NAME, tmpIn, "/content/ch_in.json"], 60_000);
-              const execOut = await this.runColab(
-                [
-                  "exec",
-                  "-s",
-                  SESSION_NAME,
-                  "--timeout",
-                  "900",
-                  "--env",
-                  `COLAB_ENGINE_MODE=${resolvedEngine}`,
-                  "-f",
-                  path.join(WORKER_DIR, "synth_one_chapter.py"),
-                ],
+              const execOut = await this.runColabExecDetached(
+                path.join(WORKER_DIR, "synth_one_chapter.py"),
+                { COLAB_ENGINE_MODE: resolvedEngine },
+                `synth_${chIdx}`,
                 1800_000
               );
-              console.log(`[ColabDispatcher] ch[${chIdx}] (${resolvedEngine}) output:`, execOut.slice(-300));
+              console.log(`[ColabDispatcher] ch[${chIdx}] (${resolvedEngine}) output:`, execOut.slice(-360));
+
+              // Parse synthesis telemetry & runtime fallback (e.g. t4_vllm -> t4_2x)
+              let synthElapsedSec = (Date.now() - chStartTs) / 1000;
+              let effectiveTier: EngineTier = resolvedEngine;
+              let runtimeFallbackReason: string | undefined;
+              const metricMatch = execOut.match(/\[ColabSynthMetric\]\s*(\{[^\n]+\})/);
+              if (metricMatch) {
+                try {
+                  const m = JSON.parse(metricMatch[1]);
+                  if (typeof m.elapsedSec === "number" && m.elapsedSec > 0) synthElapsedSec = m.elapsedSec;
+                  if (m.engine && ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"].includes(m.engine)) {
+                    effectiveTier = m.engine as EngineTier;
+                    if (effectiveTier !== resolvedEngine) {
+                      runtimeFallbackReason = m.fallbackReason || `${resolvedEngine} 加载异常，已无感回落 ${effectiveTier}`;
+                      resolvedEngine = effectiveTier;
+                      this.warmSessionEngine = effectiveTier;
+                    }
+                  }
+                } catch {
+                  // ignore
+                }
+              }
 
               await this.runColab(["download", "-s", SESSION_NAME, "/content/ch_out.ogg", tmpOgg], 120_000);
               await this.runColab(["download", "-s", SESSION_NAME, "/content/ch_out.cues.json", tmpCues], 60_000);
 
               const cuesMeta = JSON.parse(fs.readFileSync(tmpCues, "utf8"));
+              const durationMs = typeof cuesMeta?.durationMs === "number" ? cuesMeta.durationMs : undefined;
+              if (durationMs && durationMs > 0) {
+                this.recordTierRtf(effectiveTier, synthElapsedSec, durationMs);
+              }
+
               await attachChapterAudio(this.store, this.scanner, this.cloudStorage, this.booksDir, {
                 bookId: book.id,
                 chapterIndex: chIdx,
                 chapterTitle: ch.title,
                 serverFilePath: tmpOgg,
                 mimeType: "audio/ogg",
-                durationMs: typeof cuesMeta?.durationMs === "number" ? cuesMeta.durationMs : undefined,
+                durationMs,
                 voiceLabel: job.voiceLabel,
                 cues: Array.isArray(cuesMeta?.cues) ? cuesMeta.cues : undefined,
               });
@@ -420,12 +1073,18 @@ export class ColabHeadlessDispatcher {
               this.audioJobs.updateFromHeartbeat(job.jobId, {
                 status: "running",
                 completedChapters: completed,
+                resolvedEngine,
+                fallbackReason: runtimeFallbackReason ?? fallbackReason,
                 currentChapterIndex: chIdx,
                 currentChapterTitle: ch.title,
               });
             } finally {
               for (const f of [tmpIn, tmpOgg, tmpCues]) {
-                try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch { /* ignore */ }
+                try {
+                  if (fs.existsSync(f)) fs.unlinkSync(f);
+                } catch {
+                  /* ignore */
+                }
               }
             }
           }
@@ -433,8 +1092,9 @@ export class ColabHeadlessDispatcher {
           this.audioJobs.updateFromHeartbeat(job.jobId, {
             status: "completed",
             completedChapters: completed,
+            resolvedEngine,
           });
-          console.log(`[ColabDispatcher] Job ${job.jobId} completed (${completed} chapters)!`);
+          console.log(`[ColabDispatcher] Job ${job.jobId} completed (${completed} chapters, engine=${resolvedEngine})!`);
         } catch (jobErr: any) {
           console.error(`[ColabDispatcher] Job ${job.jobId} failed:`, jobErr?.message ?? jobErr);
           this.audioJobs.updateFromHeartbeat(job.jobId, {
@@ -451,7 +1111,7 @@ export class ColabHeadlessDispatcher {
         this.warmSessionEngine = null;
         await this.runColab(["stop", "--all"], 45_000).catch(() => {});
       } else if (this.warmSessionActive) {
-        // Keep T4 warm for 3 minutes for 0s cold-start reuse, then auto-stop!
+        // Keep GPU warm for 3 minutes for 0s cold-start reuse, then auto-stop!
         this.scheduleIdleShutdown();
       }
     }

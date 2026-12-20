@@ -1074,7 +1074,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _audioJobs.value = listOf(newJob) + _audioJobs.value.filterNot { it.jobId == newJob.jobId }
                 }
                 _snackbarMessage.value = if (created.autoDispatched) {
-                    "VPS 已在后台自动开机拉起 Colab T4，可随时锁屏，压完自动关机同步"
+                    "VPS 已在后台按动态最优费率调度 Colab 显卡，可随时锁屏，压完自动关机同步"
                 } else if (created.uploadedToDrive) {
                     "已入队并推送至 Google Drive"
                 } else {

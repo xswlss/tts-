@@ -13,7 +13,7 @@ import { createAudiobookMcpServer } from "./mcpTools.js";
 import { pushBookText } from "./downloader.js";
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
 import { AudioJobManager } from "./audioJobs.js";
-import { ColabHeadlessDispatcher } from "./colabDispatcher.js";
+import { ColabHeadlessDispatcher, normalizeEnginePreference } from "./colabDispatcher.js";
 import { BookRecord, ClientDownloadTaskStatus, DeviceApprovalStatus } from "./types.js";
 
 const PORT = Number(process.env.PORT ?? 3456);
@@ -31,7 +31,7 @@ const store = new JsonStore(DATA_DIR);
 const scanner = new LocalLibraryScanner(BOOKS_DIR, CHAPTER_REGEX);
 const cloudStorage = new CloudStorageManager(BOOKS_DIR, GDRIVE_RCLONE_REMOTE, LOCAL_CACHE_MAX_MB);
 const audioJobs = new AudioJobManager(DATA_DIR, cloudStorage, process.env.COLAB_NOTEBOOK_URL ?? "");
-const colabDispatcher = new ColabHeadlessDispatcher(store, scanner, cloudStorage, audioJobs, BOOKS_DIR);
+const colabDispatcher = new ColabHeadlessDispatcher(store, scanner, cloudStorage, audioJobs, BOOKS_DIR, DATA_DIR);
 const appUpdate = new AppUpdateManager(GITHUB_UPDATE_REPO, GITHUB_TOKEN);
 scanner.scanDirectory(store);
 appUpdate.startBackgroundWatcher();
@@ -876,14 +876,9 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
     const defaultEnd = Math.min(maxIdx, chapterStart + 9);
     const chapterEnd = Math.min(maxIdx, Number(req.body?.chapterEnd ?? defaultEnd));
 
-    const enginePrefRaw = typeof req.body?.enginePreference === "string" ? req.body.enginePreference.trim() : "auto";
-    const enginePreference = (
-      enginePrefRaw === "fast_1x" || enginePrefRaw === "fast_2x" || enginePrefRaw === "vllm"
-        ? enginePrefRaw
-        : enginePrefRaw === "fast"
-          ? "fast_2x"
-          : "auto"
-    ) as "auto" | "fast_1x" | "fast_2x" | "vllm";
+    const enginePreference = normalizeEnginePreference(
+      typeof req.body?.enginePreference === "string" ? req.body.enginePreference : "auto"
+    );
 
     const result = await audioJobs.createJob({
       bookId: latestBook.id,
@@ -926,6 +921,9 @@ adminApp.post("/audio/jobs", async (req: Request, res: Response) => {
     const latestBook = store.getBook(bookId) ?? book;
     const chapterStart = Number(req.body?.chapterStart ?? 0);
     const chapterEnd = Number(req.body?.chapterEnd ?? chapterStart);
+    const enginePreference = normalizeEnginePreference(
+      typeof req.body?.enginePreference === "string" ? req.body.enginePreference : "auto"
+    );
     const result = await audioJobs.createJob({
       bookId: latestBook.id,
       bookTitle: latestBook.title,
@@ -933,6 +931,7 @@ adminApp.post("/audio/jobs", async (req: Request, res: Response) => {
       cloudChaptersJsonPath: latestBook.cloudChaptersJsonPath,
       chapterStart,
       chapterEnd,
+      enginePreference,
     });
     colabDispatcher.triggerQueueProcessing();
     res.json({ ok: true, autoDispatched: true, ...result });
