@@ -876,6 +876,9 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
     const defaultEnd = Math.min(maxIdx, chapterStart + 9);
     const chapterEnd = Math.min(maxIdx, Number(req.body?.chapterEnd ?? defaultEnd));
 
+    const enginePrefRaw = typeof req.body?.enginePreference === "string" ? req.body.enginePreference.trim() : "auto";
+    const enginePreference = (enginePrefRaw === "fast" || enginePrefRaw === "vllm" ? enginePrefRaw : "auto") as "auto" | "fast" | "vllm";
+
     const result = await audioJobs.createJob({
       bookId: latestBook.id,
       bookTitle: latestBook.title,
@@ -885,6 +888,7 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
       chapterEnd,
       voiceId: typeof req.body?.voiceId === "string" ? req.body.voiceId : undefined,
       voiceLabel: typeof req.body?.voiceLabel === "string" ? req.body.voiceLabel : undefined,
+      enginePreference,
     });
     // Automatically boot Colab T4 headlessly in background on VPS!
     colabDispatcher.triggerQueueProcessing();

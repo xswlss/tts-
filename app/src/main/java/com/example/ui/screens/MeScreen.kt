@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Headphones
@@ -69,6 +70,7 @@ import java.util.Locale
 @Composable
 fun MeScreen(
     viewModel: MainViewModel,
+    onOpenAudioStudio: () -> Unit = {},
     onOpenTtsSettings: () -> Unit,
     onOpenImportSettings: () -> Unit,
     onOpenAnalytics: (originBounds: Rect?) -> Unit = {},
@@ -252,6 +254,24 @@ fun MeScreen(
                             modifier = Modifier.testTag("dark_mode_switch")
                         )
                     }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+
+                    // Secondary Menu: Standalone Audio Synth Studio Dashboard
+                    SettingsNavigationRow(
+                        icon = Icons.Filled.AutoAwesome,
+                        title = "语音压制合成台",
+                        subtitle = if (prefs.isCloudApproved) {
+                            "Colab T4 算力仪表盘 · 实时进度 · 剩余点数与急停"
+                        } else {
+                            "需先在云端连接通过服务端审批后解锁"
+                        },
+                        onClick = onOpenAudioStudio,
+                        testTag = "me_open_audio_studio"
+                    )
 
                     HorizontalDivider(
                         modifier = Modifier.padding(horizontal = 16.dp),

@@ -71,6 +71,7 @@ import com.example.ui.components.ExpandableReadingAnalyticsOverlay
 import com.example.ui.components.FloatingAudioOrbOverlay
 import com.example.ui.components.rememberBookTransitionController
 import com.example.ui.screens.AudioPlayerScreen
+import com.example.ui.screens.AudioSynthStudioScreen
 import com.example.ui.screens.BookshelfScreen
 import com.example.ui.screens.McpConnectScreen
 import com.example.ui.screens.MeScreen
@@ -85,6 +86,7 @@ import com.example.ui.viewmodel.ReaderViewModel
 private const val ROUTE_HOME = "home"
 private const val ROUTE_PLAYER = "player"
 private const val ROUTE_TTS_SETTINGS = "settings/tts"
+private const val ROUTE_AUDIO_STUDIO = "studio/audio"
 private const val ROUTE_IMPORT_SETTINGS = "settings/import"
 
 private data class BottomTabItem(
@@ -309,6 +311,9 @@ private fun AiFreeAudioBookRoot(
                             )
                             2 -> MeScreen(
                                 viewModel = mainViewModel,
+                                onOpenAudioStudio = {
+                                    navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
+                                },
                                 onOpenTtsSettings = {
                                     navController.navigate(ROUTE_TTS_SETTINGS) { launchSingleTop = true }
                                 },
@@ -393,6 +398,16 @@ private fun AiFreeAudioBookRoot(
 
         composable(ROUTE_TTS_SETTINGS) {
             TtsSettingsScreen(
+                viewModel = mainViewModel,
+                onBack = { navController.popBackStack() },
+                onOpenAudioStudio = {
+                    navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
+                }
+            )
+        }
+
+        composable(ROUTE_AUDIO_STUDIO) {
+            AudioSynthStudioScreen(
                 viewModel = mainViewModel,
                 onBack = { navController.popBackStack() }
             )

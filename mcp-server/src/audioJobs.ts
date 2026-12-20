@@ -8,6 +8,7 @@ import { CloudStorageManager } from "./cloudStorage.js";
 const execFileAsync = promisify(execFile);
 
 export type AudioJobStatus = "pending" | "running" | "completed" | "failed" | "stalled";
+export type AudioEnginePreference = "auto" | "fast" | "vllm";
 
 export interface AudioSynthJob {
   jobId: string;
@@ -19,6 +20,9 @@ export interface AudioSynthJob {
   chapterEnd: number;
   voiceId: string;
   voiceLabel: string;
+  enginePreference?: AudioEnginePreference;
+  resolvedEngine?: "fast" | "vllm";
+  estimatedChars?: number;
   status: AudioJobStatus;
   totalChapters: number;
   completedChapters: number;
@@ -141,6 +145,7 @@ export class AudioJobManager {
     chapterEnd: number;
     voiceId?: string;
     voiceLabel?: string;
+    enginePreference?: AudioEnginePreference;
   }): Promise<{ job: AudioSynthJob; uploadedToDrive: boolean; colabNotebookUrl: string }> {
     const start = Math.max(0, Math.floor(input.chapterStart));
     const end = Math.max(start, Math.floor(input.chapterEnd));
@@ -157,6 +162,7 @@ export class AudioJobManager {
       chapterEnd: end,
       voiceId: (input.voiceId ?? "sweet_girl_v1").trim() || "sweet_girl_v1",
       voiceLabel: (input.voiceLabel ?? "甜美少女音(CosyVoice2)").trim() || "甜美少女音(CosyVoice2)",
+      enginePreference: input.enginePreference ?? "auto",
       status: "pending",
       totalChapters: end - start + 1,
       completedChapters: 0,
@@ -182,6 +188,8 @@ export class AudioJobManager {
       completedChapters?: number;
       currentChapterIndex?: number;
       currentChapterTitle?: string;
+      resolvedEngine?: "fast" | "vllm";
+      estimatedChars?: number;
       error?: string;
     }
   ): AudioSynthJob | null {
@@ -198,6 +206,12 @@ export class AudioJobManager {
     if (typeof patch.currentChapterTitle === "string") {
       job.currentChapterTitle = patch.currentChapterTitle;
     }
+    if (patch.resolvedEngine) {
+      job.resolvedEngine = patch.resolvedEngine;
+    }
+    if (typeof patch.estimatedChars === "number") {
+      job.estimatedChars = patch.estimatedChars;
+    }
     if (typeof patch.error === "string") {
       job.error = patch.error;
     }
@@ -205,6 +219,21 @@ export class AudioJobManager {
     job.updatedAt = now;
     this.save();
     return this.withStalledCheck(job);
+  }
+
+  cancelActiveJobs(reason = "用户已手动紧急断开并释放显卡"): number {
+    let count = 0;
+    const now = Date.now();
+    for (const job of Object.values(this.state.jobs)) {
+      if (job.status === "pending" || job.status === "running" || job.status === "stalled") {
+        job.status = "failed";
+        job.error = reason;
+        job.updatedAt = now;
+        count++;
+      }
+    }
+    if (count > 0) this.save();
+    return count;
   }
 
   /**

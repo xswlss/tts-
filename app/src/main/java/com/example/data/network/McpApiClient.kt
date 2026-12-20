@@ -41,6 +41,9 @@ data class AudioSynthJobDto(
     val chapterEnd: Int = 0,
     val voiceId: String = "sweet_girl_v1",
     val voiceLabel: String = "甜美少女音(CosyVoice2)",
+    val enginePreference: String? = "auto",
+    val resolvedEngine: String? = null,
+    val estimatedChars: Int? = null,
     val status: String = "pending",
     val totalChapters: Int = 0,
     val completedChapters: Int = 0,
@@ -74,6 +77,12 @@ data class ColabUsageStatusDto(
     val activeAssignments: Int = 0,
     val dispatcherBusy: Boolean = false,
     val activeJobId: String? = null,
+    val warmSessionActive: Boolean = false,
+    val idleShutdownAt: Long? = null,
+    val activeEngineMode: String? = null,
+    val vllmCharThreshold: Int = 4000,
+    val estimatedHoursFast: Double? = null,
+    val estimatedHoursVllm: Double? = null,
     val error: String? = null
 )
 
@@ -830,7 +839,8 @@ class McpApiClient {
         bookId: String,
         chapterStart: Int,
         chapterEnd: Int,
-        voiceLabel: String = "甜美少女音(CosyVoice2)"
+        voiceLabel: String = "甜美少女音(CosyVoice2)",
+        enginePreference: String = "auto"
     ): Result<CreateAudioJobResponse> = withContext(Dispatchers.IO) {
         if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
             return@withContext Result.failure(IllegalStateException("请先在「云端连接」绑定服务端"))
@@ -840,7 +850,8 @@ class McpApiClient {
                 "bookId" to bookId,
                 "chapterStart" to chapterStart,
                 "chapterEnd" to chapterEnd,
-                "voiceLabel" to voiceLabel
+                "voiceLabel" to voiceLabel,
+                "enginePreference" to enginePreference
             )
             val req = buildRequest(
                 baseUrl,

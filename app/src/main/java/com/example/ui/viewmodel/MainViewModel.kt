@@ -995,9 +995,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.mcpClient
                 .fetchAudioJobs(p.mcpServerUrl, p.deviceId, p.deviceToken, refreshFromDrive)
                 .onSuccess { resp ->
+                    val prevCompleted = _audioJobs.value.sumOf { it.completedChapters }
+                    val newCompleted = resp.jobs.sumOf { it.completedChapters }
                     _audioJobs.value = resp.jobs
                     if (resp.colabNotebookUrl.isNotBlank()) {
                         _colabNotebookUrl.value = resp.colabNotebookUrl
+                    }
+                    if (newCompleted > prevCompleted) {
+                        syncWithMcpServer(silent = true)
                     }
                 }
                 .onFailure { err ->
@@ -1046,6 +1051,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bookId: String,
         chapterStart: Int,
         chapterEnd: Int,
+        enginePreference: String = "auto",
         onResult: (Result<CreateAudioJobResponse>) -> Unit
     ) {
         viewModelScope.launch {
@@ -1057,7 +1063,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 deviceToken = p.deviceToken,
                 bookId = bookId,
                 chapterStart = chapterStart,
-                chapterEnd = chapterEnd
+                chapterEnd = chapterEnd,
+                enginePreference = enginePreference
             )
             res.onSuccess { created ->
                 if (created.colabNotebookUrl.isNotBlank()) {

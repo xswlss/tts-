@@ -66,7 +66,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.CustomTtsPresets
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
-import com.example.ui.components.ColabAudioStudioCard
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
 import kotlin.math.roundToInt
@@ -75,7 +74,8 @@ import kotlin.math.roundToInt
 @Composable
 fun TtsSettingsScreen(
     viewModel: MainViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenAudioStudio: () -> Unit = {}
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val isTestingCustomTts by viewModel.isTestingCustomTts.collectAsStateWithLifecycle()
@@ -306,9 +306,47 @@ fun TtsSettingsScreen(
                 }
             }
 
-            // 1.5 Colab Cloud Audio Studio Card (In-App Custom Tabs Launcher + Anti-CU-Burn Heartbeat Monitor)
+            // 1.5 Entry Card to Standalone Audio Synth Studio Dashboard
             item {
-                ColabAudioStudioCard(viewModel = viewModel)
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenAudioStudio() }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "打开独立「语音压制合成台」仪表盘",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TomatoRed
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = if (prefs.isCloudApproved) {
+                                    "查看剩余点数、预估可压时长、自动 vLLM 路由与紧急断连"
+                                } else {
+                                    "需先在「云端连接」通过服务端审批后使用"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(onClick = onOpenAudioStudio) {
+                            Text("进入合成台")
+                        }
+                    }
+                }
             }
 
             // 2. Real-time TTS Engine Selection Card
