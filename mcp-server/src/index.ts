@@ -877,7 +877,13 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
     const chapterEnd = Math.min(maxIdx, Number(req.body?.chapterEnd ?? defaultEnd));
 
     const enginePrefRaw = typeof req.body?.enginePreference === "string" ? req.body.enginePreference.trim() : "auto";
-    const enginePreference = (enginePrefRaw === "fast" || enginePrefRaw === "vllm" ? enginePrefRaw : "auto") as "auto" | "fast" | "vllm";
+    const enginePreference = (
+      enginePrefRaw === "fast_1x" || enginePrefRaw === "fast_2x" || enginePrefRaw === "vllm"
+        ? enginePrefRaw
+        : enginePrefRaw === "fast"
+          ? "fast_2x"
+          : "auto"
+    ) as "auto" | "fast_1x" | "fast_2x" | "vllm";
 
     const result = await audioJobs.createJob({
       bookId: latestBook.id,

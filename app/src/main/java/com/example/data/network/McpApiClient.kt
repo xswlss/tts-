@@ -80,7 +80,8 @@ data class ColabUsageStatusDto(
     val warmSessionActive: Boolean = false,
     val idleShutdownAt: Long? = null,
     val activeEngineMode: String? = null,
-    val vllmCharThreshold: Int = 4000,
+    val fast2xCharThreshold: Int = 800,
+    val vllmCharThreshold: Int = 8000,
     val estimatedHoursFast: Double? = null,
     val estimatedHoursVllm: Double? = null,
     val error: String? = null

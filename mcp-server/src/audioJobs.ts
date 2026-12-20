@@ -8,7 +8,8 @@ import { CloudStorageManager } from "./cloudStorage.js";
 const execFileAsync = promisify(execFile);
 
 export type AudioJobStatus = "pending" | "running" | "completed" | "failed" | "stalled";
-export type AudioEnginePreference = "auto" | "fast" | "vllm";
+export type AudioEnginePreference = "auto" | "fast_1x" | "fast_2x" | "vllm";
+export type ResolvedAudioEngine = "fast_1x" | "fast_2x" | "vllm";
 
 export interface AudioSynthJob {
   jobId: string;
@@ -21,7 +22,7 @@ export interface AudioSynthJob {
   voiceId: string;
   voiceLabel: string;
   enginePreference?: AudioEnginePreference;
-  resolvedEngine?: "fast" | "vllm";
+  resolvedEngine?: ResolvedAudioEngine;
   estimatedChars?: number;
   status: AudioJobStatus;
   totalChapters: number;
@@ -188,7 +189,7 @@ export class AudioJobManager {
       completedChapters?: number;
       currentChapterIndex?: number;
       currentChapterTitle?: string;
-      resolvedEngine?: "fast" | "vllm";
+      resolvedEngine?: ResolvedAudioEngine;
       estimatedChars?: number;
       error?: string;
     }

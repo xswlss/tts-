@@ -324,9 +324,10 @@ fun AudioSynthStudioScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 listOf(
-                                    "auto" to "自动路由（推荐）",
-                                    "fast" to "轻量秒启",
-                                    "vllm" to "vLLM 长任务加速"
+                                    "auto" to "自动三档（推荐）",
+                                    "fast_1x" to "单进程极速",
+                                    "fast_2x" to "双进程并行",
+                                    "vllm" to "vLLM 加速"
                                 ).forEach { (key, label) ->
                                     FilterChip(
                                         selected = enginePreference == key,
@@ -347,9 +348,10 @@ fun AudioSynthStudioScreen(
                             ) {
                                 Text(
                                     text = when (enginePreference) {
-                                        "auto" -> "自动规则：总字数 < 4,000 字用轻量秒启；≥ 4,000 字自动切 vLLM 加速（不兼容时无感回落）。压完保留 3 分钟热机复用，超时自动关机。"
-                                        "fast" -> "轻量秒启：跳过 vLLM 预热，约 35 秒内快速开压，适合 1–2 短章试听。"
-                                        else -> "vLLM 加速：适合大批量长章节压制，吞吐更高更省 CU（若环境不支持自动回落轻量模式）。"
+                                        "auto" -> "三档自动规则：< 800 字走单进程极速；800–8,000 字走双进程并行（1.22×实时）；≥ 8,000 字走 vLLM 加速（不兼容自动降级双进程）。高档热机 3 分钟内向下兼容复用。"
+                                        "fast_1x" -> "单进程极速：仅加载 1 份模型，启动最快，适合序言/极短试听。"
+                                        "fast_2x" -> "双进程并行：T4 双子进程并发压制，吞吐提升 ~65%，适合 1–2 章日常追更。"
+                                        else -> "vLLM 长任务加速：适合 ≥ 3 章大批量屯粮，效率最高最省 CU（不兼容自动降级双进程）。"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -462,7 +464,7 @@ private fun DashboardTelemetryHeroCard(
     val idleRemainSec = ((status?.idleShutdownAt ?: 0L) - nowMs).coerceAtLeast(0L) / 1000L
     val canEmergencyStop = activeGpus > 0 || isBusy || hasActiveJob || isWarm
 
-    val estFastHours = status?.estimatedHoursFast ?: balance?.let { it / 1.78 }
+    val estFastHours = status?.estimatedHoursFast ?: balance?.let { it / 1.08 }
     val estVllmHours = status?.estimatedHoursVllm ?: balance?.let { it / 0.55 }
 
     Box(
@@ -517,7 +519,12 @@ private fun DashboardTelemetryHeroCard(
                         color = MewcpBellGold.copy(alpha = 0.22f)
                     ) {
                         Text(
-                            text = if (mode == "vllm") "vLLM" else "轻量秒启",
+                            text = when (mode) {
+                                "vllm" -> "vLLM 加速"
+                                "fast_2x" -> "双进程并行"
+                                "fast_1x" -> "单进程极速"
+                                else -> mode
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MewcpBellGold,
                             fontWeight = FontWeight.Bold,
@@ -577,7 +584,7 @@ private fun DashboardTelemetryHeroCard(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Timer, contentDescription = null, tint = EmeraldOnline, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("轻量模式可压", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.75f))
+                            Text("双进程模式可压", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.75f))
                         }
                         Text(
                             text = estFastHours?.let { String.format(Locale.US, "≈ %.1f 小时", it) } ?: "--",
@@ -726,8 +733,9 @@ private fun StudioJobCard(
                 Column(modifier = Modifier.weight(1f)) {
                     val engineBadge = when (job.resolvedEngine) {
                         "vllm" -> "vLLM 加速"
-                        "fast" -> "轻量秒启"
-                        else -> "自动路由"
+                        "fast_2x" -> "双进程并行"
+                        "fast_1x", "fast" -> "单进程极速"
+                        else -> "自动三档"
                     }
                     val charsStr = job.estimatedChars?.let { " · ${it} 字" } ?: ""
                     Text(

@@ -15,13 +15,18 @@ const COLAB_BIN = process.env.COLAB_CLI_BIN || "/usr/local/bin/colab";
 const WORKER_DIR = "/opt/ai-audiobook/colab-worker";
 const MAX_JOB_MS = Number(process.env.COLAB_MAX_JOB_MINUTES ?? 60) * 60 * 1000;
 const IDLE_SHUTDOWN_MS = Math.max(30, Number(process.env.COLAB_IDLE_SHUTDOWN_SECONDS ?? 180)) * 1000;
-const VLLM_CHAR_THRESHOLD = Math.max(1000, Number(process.env.COLAB_VLLM_CHAR_THRESHOLD ?? 4000));
+const FAST2X_CHAR_THRESHOLD = Math.max(300, Number(process.env.COLAB_FAST2X_CHAR_THRESHOLD ?? 800));
+const VLLM_CHAR_THRESHOLD = Math.max(2000, Number(process.env.COLAB_VLLM_CHAR_THRESHOLD ?? 8000));
 
 // Empirically measured on Colab T4 (1.32 CU/hr):
-// - Fast eager mode: ~1.78 CU per hour of synthesized audio (RTF ~1.35)
-// - vLLM accelerated mode: ~0.55 CU per hour of synthesized audio (RTF ~0.40)
-const CU_PER_AUDIO_HOUR_FAST = 1.78;
+// - fast_1x (single worker): ~1.78 CU/hr audio (RTF ~1.35)
+// - fast_2x (dual-process parallel): ~1.08 CU/hr audio (RTF ~0.82)
+// - vllm (long-batch accelerated): ~0.55 CU/hr audio (RTF ~0.40)
+const CU_PER_AUDIO_HOUR_FAST = 1.08;
 const CU_PER_AUDIO_HOUR_VLLM = 0.55;
+
+type EngineTier = "fast_1x" | "fast_2x" | "vllm";
+const TIER_RANK: Record<EngineTier, number> = { fast_1x: 1, fast_2x: 2, vllm: 3 };
 
 export interface ColabUsageStatus {
   available: boolean;
@@ -32,7 +37,8 @@ export interface ColabUsageStatus {
   activeJobId: string | null;
   warmSessionActive: boolean;
   idleShutdownAt: number | null;
-  activeEngineMode: "fast" | "vllm" | null;
+  activeEngineMode: EngineTier | null;
+  fast2xCharThreshold: number;
   vllmCharThreshold: number;
   estimatedHoursFast: number | null;
   estimatedHoursVllm: number | null;
@@ -52,7 +58,7 @@ export class ColabHeadlessDispatcher {
 
   // Hot-reuse state (keeps T4 warm for IDLE_SHUTDOWN_MS after a batch completes)
   private warmSessionActive = false;
-  private warmSessionEngine: "fast" | "vllm" | null = null;
+  private warmSessionEngine: EngineTier | null = null;
   private idleShutdownAt: number | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
 
@@ -130,6 +136,7 @@ export class ColabHeadlessDispatcher {
         warmSessionActive: this.warmSessionActive,
         idleShutdownAt: this.idleShutdownAt,
         activeEngineMode: this.warmSessionEngine,
+        fast2xCharThreshold: FAST2X_CHAR_THRESHOLD,
         vllmCharThreshold: VLLM_CHAR_THRESHOLD,
         estimatedHoursFast:
           balanceUnits !== null ? Number((balanceUnits / CU_PER_AUDIO_HOUR_FAST).toFixed(1)) : null,
@@ -148,6 +155,7 @@ export class ColabHeadlessDispatcher {
         warmSessionActive: this.warmSessionActive,
         idleShutdownAt: this.idleShutdownAt,
         activeEngineMode: this.warmSessionEngine,
+        fast2xCharThreshold: FAST2X_CHAR_THRESHOLD,
         vllmCharThreshold: VLLM_CHAR_THRESHOLD,
         estimatedHoursFast: null,
         estimatedHoursVllm: null,
@@ -199,24 +207,35 @@ export class ColabHeadlessDispatcher {
     });
   }
 
-  private async ensureWarmSession(desiredEngine: "fast" | "vllm"): Promise<void> {
-    if (this.warmSessionActive && this.warmSessionEngine === desiredEngine) {
+  private async ensureWarmSession(desiredEngine: EngineTier): Promise<EngineTier> {
+    // Hot-reuse rule: if warm session rank >= desiredEngine rank, reuse with 0s cold boot!
+    if (
+      this.warmSessionActive &&
+      this.warmSessionEngine &&
+      TIER_RANK[this.warmSessionEngine] >= TIER_RANK[desiredEngine]
+    ) {
       try {
-        // Quick liveness check on existing hot session
         await this.runColab(["ls", "-s", SESSION_NAME], 20_000);
-        console.log(`[ColabDispatcher] Reusing warm Colab T4 session (${desiredEngine}) — 0s cold boot!`);
-        return;
+        console.log(
+          `[ColabDispatcher] Reusing warm Colab T4 session (${this.warmSessionEngine} >= ${desiredEngine}) — 0s cold boot!`
+        );
+        return this.warmSessionEngine;
       } catch {
-        console.log("[ColabDispatcher] Warm session no longer reachable, reprovisioning...");
+        console.log("[ColabDispatcher] Warm session unreachable, reprovisioning...");
         this.warmSessionActive = false;
         this.warmSessionEngine = null;
       }
     }
 
-    // Stop any previous session before booting fresh
     await this.runColab(["stop", "--all"], 30_000).catch(() => {});
     console.log(`[ColabDispatcher] Booting ephemeral Colab T4 session '${SESSION_NAME}' (engine=${desiredEngine})...`);
     await this.runColab(["new", "--gpu", "T4", "-s", SESSION_NAME], 180_000);
+
+    // Upload rclone.conf ephemerally so Colab can pull/save 5 TB Google Drive snapshot bundles at 300 MB/s
+    const rcloneConf = path.join(process.env.HOME || "/root", ".config", "rclone", "rclone.conf");
+    if (fs.existsSync(rcloneConf)) {
+      await this.runColab(["upload", "-s", SESSION_NAME, rcloneConf, "/tmp/rclone.conf"], 30_000).catch(() => {});
+    }
 
     console.log(`[ColabDispatcher] Bootstrapping CosyVoice 2 environment (mode=${desiredEngine})...`);
     await this.runColab(
@@ -242,6 +261,7 @@ export class ColabHeadlessDispatcher {
 
     this.warmSessionActive = true;
     this.warmSessionEngine = desiredEngine;
+    return desiredEngine;
   }
 
   private async processPendingJobs(): Promise<void> {
@@ -280,24 +300,34 @@ export class ColabHeadlessDispatcher {
             if (ch?.content) totalChars += ch.content.length;
           }
           const pref = job.enginePreference ?? "auto";
-          const resolvedEngine: "fast" | "vllm" =
+          let desiredEngine: EngineTier =
             pref === "vllm"
               ? "vllm"
-              : pref === "fast"
-                ? "fast"
-                : totalChars >= VLLM_CHAR_THRESHOLD
-                  ? "vllm"
-                  : "fast";
+              : pref === "fast_1x"
+                ? "fast_1x"
+                : pref === "fast_2x"
+                  ? "fast_2x"
+                  : totalChars >= VLLM_CHAR_THRESHOLD
+                    ? "vllm"
+                    : totalChars >= FAST2X_CHAR_THRESHOLD
+                      ? "fast_2x"
+                      : "fast_1x";
+
+          const resolvedEngine = await this.ensureWarmSession(desiredEngine);
+          const engineLabel =
+            resolvedEngine === "vllm"
+              ? "vLLM 长任务加速"
+              : resolvedEngine === "fast_2x"
+                ? "双进程并行"
+                : "单进程秒启";
 
           this.audioJobs.updateFromHeartbeat(job.jobId, {
             status: "running",
             completedChapters: 0,
             resolvedEngine,
             estimatedChars: totalChars,
-            currentChapterTitle: `准备 T4 (${resolvedEngine === "vllm" ? "vLLM 加速" : "轻量秒启"})...`,
+            currentChapterTitle: `已就绪 (${engineLabel})...`,
           });
-
-          await this.ensureWarmSession(resolvedEngine);
 
           let completed = 0;
           for (let chIdx = job.chapterStart; chIdx <= job.chapterEnd; chIdx++) {
