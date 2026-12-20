@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +51,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -59,13 +62,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import androidx.navigation.navArgument
+import com.example.data.local.BookEntity
+import com.example.ui.components.BookTransitionOverlay
 import com.example.ui.components.ExpandableReadingAnalyticsOverlay
 import com.example.ui.components.FloatingAudioOrbOverlay
+import com.example.ui.components.rememberBookTransitionController
 import com.example.ui.screens.AudioPlayerScreen
 import com.example.ui.screens.BookshelfScreen
 import com.example.ui.screens.McpConnectScreen
@@ -77,12 +81,9 @@ import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.ReaderViewModel
-import java.net.URLDecoder
-import java.net.URLEncoder
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_PLAYER = "player"
-private const val ROUTE_READER = "reader/{bookId}?chapter={chapter}&para={para}"
 private const val ROUTE_TTS_SETTINGS = "settings/tts"
 private const val ROUTE_IMPORT_SETTINGS = "settings/import"
 
@@ -135,6 +136,12 @@ private fun AiFreeAudioBookRoot(
     var analyticsOriginBounds by remember { mutableStateOf<Rect?>(null) }
     var analyticsInitialBookId by remember { mutableStateOf<String?>(null) }
 
+    // 3D Hardcover Flip Shared-Element Transition state (keeps Bookshelf mounted & stationary underneath)
+    val bookTransitionController = rememberBookTransitionController()
+    val coverBoundsRegistry = remember { mutableMapOf<String, Rect>() }
+    var rootBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
+    val readerViewModel: ReaderViewModel = viewModel()
+
     // Auto-sync & live SSE stream while app is in foreground
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -183,9 +190,21 @@ private fun AiFreeAudioBookRoot(
         }
     }
 
-    fun openReaderRoute(bookId: String, chapter: Int = -1, para: Int = -1) {
-        val encoded = URLEncoder.encode(bookId, "UTF-8")
-        navController.navigate("reader/$encoded?chapter=$chapter&para=$para")
+    fun openBookWith3DTransition(
+        book: BookEntity,
+        originBoundsInRoot: Rect? = null,
+        chapter: Int? = null,
+        para: Int? = null,
+        showCoverBadges: Boolean = true
+    ) {
+        val resolvedOrigin = originBoundsInRoot ?: coverBoundsRegistry[book.id]
+        bookTransitionController.openBook(
+            book = book,
+            originBoundsInRoot = resolvedOrigin,
+            overrideChapter = chapter,
+            overrideParagraph = para,
+            showCoverBadges = showCoverBadges
+        )
     }
 
     LaunchedEffect(openPlayerOnLaunch) {
@@ -204,7 +223,7 @@ private fun AiFreeAudioBookRoot(
     val tabs = remember {
         listOf(
             BottomTabItem("书架", Icons.Filled.LibraryBooks, Icons.Outlined.LibraryBooks, "tab_bookshelf"),
-            BottomTabItem("MCP 互联", Icons.Filled.Hub, Icons.Outlined.Hub, "tab_mcp"),
+            BottomTabItem("MewCP", Icons.Filled.Hub, Icons.Outlined.Hub, "tab_mcp"),
             BottomTabItem("我的", Icons.Filled.Person, Icons.Outlined.Person, "tab_me")
         )
     }
@@ -215,7 +234,14 @@ private fun AiFreeAudioBookRoot(
         modifier = Modifier.fillMaxSize()
     ) {
         composable(ROUTE_HOME) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { coords ->
+                        rootBoundsInRoot = coords.boundsInRoot()
+                    }
+            ) {
+                // Layer 1: Stationary Bookshelf & Main Tab Shell (never scaled or translated during transition)
                 Scaffold(
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     bottomBar = {
@@ -256,9 +282,25 @@ private fun AiFreeAudioBookRoot(
                         when (selectedTab) {
                             0 -> BookshelfScreen(
                                 viewModel = mainViewModel,
-                                onOpenReader = { bookId -> openReaderRoute(bookId) },
+                                onOpenReader = { book, originBounds, showBadges ->
+                                    openBookWith3DTransition(
+                                        book = book,
+                                        originBoundsInRoot = originBounds,
+                                        showCoverBadges = showBadges
+                                    )
+                                },
                                 onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
                                 onNavigateToMcp = { selectedTab = 1 },
+                                hiddenBookId = bookTransitionController.hiddenShelfBookId,
+                                isTransitionBusy = bookTransitionController.isAnimating,
+                                onReportCoverBounds = { id, rect ->
+                                    coverBoundsRegistry[id] = rect
+                                },
+                                onClearCoverBounds = { id, lastBounds ->
+                                    if (lastBounds != null && coverBoundsRegistry[id] == lastBounds) {
+                                        coverBoundsRegistry.remove(id)
+                                    }
+                                },
                                 bottomContentPadding = extraBottom
                             )
                             1 -> McpConnectScreen(
@@ -305,33 +347,27 @@ private fun AiFreeAudioBookRoot(
                     initialBookId = analyticsInitialBookId,
                     onDismiss = { showAnalyticsOverlay = false }
                 )
-            }
-        }
 
-        composable(
-            route = ROUTE_READER,
-            arguments = listOf(
-                navArgument("bookId") { type = NavType.StringType },
-                navArgument("chapter") { type = NavType.IntType; defaultValue = -1 },
-                navArgument("para") { type = NavType.IntType; defaultValue = -1 }
-            )
-        ) { backStackEntry ->
-            val rawId = backStackEntry.arguments?.getString("bookId").orEmpty()
-            val bookId = URLDecoder.decode(rawId, "UTF-8")
-            val ch = backStackEntry.arguments?.getInt("chapter")?.takeIf { it >= 0 }
-            val para = backStackEntry.arguments?.getInt("para")?.takeIf { it >= 0 }
-            val readerViewModel: ReaderViewModel = viewModel()
-
-            ReaderScreen(
-                bookId = bookId,
-                initialChapter = ch,
-                initialParagraph = para,
-                viewModel = readerViewModel,
-                onBack = { navController.popBackStack() },
-                onStartListening = { id, chapterIdx, paraIdx ->
-                    requestListenWithNotificationPermission(id, chapterIdx, paraIdx)
+                // Layers 2, 3 & 4: Dim Scrim + Flat 2D Reader + Rigid 3D Hardcover Flip Cover
+                BookTransitionOverlay(
+                    controller = bookTransitionController,
+                    rootBoundsInRoot = rootBoundsInRoot,
+                    latestBoundsProvider = { id -> coverBoundsRegistry[id] }
+                ) { request, onRequestClose ->
+                    key(request.sessionToken) {
+                        ReaderScreen(
+                            bookId = request.book.id,
+                            initialChapter = request.overrideChapter,
+                            initialParagraph = request.overrideParagraph,
+                            viewModel = readerViewModel,
+                            onBack = onRequestClose,
+                            onStartListening = { id, chapterIdx, paraIdx ->
+                                requestListenWithNotificationPermission(id, chapterIdx, paraIdx)
+                            }
+                        )
+                    }
                 }
-            )
+            }
         }
 
         composable(ROUTE_PLAYER) {
@@ -339,7 +375,18 @@ private fun AiFreeAudioBookRoot(
                 controller = mainViewModel.playbackController,
                 onCollapse = { navController.popBackStack() },
                 onViewOriginalText = { id, chIdx, paraIdx ->
-                    openReaderRoute(id, chIdx, paraIdx)
+                    val targetBook = allBooks.firstOrNull { it.id == id }
+                    selectedTab = 0
+                    navController.popBackStack(ROUTE_HOME, inclusive = false)
+                    if (targetBook != null) {
+                        openBookWith3DTransition(
+                            book = targetBook,
+                            originBoundsInRoot = coverBoundsRegistry[id],
+                            chapter = chIdx,
+                            para = paraIdx,
+                            showCoverBadges = mainViewModel.prefs.value.bookshelfGridMode
+                        )
+                    }
                 }
             )
         }
@@ -363,7 +410,7 @@ private fun AiFreeAudioBookRoot(
         val rel = updateState.availableRelease!!
         AlertDialog(
             onDismissRequest = { mainViewModel.dismissUpdateDialog() },
-            title = { Text("发现新版本 ${rel.tagName}") },
+            title = { Text("发现新版本 ${rel.tagName} 喵~") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
@@ -403,12 +450,12 @@ private fun AiFreeAudioBookRoot(
                     onClick = { mainViewModel.openUpdateReleasePage() },
                     colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
                 ) {
-                    Text("前往查看更新")
+                    Text("去看看新版本")
                 }
             },
             dismissButton = {
                 TextButton(onClick = { mainViewModel.dismissUpdateDialog() }) {
-                    Text("稍后再说")
+                    Text("稍后再说喵")
                 }
             }
         )

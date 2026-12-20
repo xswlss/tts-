@@ -614,7 +614,7 @@ private fun TomatoCoverCenterStage(
                     .background(accentColor.copy(alpha = 0.16f))
             )
             BookCoverCard(
-                title = state.bookTitle.ifBlank { "AI 自由听书" },
+                title = state.bookTitle.ifBlank { "喵CP阅读" },
                 author = state.bookAuthor,
                 coverUrl = state.coverUrl,
                 colorSeed = state.coverColorSeed,

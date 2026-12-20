@@ -156,13 +156,13 @@ fun MeScreen(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "听读数据档案",
+                                text = "喵CP听读档案",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "本地书架与听读记录均保存在本机，私密安心",
+                                text = "书架与听读记录乖乖存在本机，私密又安心喵~",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.88f)
                             )
@@ -296,7 +296,7 @@ fun MeScreen(
                     SettingsNavigationRow(
                         icon = Icons.AutoMirrored.Filled.MenuBook,
                         title = "使用手册与试听范本",
-                        subtitle = "将《快速上手手册》重新放回书架，随时体验功能",
+                        subtitle = "把《喵CP阅读 · 快速上手手册》放回书架，随时体验喵~",
                         onClick = { viewModel.restoreDefaultGuideBook() },
                         testTag = "me_restore_guide_book"
                     )

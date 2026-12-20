@@ -484,20 +484,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val p = repository.preferences.preferencesFlow.first()
             if (!p.isCloudApproved) {
-                _snackbarMessage.value = "当前仅可使用本地功能，请先在「MCP 互联」完成服务器审批"
+                _snackbarMessage.value = "当前为本地模式，先去「MewCP」完成书阁审批喵~"
                 return@launch
             }
             val book = repository.getBookById(bookId) ?: return@launch
-            _backgroundStatus.value = "正在从云端离线下载《${book.title}》全文…"
+            _backgroundStatus.value = "正在从 MewCP 书阁缓存《${book.title}》全文喵…"
             val res = repository.downloadFullBookOffline(bookId) { cached, total ->
                 _backgroundStatus.value = "正在离线缓存《${book.title}》：$cached / $total 章"
             }
             _backgroundStatus.value = null
             res.onSuccess { count ->
-                _snackbarMessage.value = "《${book.title}》整本离线缓存完成（共 $count 章）"
+                _snackbarMessage.value = "《${book.title}》整本离线缓存完成啦（共 $count 章）喵~"
                 refreshCacheSize()
             }.onFailure { err ->
-                _snackbarMessage.value = "离线下载失败：${err.message}"
+                _snackbarMessage.value = "离线下载失败了喵：${err.message}"
             }
         }
     }
@@ -507,14 +507,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val p = repository.preferences.preferencesFlow.first()
             if (!p.isCloudApproved) {
                 _snackbarMessage.value = if (p.deviceApprovalStatus == "pending") {
-                    "等待服务器管理员同意（核对码 ${p.pairingCode}），当前仅可使用本地功能"
+                    "等待管理员放行（核对码 ${p.pairingCode}），审批前先用本地功能喵~"
                 } else {
-                    "当前处于仅本地模式，请先前往「MCP 互联」申请接入云端书库"
+                    "当前处于仅本地模式，去「MewCP」连上书阁喵~"
                 }
                 return@launch
             }
             syncWithMcp()
         }
+    }
+
+    /**
+     * Suspend server-sync entry point for the bookshelf push-down pull-to-refresh layout.
+     * Reuses the exact same MCP sync pipeline, mutex lock, and state updates, returning a
+     * concise non-blocking feedback message to display once the refresh slot collapses.
+     */
+    suspend fun syncBookshelfForPullRefresh(): String {
+        val p = repository.preferences.preferencesFlow.first()
+        if (!p.isCloudApproved) {
+            return if (p.deviceApprovalStatus == "pending") {
+                "云端审批中（核对码 ${p.pairingCode}）喵"
+            } else {
+                "当前为本地模式，去「MewCP」连上书阁喵~"
+            }
+        }
+        val result = performMcpSyncInternal()
+        return result.fold(
+            onSuccess = { outcome ->
+                when {
+                    outcome.addedTitles.isNotEmpty() -> "书架已同步，新捉到 ${outcome.addedTitles.size} 本喵~"
+                    outcome.removedCount > 0 || outcome.pendingTasks.isNotEmpty() -> "书架已同步喵~"
+                    else -> "书架已是最新啦喵~"
+                }
+            },
+            onFailure = { "同步失败了喵，请检查网络" }
+        )
     }
 
     // ==================== Device Approval Actions ====================
@@ -673,36 +700,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncWithMcp() {
         viewModelScope.launch {
-            _mcpState.update { it.copy(isSyncing = true, statusMessage = null, isError = false) }
+            performMcpSyncInternal()
+        }
+    }
+
+    private suspend fun performMcpSyncInternal(): Result<com.example.data.repository.SyncOutcome> {
+        _mcpState.update { it.copy(isSyncing = true, statusMessage = null, isError = false) }
+        return try {
             syncMutex.withLock {
-                repository.syncWithMcp()
-                    .onSuccess { outcome ->
-                        _mcpState.update {
-                            it.copy(
-                                isSyncing = false,
-                                statusMessage = "同步成功：云端书架共 ${outcome.response.syncedBooks} 本，待下载任务 ${outcome.pendingTasks.size} 个",
-                                isError = false
-                            )
-                        }
-                        val p = repository.preferences.preferencesFlow.first()
-                        if (isForeground && p.isCloudApproved && !_mcpState.value.isLiveConnected) {
-                            startRealtimeListener(p.mcpServerUrl, p.deviceId, p.deviceToken)
-                        }
-                        refreshDownloadTasks()
-                        if (outcome.pendingTasks.isNotEmpty()) {
-                            enqueueClientFallbackDownloads(outcome.pendingTasks)
-                        }
+                val res = repository.syncWithMcp()
+                res.onSuccess { outcome ->
+                    _mcpState.update {
+                        it.copy(
+                            isSyncing = false,
+                            statusMessage = "同步成功：云端书架共 ${outcome.response.syncedBooks} 本，待下载任务 ${outcome.pendingTasks.size} 个",
+                            isError = false
+                        )
                     }
-                    .onFailure { err ->
-                        _mcpState.update {
-                            it.copy(
-                                isSyncing = false,
-                                statusMessage = err.message ?: "同步失败",
-                                isError = true
-                            )
-                        }
+                    val p = repository.preferences.preferencesFlow.first()
+                    if (isForeground && p.isCloudApproved && !_mcpState.value.isLiveConnected) {
+                        startRealtimeListener(p.mcpServerUrl, p.deviceId, p.deviceToken)
                     }
+                    refreshDownloadTasks()
+                    if (outcome.pendingTasks.isNotEmpty()) {
+                        enqueueClientFallbackDownloads(outcome.pendingTasks)
+                    }
+                }.onFailure { err ->
+                    _mcpState.update {
+                        it.copy(
+                            isSyncing = false,
+                            statusMessage = err.message ?: "同步失败",
+                            isError = true
+                        )
+                    }
+                }
+                res
             }
+        } catch (t: Throwable) {
+            _mcpState.update {
+                it.copy(
+                    isSyncing = false,
+                    statusMessage = t.message ?: "同步失败",
+                    isError = true
+                )
+            }
+            throw t
         }
     }
 
@@ -887,7 +929,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.clearLocalCaches()
             _cacheSizeBytes.value = repository.calculateCacheSizeBytes()
-            _snackbarMessage.value = "在线章节缓存与音频缓存已清理"
+            _snackbarMessage.value = "缓存都清理干净啦喵~"
         }
     }
 
@@ -898,7 +940,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun restoreDefaultGuideBook() {
         viewModelScope.launch {
             repository.restoreDefaultGuideBook()
-            _snackbarMessage.value = "已将《AI 自由听书 · 快速上手手册》放回书架"
+            _snackbarMessage.value = "已把《喵CP阅读 · 快速上手手册》放回书架喵~"
         }
     }
 
@@ -919,7 +961,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     if (manual && !hasNewer) {
-                        _snackbarMessage.value = "当前已是最新版本 (v${BuildConfig.VERSION_NAME})"
+                        _snackbarMessage.value = "已经是最新版本啦 (v${BuildConfig.VERSION_NAME}) 喵~"
                     }
                 }
                 .onFailure { err ->

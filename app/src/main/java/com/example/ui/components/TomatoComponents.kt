@@ -113,14 +113,16 @@ fun BookCoverCard(
     modifier: Modifier = Modifier,
     wordCount: Long = 0L,
     sourceBadge: String? = null,
-    cornerRadius: Dp = 8.dp
+    cornerRadius: Dp = 8.dp,
+    preserveAspectRatio: Boolean = true,
+    showShadow: Boolean = true
 ) {
     val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
-            .aspectRatio(0.75f)
-            .shadow(elevation = 3.dp, shape = shape, clip = false)
-            .clip(shape)
+            .then(if (preserveAspectRatio) Modifier.aspectRatio(0.75f) else Modifier)
+            .then(if (showShadow) Modifier.shadow(elevation = 3.dp, shape = shape, clip = false) else Modifier)
+            .then(if (cornerRadius > 0.dp) Modifier.clip(shape) else Modifier)
     ) {
         val model: Any? = remember(coverUrl) {
             when {
@@ -562,7 +564,7 @@ fun BookDetailAiSheet(
                             )
                         } else {
                             Text(
-                                text = "暂无外部 AI 写回简评。可在「MCP 互联」中连接 Cursor / Claude 自动读前几章并调用 save_ai_book_review 写入排雷与标签，或点击右上角手动记录。",
+                                text = "暂时还没有外部 AI 写回简评喵~ 可以在「MewCP」中连接 Cursor / Claude 自动试读前几章并调用 save_ai_book_review 写入排雷与标签，也可以点右上角自己记笔记。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

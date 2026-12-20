@@ -305,7 +305,7 @@ private class TtsMediaBridgePlayer(
             .build()
 
         val metadata = MediaMetadata.Builder()
-            .setTitle(s.bookTitle.ifBlank { "AI 自由听书" })
+            .setTitle(s.bookTitle.ifBlank { "喵CP阅读" })
             .setArtist(s.chapterTitle.ifBlank { s.bookAuthor.ifBlank { "听书中" } })
             .setAlbumTitle(s.voiceDisplayName)
             .build()

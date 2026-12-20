@@ -78,11 +78,25 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var hasClosedCurrentExit: Boolean = false
 
     fun openBook(bookId: String, overrideChapter: Int? = null, overrideParagraph: Int? = null) {
-        if (activeBookId == bookId && overrideChapter == null && overrideParagraph == null && _uiState.value.paragraphs.isNotEmpty()) {
+        val isSameBook = activeBookId == bookId
+        if (isSameBook && !hasClosedCurrentExit && overrideChapter == null && overrideParagraph == null && _uiState.value.paragraphs.isNotEmpty()) {
             return
         }
         activeBookId = bookId
         hasClosedCurrentExit = false
+        activeSessionId = 0L
+        activeSessionChapterIdx = -1
+        activeSessionElapsedSec = 0L
+
+        if (!isSameBook) {
+            keywordSearchJob?.cancel()
+            _uiState.update {
+                ReaderUiState(
+                    book = null,
+                    isLoading = true
+                )
+            }
+        }
 
         observeBookJob?.cancel()
         observeChaptersJob?.cancel()

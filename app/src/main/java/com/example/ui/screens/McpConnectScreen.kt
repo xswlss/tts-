@@ -110,7 +110,7 @@ fun McpConnectScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "云端接入与审批",
+                        text = "MewCP 书阁",
                         style = MaterialTheme.typography.headlineMedium
                     )
                     val badgeColor = when {
@@ -120,9 +120,9 @@ fun McpConnectScreen(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     val badgeText = when {
-                        isApproved && mcpState.isLiveConnected -> "● 云端已解锁 · 实时在线"
-                        isApproved -> "● 云端已解锁"
-                        isPending -> "⏳ 等待服务器同意"
+                        isApproved && mcpState.isLiveConnected -> "● 书阁已连通 · 实时在线喵"
+                        isApproved -> "● 书阁已连通"
+                        isPending -> "⏳ 等待同意放行喵"
                         else -> "🔒 仅本地模式"
                     }
                     Surface(
@@ -139,7 +139,7 @@ fun McpConnectScreen(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "新安装本应用的手机默认仅可使用本地阅读与听书；需提交申请并由管理员在服务器终端同意后，方可解锁 Google Drive 云端书库与 AI 实时投喂。",
+                    text = "Meow Context Protocol（猫猫上下文协议）：新设备默认仅本地阅读与听书，提交申请并由管理员在服务端同意后，即可解锁云端书库与外部 AI 实时投喂喵~",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

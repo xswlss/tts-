@@ -1,15 +1,15 @@
 <resources>
-    <string name="app_name">AI 自由听书</string>
+    <string name="app_name">喵CP阅读</string>
     <string name="tab_bookshelf">书架</string>
     <string name="tab_discover">书城</string>
-    <string name="tab_mcp">MCP 互联</string>
+    <string name="tab_mcp">MewCP</string>
     <string name="tab_me">我的</string>
     <string name="import_local">导入本地</string>
-    <string name="search_bookshelf_hint">搜索书架书名、作者或标签</string>
+    <string name="search_bookshelf_hint">搜书架里的书名、作者或标签喵~</string>
     <string name="search_discover_hint">搜索全源书名、作者或关键词</string>
     <string name="source_manage">书源管理</string>
     <string name="start_listening">听书</string>
     <string name="view_original">查看原文</string>
-    <string name="notification_channel_playback">听书后台播放控制</string>
-    <string name="notification_channel_playback_desc">用于保持息屏听书、锁屏控制与蓝牙耳机线控</string>
+    <string name="notification_channel_playback">喵CP阅读 · 后台听书控制</string>
+    <string name="notification_channel_playback_desc">保持息屏听书、锁屏控制与耳机线控喵~</string>
 </resources>
