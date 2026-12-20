@@ -18,7 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -34,7 +34,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,7 +45,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,19 +52,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.network.AudioSynthJobDto
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
+import kotlinx.coroutines.delay
+import java.util.Locale
 
-/**
- * Opens the Colab Notebook inside the App via Chrome Custom Tabs so Google OAuth
- * works seamlessly without leaving the app or hitting WebView 403 disallowed_useragent.
- */
 fun openColabInApp(context: Context, url: String): Boolean {
     val clean = url.trim()
     if (clean.isBlank()) return false
     return runCatching {
-        val customTabsIntent = CustomTabsIntent.Builder()
-            .setShowTitle(true)
-            .build()
-        customTabsIntent.launchUrl(context, Uri.parse(clean))
+        CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, Uri.parse(clean))
         true
     }.getOrElse {
         runCatching {
@@ -79,24 +72,27 @@ fun openColabInApp(context: Context, url: String): Boolean {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ColabAudioStudioCard(viewModel: MainViewModel) {
-    val context = LocalContext.current
     val books by viewModel.books.collectAsStateWithLifecycle()
     val jobs by viewModel.audioJobs.collectAsStateWithLifecycle()
-    val savedColabUrl by viewModel.colabNotebookUrl.collectAsStateWithLifecycle()
+    val colabStatus by viewModel.colabStatus.collectAsStateWithLifecycle()
     val isLoadingJobs by viewModel.isLoadingAudioJobs.collectAsStateWithLifecycle()
     val isCreatingJob by viewModel.isCreatingAudioJob.collectAsStateWithLifecycle()
+    val isStoppingColab by viewModel.isStoppingColab.collectAsStateWithLifecycle()
 
-    var colabUrlInput by remember { mutableStateOf("") }
     var selectedBookId by remember { mutableStateOf("") }
-    var batchSize by remember { mutableStateOf(10) }
+    var batchSize by remember { mutableStateOf(5) }
+
+    val hasActiveJob = jobs.any { it.status == "pending" || it.status == "running" }
 
     LaunchedEffect(Unit) {
-        viewModel.refreshAudioJobs(refreshFromDrive = true)
+        viewModel.refreshAudioJobs(refreshFromDrive = false)
     }
 
-    LaunchedEffect(savedColabUrl) {
-        if (colabUrlInput.isBlank() && savedColabUrl.isNotBlank()) {
-            colabUrlInput = savedColabUrl
+    // Auto-poll progress every 15s while a headless Colab job is running
+    LaunchedEffect(hasActiveJob) {
+        while (hasActiveJob) {
+            delay(15_000L)
+            viewModel.refreshAudioJobs(refreshFromDrive = false)
         }
     }
 
@@ -133,55 +129,85 @@ fun ColabAudioStudioCard(viewModel: MainViewModel) {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Colab 精制音轨工坊（应用内直达）",
+                        text = "Colab 全自动云端音轨工坊",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
                 IconButton(
-                    onClick = { viewModel.refreshAudioJobs(refreshFromDrive = true) },
+                    onClick = { viewModel.refreshAudioJobs(refreshFromDrive = false) },
                     enabled = !isLoadingJobs
                 ) {
                     if (isLoadingJobs) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = TomatoRed)
                     } else {
-                        Icon(Icons.Filled.Refresh, contentDescription = "刷新任务进度", tint = TomatoRed)
+                        Icon(Icons.Filled.Refresh, contentDescription = "刷新状态", tint = TomatoRed)
                     }
                 }
             }
 
             Text(
-                text = "点击「制作音频」自动向 Google Drive 建单并在 App 内拉起你的 Colab Notebook；压制完成后自动回传 Drive 并释放 T4 显卡，防空烧 CU。",
+                text = "无需打开网页、锁屏切后台不断连：点击制作后由 VPS 后台自动开机拉起 Colab T4，每压完一章立刻回传 Google Drive 并入库，结束后自动关机释放显卡。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            // Colab Notebook URL config
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = colabUrlInput,
-                    onValueChange = { colabUrlInput = it },
-                    label = { Text("Colab Notebook 固定链接") },
-                    placeholder = { Text("https://colab.research.google.com/drive/...") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedButton(
-                    onClick = { viewModel.saveColabNotebookUrl(colabUrlInput) },
-                    enabled = colabUrlInput.isNotBlank()
+            // Live Colab CU & GPU Status Monitor + Emergency Stop
+            colabStatus?.let { st ->
+                val isGpuOn = st.activeAssignments > 0 || st.dispatcherBusy
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isGpuOn) TomatoRed.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("保存")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val balStr = st.balanceUnits?.let { String.format(Locale.US, "%.2f CU", it) } ?: "--"
+                            val rateStr = st.usageRatePerHr?.let { String.format(Locale.US, "%.2f/hr", it) } ?: "--"
+                            Text(
+                                text = "Colab 余额：$balStr · 显卡占用：${st.activeAssignments} 台",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isGpuOn) TomatoRed else MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (st.dispatcherBusy) "VPS 正在后台调度压制中（当前消耗 $rateStr）"
+                                else if (st.activeAssignments > 0) "检测到显卡在线（$rateStr），看门狗将自动检查并释放"
+                                else "空闲待命（0 消耗）· 5 分钟防空烧看门狗运行中",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (isGpuOn) {
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = { viewModel.stopColabNow() },
+                                enabled = !isStoppingColab
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PowerSettingsNew,
+                                    contentDescription = null,
+                                    tint = Color(0xFFC62828),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isStoppingColab) "停机中" else "急停", color = Color(0xFFC62828))
+                            }
+                        }
+                    }
                 }
             }
 
             // Book selector
             if (books.isNotEmpty()) {
                 Text(
-                    text = "选择要制作音轨的书籍",
+                    text = "选择书籍与压制章数",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium
                 )
@@ -209,16 +235,15 @@ fun ColabAudioStudioCard(viewModel: MainViewModel) {
                     }
                 }
 
-                // Batch window selector
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf(5, 10, 20, 50).forEach { count ->
+                    listOf(1, 3, 5, 10, 20).forEach { count ->
                         FilterChip(
                             selected = batchSize == count,
                             onClick = { batchSize = count },
-                            label = { Text("从当前章起做 $count 章") },
+                            label = { Text("当前起 $count 章") },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = TomatoRed.copy(alpha = 0.14f),
                                 selectedLabelColor = TomatoRed
@@ -227,69 +252,44 @@ fun ColabAudioStudioCard(viewModel: MainViewModel) {
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Button(
+                    onClick = {
+                        val book = selectedBook ?: return@Button
+                        val start = book.currentChapterIndex.coerceAtLeast(0)
+                        val maxIdx = (book.totalChapters - 1).coerceAtLeast(start)
+                        val end = (start + batchSize - 1).coerceAtMost(maxIdx)
+                        viewModel.createAudioJob(book.id, start, end) { }
+                    },
+                    enabled = selectedBook != null && !isCreatingJob,
+                    colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Button(
-                        onClick = {
-                            val book = selectedBook ?: return@Button
-                            val start = book.currentChapterIndex.coerceAtLeast(0)
-                            val maxIdx = (book.totalChapters - 1).coerceAtLeast(start)
-                            val end = (start + batchSize - 1).coerceAtMost(maxIdx)
-                            viewModel.createAudioJob(book.id, start, end) { result ->
-                                result.onSuccess { resp ->
-                                    val targetUrl = resp.colabNotebookUrl.ifBlank { colabUrlInput.trim() }
-                                    if (targetUrl.isNotBlank()) {
-                                        openColabInApp(context, targetUrl)
-                                    }
-                                }
-                            }
-                        },
-                        enabled = selectedBook != null && !isCreatingJob,
-                        colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        if (isCreatingJob) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text("建单中...")
-                        } else {
-                            Text("制作音频并内嵌打开 Colab")
-                        }
-                    }
-
-                    if (colabUrlInput.isNotBlank()) {
-                        OutlinedButton(
-                            onClick = { openColabInApp(context, colabUrlInput) }
-                        ) {
-                            Icon(Icons.Filled.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("控制台")
-                        }
+                    if (isCreatingJob) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在通知 VPS 启动 Colab T4...")
+                    } else {
+                        Text("一键后台制作音频（自动开机/关机）")
                     }
                 }
             }
 
-            // Active / recent jobs with anti-CU-burn heartbeat monitoring
+            // Recent jobs progress list
             if (jobs.isNotEmpty()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                 Text(
-                    text = "制作队列与实时防空烧监控",
+                    text = "后台压制任务进度",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium
                 )
                 jobs.take(5).forEach { job ->
                     AudioJobStatusRow(
                         job = job,
-                        onOpenColab = {
-                            val target = savedColabUrl.ifBlank { colabUrlInput.trim() }
-                            if (target.isNotBlank()) openColabInApp(context, target)
-                        }
+                        onForceStop = { viewModel.stopColabNow() }
                     )
                 }
             }
@@ -300,15 +300,15 @@ fun ColabAudioStudioCard(viewModel: MainViewModel) {
 @Composable
 private fun AudioJobStatusRow(
     job: AudioSynthJobDto,
-    onOpenColab: () -> Unit
+    onForceStop: () -> Unit
 ) {
     val isStalled = job.status == "stalled"
     val statusText = when (job.status) {
-        "pending" -> "待启动 Colab"
-        "running" -> "压制中"
+        "pending" -> "排队中·等待 VPS 开机"
+        "running" -> "T4 压制中"
         "completed" -> "已完成·已同步"
-        "failed" -> "失败"
-        "stalled" -> "超时无心跳·防空烧告警"
+        "failed" -> "已停止/失败"
+        "stalled" -> "超时无心跳·可急停"
         else -> job.status
     }
     val statusColor = when (job.status) {
@@ -367,10 +367,11 @@ private fun AudioJobStatusRow(
             ) {
                 Text(
                     text = "进度：${job.completedChapters}/${job.totalChapters} 章" +
-                        (job.currentChapterTitle?.let { " · $it" } ?: ""),
+                        (job.currentChapterTitle?.let { " · $it" } ?: "") +
+                        (job.error?.let { " ($it)" } ?: ""),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
@@ -383,8 +384,8 @@ private fun AudioJobStatusRow(
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        OutlinedButton(onClick = onOpenColab) {
-                            Text("立即检查 Colab", color = Color(0xFFC62828))
+                        OutlinedButton(onClick = onForceStop) {
+                            Text("强制关机", color = Color(0xFFC62828))
                         }
                     }
                 }

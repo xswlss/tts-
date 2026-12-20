@@ -60,9 +60,21 @@ data class AudioJobsListResponse(
 
 data class CreateAudioJobResponse(
     val ok: Boolean = false,
+    val autoDispatched: Boolean = false,
     val job: AudioSynthJobDto? = null,
     val uploadedToDrive: Boolean = false,
     val colabNotebookUrl: String = ""
+)
+
+data class ColabUsageStatusDto(
+    val ok: Boolean = false,
+    val available: Boolean = false,
+    val balanceUnits: Double? = null,
+    val usageRatePerHr: Double? = null,
+    val activeAssignments: Int = 0,
+    val dispatcherBusy: Boolean = false,
+    val activeJobId: String? = null,
+    val error: String? = null
 )
 
 data class McpHealthResponse(
@@ -869,6 +881,42 @@ class McpApiClient {
                 if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "保存 Colab 链接失败")
                 val obj = gson.fromJson(bodyStr, JsonObject::class.java)
                 obj?.get("colabNotebookUrl")?.asString.orEmpty()
+            }
+        }
+    }
+
+    suspend fun fetchColabStatus(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String
+    ): Result<ColabUsageStatusDto> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先绑定服务端"))
+        }
+        runCatching {
+            val req = buildRequest(baseUrl, "/api/audio/colab-status", deviceId, deviceToken)
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "获取 Colab 状态失败")
+                gson.fromJson(bodyStr, ColabUsageStatusDto::class.java) ?: ColabUsageStatusDto()
+            }
+        }
+    }
+
+    suspend fun stopColabNow(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先绑定服务端"))
+        }
+        runCatching {
+            val req = buildRequest(baseUrl, "/api/audio/colab-stop", deviceId, deviceToken, method = "POST", jsonBody = "{}")
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "停止 Colab 失败")
+                true
             }
         }
     }

@@ -14,6 +14,7 @@ import com.example.data.local.TotalStatsSummary
 import com.example.data.local.TtsEngineType
 import com.example.data.network.AudioSynthJobDto
 import com.example.data.network.ClientDownloadTaskDto
+import com.example.data.network.ColabUsageStatusDto
 import com.example.data.network.CreateAudioJobResponse
 import com.example.data.network.McpHealthResponse
 import com.example.data.parser.ImportProgress
@@ -132,6 +133,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isCreatingAudioJob = MutableStateFlow(false)
     val isCreatingAudioJob: StateFlow<Boolean> = _isCreatingAudioJob.asStateFlow()
+
+    private val _colabStatus = MutableStateFlow<ColabUsageStatusDto?>(null)
+    val colabStatus: StateFlow<ColabUsageStatusDto?> = _colabStatus.asStateFlow()
+
+    private val _isStoppingColab = MutableStateFlow(false)
+    val isStoppingColab: StateFlow<Boolean> = _isStoppingColab.asStateFlow()
 
     private val _updateState = MutableStateFlow(AppUpdateUiState())
     val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
@@ -954,7 +961,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onFailure { err ->
                     _snackbarMessage.value = err.message ?: "刷新音频制作队列失败"
                 }
+            repository.mcpClient
+                .fetchColabStatus(p.mcpServerUrl, p.deviceId, p.deviceToken)
+                .onSuccess { st -> _colabStatus.value = st }
             _isLoadingAudioJobs.value = false
+        }
+    }
+
+    fun stopColabNow() {
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            _isStoppingColab.value = true
+            repository.mcpClient
+                .stopColabNow(p.mcpServerUrl, p.deviceId, p.deviceToken)
+                .onSuccess {
+                    _snackbarMessage.value = "已向服务端发送强制停机指令，正在释放 Colab 显卡"
+                    refreshAudioJobs(refreshFromDrive = false)
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "停止 Colab 失败"
+                }
+            _isStoppingColab.value = false
         }
     }
 
@@ -997,10 +1024,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 created.job?.let { newJob ->
                     _audioJobs.value = listOf(newJob) + _audioJobs.value.filterNot { it.jobId == newJob.jobId }
                 }
-                _snackbarMessage.value = if (created.uploadedToDrive) {
-                    "已入队并推送至 Google Drive，正在应用内打开 Colab..."
+                _snackbarMessage.value = if (created.autoDispatched) {
+                    "VPS 已在后台自动开机拉起 Colab T4，可随时锁屏，压完自动关机同步"
+                } else if (created.uploadedToDrive) {
+                    "已入队并推送至 Google Drive"
                 } else {
-                    "已创建任务（请确认服务端 rclone 已连接 Google Drive）"
+                    "已创建任务"
                 }
             }.onFailure { err ->
                 _snackbarMessage.value = err.message ?: "创建音频制作任务失败"

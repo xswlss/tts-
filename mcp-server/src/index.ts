@@ -13,6 +13,7 @@ import { createAudiobookMcpServer } from "./mcpTools.js";
 import { pushBookText } from "./downloader.js";
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
 import { AudioJobManager } from "./audioJobs.js";
+import { ColabHeadlessDispatcher } from "./colabDispatcher.js";
 import { BookRecord, ClientDownloadTaskStatus, DeviceApprovalStatus } from "./types.js";
 
 const PORT = Number(process.env.PORT ?? 3456);
@@ -30,6 +31,7 @@ const store = new JsonStore(DATA_DIR);
 const scanner = new LocalLibraryScanner(BOOKS_DIR, CHAPTER_REGEX);
 const cloudStorage = new CloudStorageManager(BOOKS_DIR, GDRIVE_RCLONE_REMOTE, LOCAL_CACHE_MAX_MB);
 const audioJobs = new AudioJobManager(DATA_DIR, cloudStorage, process.env.COLAB_NOTEBOOK_URL ?? "");
+const colabDispatcher = new ColabHeadlessDispatcher(store, scanner, cloudStorage, audioJobs, BOOKS_DIR);
 const appUpdate = new AppUpdateManager(GITHUB_UPDATE_REPO, GITHUB_TOKEN);
 scanner.scanDirectory(store);
 appUpdate.startBackgroundWatcher();
@@ -884,11 +886,39 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
       voiceId: typeof req.body?.voiceId === "string" ? req.body.voiceId : undefined,
       voiceLabel: typeof req.body?.voiceLabel === "string" ? req.body.voiceLabel : undefined,
     });
-    res.json({ ok: true, ...result });
+    // Automatically boot Colab T4 headlessly in background on VPS!
+    colabDispatcher.triggerQueueProcessing();
+    res.json({ ok: true, autoDispatched: true, ...result });
   } catch (err: any) {
     res.status(400).json({ ok: false, error: err?.message ?? String(err) });
   }
 });
+
+// Live Colab CU balance & active GPU status + emergency stop switch
+app.get("/api/audio/colab-status", deviceAuthMiddleware, async (_req: Request, res: Response) => {
+  const status = await colabDispatcher.getUsageStatus();
+  res.json({ ok: status.available, ...status });
+});
+
+app.post("/api/audio/colab-stop", deviceAuthMiddleware, async (_req: Request, res: Response) => {
+  const result = await colabDispatcher.forceStopAll();
+  res.json(result);
+});
+
+adminApp.get("/audio/colab-status", async (_req: Request, res: Response) => {
+  const status = await colabDispatcher.getUsageStatus();
+  res.json({ ok: status.available, ...status });
+});
+
+adminApp.post("/audio/colab-stop", async (_req: Request, res: Response) => {
+  const result = await colabDispatcher.forceStopAll();
+  res.json(result);
+});
+
+// 5-minute anti-CU-burn watchdog: kills any orphaned Colab GPU if VPS is idle
+setInterval(() => {
+  colabDispatcher.runWatchdogCheck().catch(() => {});
+}, 5 * 60 * 1000).unref();
 
 // Colab worker heartbeat callback (updates progress & triggers instant Drive audio sync)
 app.post("/api/audio/jobs/:jobId/heartbeat", mcpAuthMiddleware, async (req: Request, res: Response) => {
