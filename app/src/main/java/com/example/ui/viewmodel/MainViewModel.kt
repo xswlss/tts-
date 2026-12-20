@@ -1002,7 +1002,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _colabNotebookUrl.value = resp.colabNotebookUrl
                     }
                     if (newCompleted > prevCompleted) {
-                        syncWithMcpServer(silent = true)
+                        syncSilently(notifyOnChanges = false)
                     }
                 }
                 .onFailure { err ->
