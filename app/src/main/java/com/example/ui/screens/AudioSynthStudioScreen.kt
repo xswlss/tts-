@@ -472,10 +472,10 @@ private fun DashboardTelemetryHeroCard(
         else -> "T4"
     }
     val estT4FastHours = status?.estimatedHoursT4Fast ?: status?.estimatedHoursFast ?: balance?.let { it / 1.08 }
-    val estT4VllmHours = status?.estimatedHoursT4Vllm ?: status?.estimatedHoursVllm ?: balance?.let { it / 0.55 }
-    val estL4Hours = status?.estimatedHoursL4 ?: balance?.let { it / 0.88 }
+    val estT4VllmHours = status?.estimatedHoursT4Vllm ?: status?.estimatedHoursVllm ?: balance?.let { it / 0.56 }
+    val estL4Hours = status?.estimatedHoursL4 ?: balance?.let { it / 1.35 }
     val lastT4Rate = status?.lastT4Rate ?: 1.32
-    val lastL4Rate = status?.lastL4Rate ?: 2.20
+    val lastL4Rate = status?.lastL4Rate ?: 2.73
     val l4CooldownRemainMin = ((status?.l4CooldownUntil ?: 0L) - nowMs).coerceAtLeast(0L) / 60_000L
     val isL4Cooling = (status?.l4CooldownUntil ?: 0L) > nowMs
 

@@ -61,8 +61,8 @@ interface TierPrior {
 const DEFAULT_PRIORS: Record<EngineTier, TierPrior> = {
   t4_1x: { ratePerHr: 1.32, rtf: 1.35, bootMin: 0.6 },
   t4_2x: { ratePerHr: 1.32, rtf: 0.82, bootMin: 0.9 },
-  t4_vllm: { ratePerHr: 1.32, rtf: 0.4, bootMin: 1.8 },
-  l4_4x: { ratePerHr: 2.2, rtf: 0.4, bootMin: 1.0 },
+  t4_vllm: { ratePerHr: 1.32, rtf: 0.422, bootMin: 2.2 },
+  l4_4x: { ratePerHr: 2.73, rtf: 0.495, bootMin: 1.8 },
 };
 
 interface RateSample {
@@ -204,6 +204,8 @@ export class ColabHeadlessDispatcher {
   private idleShutdownAt: number | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
 
+  private readonly sshKeyPath: string;
+
   constructor(
     store: JsonStore,
     scanner: LocalLibraryScanner,
@@ -217,10 +219,45 @@ export class ColabHeadlessDispatcher {
     this.cloudStorage = cloudStorage;
     this.audioJobs = audioJobs;
     this.booksDir = booksDir;
+    this.sshKeyPath = path.join(path.resolve(dataDir), "colab_ssh_key");
     this.telemetryPath = process.env.COLAB_TELEMETRY_PATH
       ? path.resolve(process.env.COLAB_TELEMETRY_PATH)
       : path.join(path.resolve(dataDir), "colab-telemetry.json");
     this.telemetry = this.loadTelemetry();
+  }
+
+  private async ensureSshKey(): Promise<string> {
+    if (!fs.existsSync(this.sshKeyPath)) {
+      fs.mkdirSync(path.dirname(this.sshKeyPath), { recursive: true });
+      await execFileAsync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", this.sshKeyPath], {
+        timeout: 15_000,
+      });
+    }
+    return this.sshKeyPath;
+  }
+
+  /**
+   * Executes a Python script on the active Colab runtime over persistent `colab ssh`.
+   * Immune to Jupyter WebSocket drops and 404/401 pruning seen with `colab exec`.
+   */
+  private async runColabSsh(
+    localScriptPath: string,
+    env: Record<string, string>,
+    tag: string,
+    timeoutMs = 900_000
+  ): Promise<string> {
+    const keyPath = await this.ensureSshKey();
+    const remoteScript = `/content/_job_${tag}.py`;
+    await this.runColab(["upload", "-s", SESSION_NAME, localScriptPath, remoteScript], 60_000);
+
+    const envPrefix = Object.entries(env)
+      .map(([k, v]) => `${k}='${String(v).replace(/'/g, "'\\''")}'`)
+      .join(" ");
+    const remoteCmd = `${envPrefix ? `${envPrefix} ` : ""}python3 -u ${remoteScript}`;
+    return await this.runColab(
+      ["ssh", "-s", SESSION_NAME, "-i", keyPath, "--", remoteCmd],
+      timeoutMs
+    );
   }
 
   private loadTelemetry(): TelemetryState {
@@ -853,8 +890,8 @@ export class ColabHeadlessDispatcher {
       await this.runColab(["upload", "-s", SESSION_NAME, rcloneConf, "/tmp/rclone.conf"], 30_000).catch(() => {});
     }
 
-    console.log(`[ColabDispatcher] Bootstrapping CosyVoice 2 environment (mode=${targetEngine})...`);
-    const setupOut = await this.runColabExecDetached(
+    console.log(`[ColabDispatcher] Bootstrapping CosyVoice 2 environment (mode=${targetEngine}) over colab ssh...`);
+    const setupOut = await this.runColabSsh(
       path.join(WORKER_DIR, "setup_env.py"),
       {
         COLAB_ENGINE_MODE: targetEngine,
@@ -862,7 +899,7 @@ export class ColabHeadlessDispatcher {
         COLAB_VLLM_CACHE: VLLM_CACHE_REMOTE,
       },
       `setup_${Date.now()}`,
-      660_000
+      900_000
     );
 
     // Check if setup_env reported vLLM snapshot fallback
@@ -882,8 +919,6 @@ export class ColabHeadlessDispatcher {
         // ignore parse failure
       }
     }
-
-    await this.runColab(["restart-kernel", "-s", SESSION_NAME], 60_000);
 
     const localRef = path.join(this.booksDir, "voices", "sweet_girl_v1", "ref.wav");
     if (fs.existsSync(localRef)) {
@@ -1019,7 +1054,7 @@ export class ColabHeadlessDispatcher {
 
               const chStartTs = Date.now();
               await this.runColab(["upload", "-s", SESSION_NAME, tmpIn, "/content/ch_in.json"], 60_000);
-              const execOut = await this.runColabExecDetached(
+              const execOut = await this.runColabSsh(
                 path.join(WORKER_DIR, "synth_one_chapter.py"),
                 { COLAB_ENGINE_MODE: resolvedEngine },
                 `synth_${chIdx}`,
