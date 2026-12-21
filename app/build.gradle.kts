@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.aifreeaudio.kqmrtx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 20104
-    versionName = "20104.0"
+    versionCode = 20105
+    versionName = "20105.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

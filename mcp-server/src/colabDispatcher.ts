@@ -519,100 +519,6 @@ export class ColabHeadlessDispatcher {
     return `${stdout || ""}\n${stderr || ""}`.trim();
   }
 
-  /**
-   * Executes a Python script detached inside Colab (via start_new_session) and polls its
-   * log/exit-code every 12s with short RPC calls. Immune to google-colab-cli's ~95s
-   * WebSocket drops (RuntimeError: Connection was lost.).
-   */
-  private async runColabExecDetached(
-    localScriptPath: string,
-    env: Record<string, string>,
-    tag: string,
-    maxWaitMs = 900_000
-  ): Promise<string> {
-    const remoteScript = `/content/_job_${tag}.py`;
-    const remoteLog = `/content/_job_${tag}.log`;
-    const remoteRc = `/content/_job_${tag}.rc`;
-    const remoteEnv = `/content/_job_${tag}.env.json`;
-    const localLaunch = `/tmp/colab_launch_${tag}.py`;
-    const localPoll = `/tmp/colab_poll_${tag}.py`;
-    const localEnv = `/tmp/colab_env_${tag}.json`;
-
-    try {
-      fs.writeFileSync(localEnv, JSON.stringify(env), "utf8");
-      await this.runColab(["upload", "-s", SESSION_NAME, localScriptPath, remoteScript], 60_000);
-      await this.runColab(["upload", "-s", SESSION_NAME, localEnv, remoteEnv], 30_000);
-
-      fs.writeFileSync(
-        localLaunch,
-        [
-          "import os, json, subprocess",
-          `for f in (${JSON.stringify(remoteLog)}, ${JSON.stringify(remoteRc)}):`,
-          "    if os.path.exists(f): os.remove(f)",
-          `env = dict(os.environ); env.update(json.load(open(${JSON.stringify(remoteEnv)}, 'r', encoding='utf-8')))`,
-          `cmd = f"python3 -u ${remoteScript} > ${remoteLog} 2>&1; echo $? > ${remoteRc}"`,
-          "p = subprocess.Popen(['bash', '-c', cmd], env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
-          "print('LAUNCHED', p.pid)",
-        ].join("\n"),
-        "utf8"
-      );
-      await this.runColab(["exec", "-s", SESSION_NAME, "--timeout", "45", "-f", localLaunch], 60_000);
-
-      fs.writeFileSync(
-        localPoll,
-        [
-          "import os",
-          `rc = open(${JSON.stringify(remoteRc)}).read().strip() if os.path.exists(${JSON.stringify(remoteRc)}) else ''`,
-          `txt = open(${JSON.stringify(remoteLog)}, 'r', encoding='utf-8', errors='replace').read() if os.path.exists(${JSON.stringify(remoteLog)}) else ''`,
-          "print('__RC__:' + rc)",
-          "if rc:",
-          "    print(txt[-12000:])",
-          "else:",
-          "    print(txt[-600:])",
-        ].join("\n"),
-        "utf8"
-      );
-
-      const deadline = Date.now() + maxWaitMs;
-      let consecutiveErrors = 0;
-      while (Date.now() < deadline) {
-        if (this.stopRequested) {
-          throw new Error("用户已手动停止");
-        }
-        await new Promise((r) => setTimeout(r, 12_000));
-        try {
-          const out = await this.runColab(["exec", "-s", SESSION_NAME, "--timeout", "45", "-f", localPoll], 60_000);
-          consecutiveErrors = 0;
-          const m = out.match(/__RC__:(\d+)/);
-          if (m) {
-            const rc = Number(m[1]);
-            const body = out.slice(out.indexOf(m[0]) + m[0].length).trim();
-            if (rc !== 0) {
-              throw new Error(`Colab 脚本 (${tag}) 异常退出 rc=${rc}: ${body.slice(-600)}`);
-            }
-            return body;
-          }
-        } catch (pollErr: any) {
-          if (String(pollErr?.message ?? "").includes("异常退出")) throw pollErr;
-          consecutiveErrors++;
-          console.warn(`[ColabDispatcher] Transient poll error (${tag}, #${consecutiveErrors}):`, pollErr?.message ?? pollErr);
-          if (consecutiveErrors >= 8) {
-            throw pollErr;
-          }
-        }
-      }
-      throw new Error(`Colab 脚本 (${tag}) 超过最大等待时间 (${Math.round(maxWaitMs / 1000)}s)`);
-    } finally {
-      for (const f of [localLaunch, localPoll, localEnv]) {
-        try {
-          if (fs.existsSync(f)) fs.unlinkSync(f);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-
   private parseUsageOutput(out: string): {
     balanceUnits: number | null;
     usageRatePerHr: number | null;
@@ -796,7 +702,8 @@ export class ColabHeadlessDispatcher {
       TIER_RANK[this.warmSessionEngine] >= TIER_RANK[desiredEngine]
     ) {
       try {
-        await this.runColab(["ls", "-s", SESSION_NAME], 20_000);
+        const keyPath = await this.ensureSshKey();
+        await this.runColab(["ssh", "-s", SESSION_NAME, "-i", keyPath, "--", "echo OK"], 20_000);
         console.log(
           `[ColabDispatcher] Reusing warm Colab ${TIER_GPU[this.warmSessionEngine]} session (${this.warmSessionEngine} >= ${desiredEngine}) — 0s cold boot!`
         );
@@ -808,12 +715,13 @@ export class ColabHeadlessDispatcher {
       }
     }
 
+    if (this.stopRequested) throw new Error("用户已手动停止");
     await this.runColab(["stop", "--all"], 30_000).catch(() => {});
 
     let targetEngine: EngineTier = desiredEngine;
     let fallbackReason: string | undefined;
     const vllmReady = await this.refreshVllmCacheAvailability(false);
-    const bootT0 = Date.now();
+    let bootT0 = Date.now();
 
     // 2) Provision GPU with L4 60s hard grab timeout + 5s high-rate circuit breaker
     if (targetEngine === "l4_4x") {
@@ -869,7 +777,9 @@ export class ColabHeadlessDispatcher {
     }
 
     // 3) Boot T4 if selected directly or after L4 fallback
+    if (this.stopRequested) throw new Error("用户已手动停止");
     if (TIER_GPU[targetEngine] === "T4") {
+      bootT0 = Date.now();
       console.log(`[ColabDispatcher] Booting ephemeral Colab T4 session '${SESSION_NAME}' (engine=${targetEngine})...`);
       await this.runColab(["new", "--gpu", "T4", "-s", SESSION_NAME], 180_000);
       await new Promise((r) => setTimeout(r, 5_000));
@@ -885,6 +795,7 @@ export class ColabHeadlessDispatcher {
     }
 
     // 4) Upload rclone.conf ephemerally so Colab pulls Drive snapshots at Google internal speed (never drive.mount!)
+    if (this.stopRequested) throw new Error("用户已手动停止");
     const rcloneConf = path.join(process.env.HOME || "/root", ".config", "rclone", "rclone.conf");
     if (fs.existsSync(rcloneConf)) {
       await this.runColab(["upload", "-s", SESSION_NAME, rcloneConf, "/tmp/rclone.conf"], 30_000).catch(() => {});
@@ -984,6 +895,7 @@ export class ColabHeadlessDispatcher {
           );
 
           const sessionRes = await this.ensureWarmSession(route.tier, totalChars, isAutoMode);
+          if (this.stopRequested) throw new Error("用户已手动停止");
           let resolvedEngine: EngineTier = sessionRes.engine;
           const fallbackReason = sessionRes.fallbackReason || route.fallbackReason;
 
@@ -1070,7 +982,11 @@ export class ColabHeadlessDispatcher {
               if (metricMatch) {
                 try {
                   const m = JSON.parse(metricMatch[1]);
-                  if (typeof m.elapsedSec === "number" && m.elapsedSec > 0) synthElapsedSec = m.elapsedSec;
+                  if (typeof m.synthSec === "number" && m.synthSec > 0) {
+                    synthElapsedSec = m.synthSec;
+                  } else if (typeof m.elapsedSec === "number" && m.elapsedSec > 0) {
+                    synthElapsedSec = m.elapsedSec;
+                  }
                   if (m.engine && ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"].includes(m.engine)) {
                     effectiveTier = m.engine as EngineTier;
                     if (effectiveTier !== resolvedEngine) {
@@ -1132,10 +1048,13 @@ export class ColabHeadlessDispatcher {
           console.log(`[ColabDispatcher] Job ${job.jobId} completed (${completed} chapters, engine=${resolvedEngine})!`);
         } catch (jobErr: any) {
           console.error(`[ColabDispatcher] Job ${job.jobId} failed:`, jobErr?.message ?? jobErr);
-          this.audioJobs.updateFromHeartbeat(job.jobId, {
-            status: "failed",
-            error: jobErr?.message ?? String(jobErr),
-          });
+          const existingJob = this.audioJobs.getJob(job.jobId);
+          if (!(this.stopRequested && existingJob?.status === "failed")) {
+            this.audioJobs.updateFromHeartbeat(job.jobId, {
+              status: "failed",
+              error: this.stopRequested ? "用户已手动紧急断开并释放 Colab 显卡" : (jobErr?.message ?? String(jobErr)),
+            });
+          }
         }
       }
     } finally {

@@ -116,12 +116,18 @@ fun AudioSynthStudioScreen(
         }
     }
 
-    // 1s ticker for hot-standby countdown display
-    LaunchedEffect(isWarmStandby, colabStatus?.idleShutdownAt) {
-        while (isWarmStandby && (colabStatus?.idleShutdownAt ?: 0L) > System.currentTimeMillis()) {
-            nowMs = System.currentTimeMillis()
-            delay(1_000L)
+    // Refresh clock whenever status updates; tick 1s during warm standby or 15s during L4 cooldown
+    LaunchedEffect(isWarmStandby, colabStatus?.idleShutdownAt, colabStatus?.l4CooldownUntil) {
+        nowMs = System.currentTimeMillis()
+        while (true) {
+            val cur = System.currentTimeMillis()
+            val warmActive = isWarmStandby && (colabStatus?.idleShutdownAt ?: 0L) > cur
+            val coolActive = (colabStatus?.l4CooldownUntil ?: 0L) > cur
+            if (!warmActive && !coolActive) break
+            nowMs = cur
+            delay(if (warmActive) 1_000L else 15_000L)
         }
+        nowMs = System.currentTimeMillis()
     }
 
     LaunchedEffect(books) {
@@ -512,9 +518,10 @@ private fun DashboardTelemetryHeroCard(
                             )
                     )
                     Spacer(Modifier.width(8.dp))
+                    val fallbackBusyRate = if (activeGpu == "L4") lastL4Rate else lastT4Rate
                     Text(
                         text = when {
-                            isBusy -> "$activeGpu 运行中 · ${String.format(Locale.US, "%.2f", status?.usageRatePerHr ?: lastT4Rate)} CU/hr"
+                            isBusy -> "$activeGpu 运行中 · ${String.format(Locale.US, "%.2f", status?.usageRatePerHr ?: fallbackBusyRate)} CU/hr"
                             isWarm -> "$activeGpu 热机复用 · ${idleRemainSec}s 后关机"
                             activeGpus > 0 -> "检测到 $activeGpus 台显卡在线"
                             else -> "显卡空闲 · 0.00 CU/hr"

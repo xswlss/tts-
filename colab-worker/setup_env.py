@@ -165,10 +165,53 @@ def install_lightweight_deps():
     run_hb([sys.executable, "-m", "pip", "install", "-q", *deps], label="pip-deps", check=False)
 
 
+def repair_vllm_python_symlink(py_bin):
+    """Ensure uv-managed Python 3.11 interpreter exists on a fresh Colab VM so venv symlinks work."""
+    if os.path.exists(py_bin):
+        return True, ""
+    target_ver = "3.11.18"
+    if os.path.islink(py_bin):
+        link_target = os.readlink(py_bin)
+        import re as _re
+        m = _re.search(r"cpython-(3\.11\.\d+)", link_target)
+        if m:
+            target_ver = m.group(1)
+    if not shutil.which("uv"):
+        local_bin = "/root/.local/bin"
+        if os.path.exists(os.path.join(local_bin, "uv")):
+            os.environ["PATH"] = f"{local_bin}:{os.environ.get('PATH', '')}"
+        else:
+            run_hb(["bash", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"], label="install-uv", check=False)
+            os.environ["PATH"] = f"{local_bin}:{os.environ.get('PATH', '')}"
+    print(f"[ColabSetup] Restoring uv Python {target_ver} for vLLM venv...", flush=True)
+    run_hb(["uv", "python", "install", target_ver], label="uv-python-install", check=False)
+    if os.path.exists(py_bin):
+        return True, ""
+    # Fallback: install any 3.11 and repoint venv symlinks + pyvenv.cfg
+    run_hb(["uv", "python", "install", "3.11"], label="uv-python-311", check=False)
+    found = run_hb(["uv", "python", "find", "3.11"], label="uv-python-find", check=False)
+    real_py = found.stdout.strip().splitlines()[-1].strip() if found.returncode == 0 and found.stdout.strip() else ""
+    if not real_py or not os.path.exists(real_py):
+        return False, "uv 无法安装 Python 3.11 解释器"
+    bin_dir = os.path.dirname(py_bin)
+    for name in ("python", "python3", "python3.11"):
+        p = os.path.join(bin_dir, name)
+        if os.path.lexists(p):
+            os.remove(p)
+        os.symlink(real_py, p)
+    cfg_path = os.path.join(VLLM_VENV, "pyvenv.cfg")
+    if os.path.exists(cfg_path):
+        lines = open(cfg_path, "r", encoding="utf-8").read().splitlines()
+        new_home = os.path.dirname(os.path.realpath(real_py))
+        lines = [f"home = {new_home}" if l.strip().startswith("home") else l for l in lines]
+        open(cfg_path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    return os.path.exists(py_bin), "" if os.path.exists(py_bin) else "修复 Python 3.11 软链失败"
+
+
 def try_restore_vllm_bundle():
     ensure_zstd()
     py_bin = os.path.join(VLLM_VENV, "bin", "python")
-    if not os.path.exists(py_bin):
+    if not os.path.lexists(py_bin):
         try:
             ok, reason = gdrive_download_cache(VLLM_BUNDLE_NAME, "/content/vllm_bundle.tar.zst")
         except Exception as e:
@@ -177,8 +220,9 @@ def try_restore_vllm_bundle():
             return False, reason
         run_hb(["tar", "--zstd", "-xf", "/content/vllm_bundle.tar.zst", "-C", "/content"], label="extract-vllm-cache", check=True)
         os.remove("/content/vllm_bundle.tar.zst")
-    if not os.path.exists(py_bin):
-        return False, "vLLM 快照解压后未找到 /content/vllm_py311/bin/python"
+    ok_py, py_err = repair_vllm_python_symlink(py_bin)
+    if not ok_py:
+        return False, py_err or "vLLM 快照解压后未找到 /content/vllm_py311/bin/python"
     check = run_hb([py_bin, "-c", "import torch, vllm; print(torch.__version__, vllm.__version__)"], label="verify-vllm-venv", check=False)
     if check.returncode != 0:
         return False, f"vLLM py3.11 环境自检失败: {check.stderr.strip()[:120]}"
