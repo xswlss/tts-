@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Visibility
@@ -110,8 +111,12 @@ fun AgentSettingsScreen(
     var apiKey by remember(cfg.apiKey, cfg.providerId) { mutableStateOf(cfg.apiKey) }
     var showApiKey by remember { mutableStateOf(false) }
     var baseUrl by remember(cfg.baseUrl, cfg.providerId) { mutableStateOf(cfg.baseUrl) }
-    var model by remember(cfg.model, cfg.providerId) { mutableStateOf(cfg.model) }
+    var model by remember(cfg.model, cfg.providerId) {
+        mutableStateOf(LlmProviderRegistry.resolveEffectiveModel(cfg.providerId, cfg.model))
+    }
     var streamEnabled by remember(cfg.streamEnabled) { mutableStateOf(cfg.streamEnabled) }
+    var thinkingEnabled by remember(cfg.thinkingEnabled) { mutableStateOf(cfg.thinkingEnabled) }
+    var reasoningEffort by remember(cfg.reasoningEffort) { mutableStateOf(cfg.reasoningEffort) }
     var temperature by remember(cfg.temperature) { mutableFloatStateOf(cfg.temperature) }
     var maxToolSteps by remember(cfg.maxToolSteps) { mutableIntStateOf(cfg.maxToolSteps) }
 
@@ -126,7 +131,11 @@ fun AgentSettingsScreen(
     var newPresetDesc by remember { mutableStateOf("") }
 
     val selectedProvider = remember(providerId) { LlmProviderRegistry.findById(providerId) }
-    val isReasoning = remember(model) { LlmProviderRegistry.isReasoningModel(model) }
+    val isModelLocked = selectedProvider.lockToDefaultModel
+    val supportsThinkingToggle = selectedProvider.supportsThinkingToggle
+    val isReasoning = remember(model, supportsThinkingToggle, thinkingEnabled) {
+        LlmProviderRegistry.isReasoningModel(model) || (supportsThinkingToggle && thinkingEnabled)
+    }
 
     LaunchedEffect(toastMsg) {
         toastMsg?.let {
@@ -224,7 +233,7 @@ fun AgentSettingsScreen(
                                         val saved = cfg.providerProfiles[p.id]
                                         apiKey = saved?.apiKey ?: if (cfg.providerId == p.id) cfg.apiKey else ""
                                         baseUrl = saved?.baseUrl?.takeIf { it.isNotBlank() } ?: p.defaultBaseUrl
-                                        model = saved?.model?.takeIf { it.isNotBlank() } ?: p.defaultModel
+                                        model = LlmProviderRegistry.resolveEffectiveModel(p.id, saved?.model)
                                     },
                                     label = {
                                         Text(if (hasSavedKey) "${p.shortName} ✓" else p.shortName)
@@ -259,38 +268,147 @@ fun AgentSettingsScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        if (selectedProvider.suggestedModels.isNotEmpty()) {
-                            Text(
-                                text = "快捷模型预设（下方输入框也可填任意模型 ID）",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                        if (isModelLocked) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MewcpMidnightBlue.copy(alpha = 0.08f),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                selectedProvider.suggestedModels.forEach { (mId, label) ->
-                                    FilterChip(
-                                        selected = model == mId,
-                                        onClick = { model = mId },
-                                        label = { Text(label) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MewcpMidnightBlue,
-                                            selectedLabelColor = Color.White
-                                        )
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Lock,
+                                        contentDescription = null,
+                                        tint = MewcpMidnightBlue,
+                                        modifier = Modifier.size(18.dp)
                                     )
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "已锁定最新模型：${LlmProviderRegistry.DEEPSEEK_LATEST_MODEL_NAME}",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MewcpMidnightBlue
+                                        )
+                                        Text(
+                                            text = "官方 API 模型 ID：${selectedProvider.defaultModel}（1M 上下文 · 仅允许接入最新模型，已禁用旧版 V3 / R1）",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = selectedProvider.defaultModel,
+                                onValueChange = {},
+                                readOnly = true,
+                                enabled = false,
+                                label = { Text("模型名称 Model ID（已锁定最新）") },
+                                trailingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Lock,
+                                        contentDescription = "已锁定最新模型"
+                                    )
+                                },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            if (selectedProvider.suggestedModels.isNotEmpty()) {
+                                Text(
+                                    text = "快捷模型预设（下方输入框也可填任意模型 ID）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    selectedProvider.suggestedModels.forEach { (mId, label) ->
+                                        FilterChip(
+                                            selected = model == mId,
+                                            onClick = { model = mId },
+                                            label = { Text(label) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = MewcpMidnightBlue,
+                                                selectedLabelColor = Color.White
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = model,
+                                onValueChange = { model = it },
+                                label = { Text("模型名称 Model ID") },
+                                placeholder = { Text(selectedProvider.defaultModel) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        if (supportsThinkingToggle) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text(
+                                        text = "深度思考模式（Thinking Mode）",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "默认开启，先推理再调工具并自动回传思考上下文；关闭后切为极速非思考模式",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = thinkingEnabled,
+                                    onCheckedChange = { thinkingEnabled = it },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = MewcpMidnightBlue
+                                    )
+                                )
+                            }
+
+                            AnimatedVisibility(
+                                visible = thinkingEnabled,
+                                enter = expandVertically(tween(180)) + fadeIn(),
+                                exit = shrinkVertically(tween(150)) + fadeOut()
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "思考强度（reasoning_effort）",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        LlmProviderRegistry.THINKING_EFFORT_OPTIONS.forEach { (effortId, label) ->
+                                            FilterChip(
+                                                selected = reasoningEffort == effortId,
+                                                onClick = { reasoningEffort = effortId },
+                                                label = { Text(label) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = MewcpMidnightBlue,
+                                                    selectedLabelColor = Color.White
+                                                )
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-
-                        OutlinedTextField(
-                            value = model,
-                            onValueChange = { model = it },
-                            label = { Text("模型名称 Model ID") },
-                            placeholder = { Text(selectedProvider.defaultModel) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
 
                         OutlinedTextField(
                             value = baseUrl,
@@ -371,8 +489,10 @@ fun AgentSettingsScreen(
                                     providerId = providerId,
                                     apiKey = apiKey,
                                     baseUrl = baseUrl,
-                                    model = model,
+                                    model = if (isModelLocked) selectedProvider.defaultModel else model,
                                     streamEnabled = streamEnabled,
+                                    thinkingEnabled = thinkingEnabled,
+                                    reasoningEffort = reasoningEffort,
                                     temperature = temperature,
                                     maxToolSteps = maxToolSteps
                                 )

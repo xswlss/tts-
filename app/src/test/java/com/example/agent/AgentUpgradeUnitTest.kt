@@ -188,4 +188,122 @@ class AgentUpgradeUnitTest {
         assertEquals("第100章 终局", catalog.chapters.last()["text"])
         assertNull(catalog.nextTocPageUrl)
     }
+
+    @Test
+    fun deepseekProvider_locksToLatestFlash1214AndMigratesLegacyConfigs() {
+        val deepseek = LlmProviderRegistry.findById("deepseek")
+        assertTrue(deepseek.lockToDefaultModel)
+        assertTrue(deepseek.supportsThinkingToggle)
+        assertEquals("deepseek-flash", deepseek.defaultModel)
+
+        // Legacy V3/R1 or arbitrary models on DeepSeek official must always resolve to deepseek-flash
+        assertEquals("deepseek-flash", LlmProviderRegistry.resolveEffectiveModel("deepseek", "deepseek-chat"))
+        assertEquals("deepseek-flash", LlmProviderRegistry.resolveEffectiveModel("deepseek", "deepseek-reasoner"))
+        assertEquals("deepseek-flash", LlmProviderRegistry.resolveEffectiveModel("deepseek", "deepseek-v3"))
+        assertEquals("V4.1-Flash-1214", LlmProviderRegistry.formatModelBadge("deepseek", "deepseek-chat"))
+
+        // Other providers remain customizable while having updated DeepSeek V4.1-Flash-1214 presets
+        assertEquals("gpt-4.1", LlmProviderRegistry.resolveEffectiveModel("openai", "gpt-4.1"))
+        assertEquals(
+            "deepseek/deepseek-v4.1-flash-1214",
+            LlmProviderRegistry.findById("openrouter").defaultModel
+        )
+        assertEquals(
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            LlmProviderRegistry.findById("siliconflow").defaultModel
+        )
+
+        // Simulate loading a legacy v2 JSON config where thinkingEnabled/reasoningEffort didn't exist
+        val legacyV2 = DeepSeekAgentConfig(
+            configVersion = 2,
+            providerId = "deepseek",
+            apiKey = "sk-test-key",
+            baseUrl = "https://api.deepseek.com",
+            model = "deepseek-chat",
+            streamEnabled = false,
+            thinkingEnabled = false,
+            reasoningEffort = "",
+            providerProfiles = mapOf(
+                "deepseek" to ProviderCredential("sk-test-key", "https://api.deepseek.com", "deepseek-reasoner"),
+                "openrouter" to ProviderCredential("sk-or", "https://openrouter.ai/api/v1", "deepseek/deepseek-chat-v3-0324"),
+                "siliconflow" to ProviderCredential("sk-sf", "https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V3"),
+                "openai" to ProviderCredential("sk-oa", "https://api.openai.com/v1", "gpt-4o")
+            )
+        )
+        val migrated = AgentConfigStore.normalizeAgentConfig(legacyV2)
+        assertEquals(DeepSeekAgentConfig.CURRENT_CONFIG_VERSION, migrated.configVersion)
+        assertEquals("deepseek-flash", migrated.model)
+        assertFalse(migrated.streamEnabled) // preserved from v2
+        assertTrue(migrated.thinkingEnabled) // defaulted to true on v2 -> v3 migration
+        assertEquals("high", migrated.reasoningEffort)
+        assertEquals("deepseek-flash", migrated.providerProfiles["deepseek"]?.model)
+        assertEquals("deepseek/deepseek-v4.1-flash-1214", migrated.providerProfiles["openrouter"]?.model)
+        assertEquals("deepseek-ai/DeepSeek-V4.1-Flash-1214", migrated.providerProfiles["siliconflow"]?.model)
+        assertEquals("gpt-4o", migrated.providerProfiles["openai"]?.model)
+    }
+
+    @Test
+    fun deepSeekHarness_buildsThinkingRequestAndPreservesReasoningContentOnHistory() {
+        val history = listOf(
+            AgentUiMessage(role = "user", content = "帮我找书"),
+            AgentUiMessage(role = "assistant", content = "找到啦喵~", reasoning = "先检查本地书架"),
+            AgentUiMessage(role = "user", content = "再来一本"),
+            AgentUiMessage(role = "assistant", content = "好的喵~", reasoning = "")
+        )
+
+        val msgsWithReasoning = DeepSeekAgentHarness.buildInitialMessages(
+            systemPrompt = "sys",
+            historyMessages = history,
+            userInput = "继续",
+            includeReasoningContentOnHistory = true
+        )
+        assertEquals("先检查本地书架", msgsWithReasoning[2].asJsonObject.get("reasoning_content").asString)
+        assertTrue(msgsWithReasoning[4].asJsonObject.has("reasoning_content"))
+        assertEquals("", msgsWithReasoning[4].asJsonObject.get("reasoning_content").asString)
+
+        val msgsWithoutReasoning = DeepSeekAgentHarness.buildInitialMessages(
+            systemPrompt = "sys",
+            historyMessages = history,
+            userInput = "继续",
+            includeReasoningContentOnHistory = false
+        )
+        assertFalse(msgsWithoutReasoning[2].asJsonObject.has("reasoning_content"))
+
+        val tools = com.google.gson.JsonArray()
+
+        // DeepSeek with thinking enabled: forces deepseek-flash, sends thinking=enabled + reasoning_effort, omits temperature
+        val dsThinkingCfg = DeepSeekAgentConfig(
+            providerId = "deepseek",
+            model = "deepseek-chat", // even if tampered, must be forced to deepseek-flash
+            thinkingEnabled = true,
+            reasoningEffort = "max",
+            temperature = 0.7f
+        )
+        val dsThinkingBody = DeepSeekAgentHarness.buildChatCompletionRequestBody(dsThinkingCfg, msgsWithReasoning, tools)
+        assertEquals("deepseek-flash", dsThinkingBody.get("model").asString)
+        assertEquals("enabled", dsThinkingBody.getAsJsonObject("thinking").get("type").asString)
+        assertEquals("max", dsThinkingBody.get("reasoning_effort").asString)
+        assertFalse(dsThinkingBody.has("temperature"))
+
+        // DeepSeek with thinking disabled: forces deepseek-flash, sends thinking=disabled, omits reasoning_effort, includes temperature
+        val dsFastCfg = dsThinkingCfg.copy(thinkingEnabled = false)
+        val dsFastBody = DeepSeekAgentHarness.buildChatCompletionRequestBody(dsFastCfg, msgsWithoutReasoning, tools)
+        assertEquals("deepseek-flash", dsFastBody.get("model").asString)
+        assertEquals("disabled", dsFastBody.getAsJsonObject("thinking").get("type").asString)
+        assertFalse(dsFastBody.has("reasoning_effort"))
+        assertTrue(dsFastBody.has("temperature"))
+
+        // Non-DeepSeek provider does not receive DeepSeek thinking fields
+        val openAiCfg = DeepSeekAgentConfig(
+            providerId = "openai",
+            model = "gpt-4.1",
+            thinkingEnabled = true,
+            temperature = 0.5f
+        )
+        val openAiBody = DeepSeekAgentHarness.buildChatCompletionRequestBody(openAiCfg, msgsWithoutReasoning, tools)
+        assertEquals("gpt-4.1", openAiBody.get("model").asString)
+        assertFalse(openAiBody.has("thinking"))
+        assertFalse(openAiBody.has("reasoning_effort"))
+        assertTrue(openAiBody.has("temperature"))
+    }
 }

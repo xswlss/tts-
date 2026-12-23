@@ -163,13 +163,16 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         baseUrl: String,
         model: String,
         streamEnabled: Boolean,
+        thinkingEnabled: Boolean,
+        reasoningEffort: String,
         temperature: Float,
         maxToolSteps: Int
     ) {
         val preset = LlmProviderRegistry.findById(providerId)
         val cleanKey = apiKey.trim()
         val cleanUrl = baseUrl.trim().ifBlank { preset.defaultBaseUrl }
-        val cleanModel = model.trim().ifBlank { preset.defaultModel }
+        val cleanModel = LlmProviderRegistry.resolveEffectiveModel(preset.id, model)
+        val cleanEffort = LlmProviderRegistry.normalizeReasoningEffort(reasoningEffort)
 
         viewModelScope.launch {
             configStore.updateConfig { cur ->
@@ -189,12 +192,15 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                     baseUrl = cleanUrl,
                     model = cleanModel,
                     streamEnabled = streamEnabled,
+                    thinkingEnabled = thinkingEnabled,
+                    reasoningEffort = cleanEffort,
                     temperature = temperature.coerceIn(0f, 1.5f),
                     maxToolSteps = maxToolSteps.coerceIn(1, 20),
                     providerProfiles = updatedProfiles
                 )
             }
-            _toastMessage.value = "${preset.name} API 配置已保存"
+            val modelDisplay = LlmProviderRegistry.formatModelBadge(preset.id, cleanModel)
+            _toastMessage.value = "${preset.name}（$modelDisplay）配置已保存"
         }
     }
 
