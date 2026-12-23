@@ -1,6 +1,7 @@
 package com.example.agent
 
 import android.content.Context
+import android.util.Base64
 import com.example.data.local.BookEntity
 import com.example.data.local.BookSourceType
 import com.example.data.local.ChapterEntity
@@ -122,6 +123,8 @@ class BookAgentTools(
         "crawl_novel_to_local" -> "按站点/书源规则爬书"
         "download_url_to_local" -> "直链下载到本地书架"
         "list_local_books" -> "按条件筛选本地书架"
+        "search_book_cover" -> "精准搜索书籍封面"
+        "set_book_cover" -> "为书籍设置封面"
         "delete_local_book" -> "移出本地书架"
         "update_book_metadata_and_review" -> "更新书籍标签与简评"
         "upload_local_book_to_server" -> "上传书籍到服务器"
@@ -163,7 +166,7 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "search_novel_sources",
-                description = "升级版跨站找书与并发探活工具：优先查已导入书源，再跨搜索引擎找镜像站与 TXT 直链，自动跳过失效/反爬黑名单域名，并在工具内部【并发快速探测前 6 个候选站】是否真正可打开且含章节目录！直接返回 verifiedLive=true 的可用活站，大幅减少逐个试错。",
+                description = "升级版跨站找书与并发探活工具：优先查已导入书源，再跨搜索引擎精准带引号检索镜像站与 TXT 直链（自动过滤百科/游戏/分词污染结果），自动跳过失效/反爬黑名单域名，并在工具内部【并发快速探测前 6 个候选站】是否真正可打开且含章节目录！直接返回 verifiedLive=true 的可用活站，大幅减少逐个试错。",
                 props = mapOf(
                     "title" to prop("string", "准确书名，例如 '十日终焉' 或 '道诡异仙'"),
                     "author" to prop("string", "可选：作者名，可提高同名小说精准度"),
@@ -178,12 +181,39 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "web_search",
-                description = "全网关键词搜索（必应/搜狗/DDG），自动过滤失效/反爬黑名单域名并返回站点规则匹配等级。",
+                description = "全网关键词搜索（必应/搜狗/DDG），自动防中文分词污染（支持《书名》或双引号精确匹配并过滤百科/游戏/词典垃圾结果），自动过滤失效/反爬黑名单域名并返回站点规则匹配等级。",
                 props = mapOf(
-                    "query" to prop("string", "搜索关键词"),
+                    "query" to prop("string", "搜索关键词（搜具体书名建议用《书名》或加双引号）"),
+                    "exact_title" to prop("string", "可选：强制要求结果与该书名高度相关，过滤无关分词污染"),
                     "max_results" to prop("integer", "返回条数，默认 10，最大 15")
                 ),
                 required = listOf("query")
+            )
+        )
+        arr.add(
+            fnTool(
+                name = "search_book_cover",
+                description = "【精准找封面专用】多源精准检索小说/轻小说/出版书的高清封面图（依次检索 Bangumi 书籍库、用户已导入自定义书源、精准带引号必应图库与 Open Library），严格按书名相关性与竖版封面比例打分，彻底避免搜索引擎分词返回无关图片！找到合适图片后调用 set_book_cover 应用。",
+                props = mapOf(
+                    "title" to prop("string", "准确书名，例如 '我家女友没我可爱' 或 '圣女怎么可能是男孩子'"),
+                    "author" to prop("string", "可选：作者名，辅助提高匹配度"),
+                    "max_results" to prop("integer", "返回候选封面数量，默认 6，最大 12")
+                ),
+                required = listOf("title")
+            )
+        )
+        arr.add(
+            fnTool(
+                name = "set_book_cover",
+                description = "【为书籍设置/替换/清除封面】自动下载并校验封面图片（防 HTML 防盗链错误页），保存到手机本地离线加载，同时在已连接 VPS 服务器时自动同步上传至云端书库（备份 Google Drive 并同步给其他设备）。",
+                props = mapOf(
+                    "book_id" to prop("string", "目标书籍 ID（可从 list_local_books 或 server_list_books 获取）"),
+                    "image_url" to prop("string", "封面图片直链 URL（http/https，clear=true 时可省略）"),
+                    "referer" to prop("string", "可选：下载图片所需的 Referer 来源页 URL"),
+                    "sync_to_server" to prop("boolean", "是否同时上传同步至已连接的 VPS 服务器（默认 true）"),
+                    "clear" to prop("boolean", "设为 true 时清除该书现有封面（默认 false）")
+                ),
+                required = listOf("book_id")
             )
         )
         arr.add(
@@ -234,7 +264,7 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "list_local_books",
-                description = "查看或筛选手机本地书架中的书籍：支持关键词 query、多标签筛选 tags（AND/OR）、分类 category、最低评分 min_rating，并返回书架全部可用标签 availableTags。",
+                description = "查看或筛选手机本地书架中的书籍：支持关键词 query、多标签筛选 tags（AND/OR）、分类 category、最低评分 min_rating，并返回书架全部可用标签 availableTags 以及每本书是否有封面 hasCover。",
                 props = mapOf(
                     "query" to prop("string", "可选：按书名/作者/简介关键词筛选"),
                     "tags" to propArray("string", "可选：按多标签筛选，例如 ['玄幻', '完本']"),
@@ -296,7 +326,7 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "server_list_books",
-                description = "查询或筛选已连接的 VPS 服务器书库目录：支持关键词 query、多标签 tags（AND/OR）、分类 category 与最低评分 min_rating，并返回书库可用标签 availableTags。",
+                description = "查询或筛选已连接的 VPS 服务器书库目录：支持关键词 query、多标签 tags（AND/OR）、分类 category 与最低评分 min_rating，并返回书库可用标签 availableTags 与封面状态。",
                 props = mapOf(
                     "query" to prop("string", "可选：按书名/作者关键词过滤"),
                     "tags" to propArray("string", "可选：按多标签筛选，例如 ['科幻', '高口碑']"),
@@ -353,6 +383,8 @@ class BookAgentTools(
                 "search_book_sources" -> execSearchBookSources(args, onStatusUpdate)
                 "web_search" -> execWebSearch(args, onStatusUpdate)
                 "search_novel_sources" -> execSearchNovelSources(args, onStatusUpdate)
+                "search_book_cover" -> execSearchBookCover(args, onStatusUpdate)
+                "set_book_cover" -> execSetBookCover(args, onStatusUpdate)
                 "fetch_webpage" -> execFetchWebpage(args, onStatusUpdate)
                 "crawl_novel_to_local" -> execCrawlNovelToLocal(args, onStatusUpdate)
                 "download_url_to_local" -> execDownloadUrlToLocal(args, onStatusUpdate)
@@ -419,7 +451,7 @@ class BookAgentTools(
         val seenUrls = mutableSetOf<String>()
         for ((idx, q) in queries.withIndex()) {
             onStatus("正在按标签全网搜书单 (${idx + 1}/${queries.size})：$q")
-            val hits = runMultiEngineSearch(q, 8)
+            val hits = runMultiEngineSearch(q, 8, filterBookPollution = true).kept
             for (h in hits) {
                 val u = h["url"].orEmpty()
                 if (u.isNotBlank() && seenUrls.add(u)) {
@@ -515,6 +547,7 @@ class BookAgentTools(
                         "kind" to it.kind,
                         "intro" to it.intro,
                         "lastChapter" to it.lastChapter,
+                        "coverUrl" to it.coverUrl,
                         "sourceName" to it.sourceName,
                         "sourceUrl" to it.sourceUrl
                     )
@@ -595,17 +628,25 @@ class BookAgentTools(
         }.awaitAll().flatten()
     }
 
-    // ==================== 1. Web Search (Bing CN + Sogou + DuckDuckGo, Blocklist-Aware) ====================
+    // ==================== 1. Web Search (Bing CN + Sogou + DuckDuckGo, Anti-Pollution & Blocklist-Aware) ====================
     private fun execWebSearch(args: JsonObject, onStatus: (String) -> Unit): String {
         val query = args.str("query")
         require(query.isNotBlank()) { "搜索关键词 query 不能为空" }
+        val explicitTitle = args.str("exact_title").takeIf { it.isNotBlank() }
+        val autoTitle = explicitTitle ?: extractQuotedOrCoreTitle(query)
+        val filterPollution = explicitTitle != null || isBookOrCoverRelatedQuery(query)
         val maxResults = args.int("max_results", 10).coerceIn(1, 15)
-        onStatus("正在全网搜索「$query」...")
+        onStatus("正在全网精准搜索「$query」...")
 
-        val raw = runMultiEngineSearch(query, maxResults + 4)
+        val searchOutcome = runMultiEngineSearch(
+            query = query,
+            maxResults = maxResults + 4,
+            exactTitleHint = autoTitle,
+            filterBookPollution = filterPollution
+        )
         var skippedBlocked = 0
         val enriched = mutableListOf<Map<String, Any>>()
-        for (item in raw) {
+        for (item in searchOutcome.kept) {
             val url = item["url"].orEmpty()
             if (domainHealthStore.isBlocked(url)) {
                 skippedBlocked++
@@ -616,6 +657,9 @@ class BookAgentTools(
             val (tier, score) = NovelSiteRules.classifySourceUrl(url, title, snippet)
             val rule = NovelSiteRules.matchRule(url)
             val healthBonus = if (domainHealthStore.hasRecentSuccess(url)) 25 else 0
+            val relScore = if (!autoTitle.isNullOrBlank()) {
+                (computeChineseTitleRelevance(autoTitle, title, snippet) * 100).toInt()
+            } else 100
             enriched.add(
                 mapOf(
                     "title" to title,
@@ -624,6 +668,7 @@ class BookAgentTools(
                     "sourceTier" to tier,
                     "matchedRule" to rule.name,
                     "isProtectedOfficial" to rule.isProtectedPlatform,
+                    "titleRelevance" to relScore,
                     "score" to (score + healthBonus)
                 )
             )
@@ -634,7 +679,9 @@ class BookAgentTools(
             mapOf(
                 "ok" to true,
                 "query" to query,
+                "exactTitleFilter" to autoTitle.orEmpty(),
                 "count" to enriched.size,
+                "filteredPollutionCount" to searchOutcome.droppedCount,
                 "skippedBlockedHostsCount" to skippedBlocked,
                 "results" to enriched
             )
@@ -670,6 +717,7 @@ class BookAgentTools(
                         "author" to hit.author,
                         "url" to hit.bookUrl,
                         "host" to host,
+                        "coverUrl" to hit.coverUrl,
                         "snippet" to hit.intro.ifBlank { hit.lastChapter },
                         "sourceTier" to "imported_book_source",
                         "matchedRule" to "书源：${hit.sourceName}",
@@ -681,7 +729,7 @@ class BookAgentTools(
             }
         }
 
-        // Step 2: Multi-engine web search, filtering out protected official platforms & blacklisted dead domains
+        // Step 2: Multi-engine web search with strict anti-pollution quoting & relevance filtering
         val baseTerm = if (author.isNotBlank() && author != "佚名") "$cleanTitle $author" else cleanTitle
         val queries = buildList {
             add("$baseTerm 笔趣阁 最新章节 目录")
@@ -692,11 +740,18 @@ class BookAgentTools(
 
         val webCandidates = mutableListOf<Map<String, Any>>()
         var skippedBlockedHosts = 0
+        var filteredPollutionCount = 0
 
         for ((idx, q) in queries.withIndex()) {
-            onStatus("正在跨站搜索候选书源 (${idx + 1}/${queries.size})：$q")
-            val hits = runMultiEngineSearch(q, 8)
-            for (hit in hits) {
+            onStatus("正在跨站精准搜索候选书源 (${idx + 1}/${queries.size})：$q")
+            val searchOutcome = runMultiEngineSearch(
+                query = q,
+                maxResults = 8,
+                exactTitleHint = cleanTitle,
+                filterBookPollution = true
+            )
+            filteredPollutionCount += searchOutcome.droppedCount
+            for (hit in searchOutcome.kept) {
                 val url = hit["url"].orEmpty()
                 val title = hit["title"].orEmpty()
                 val snippet = hit["snippet"].orEmpty()
@@ -787,7 +842,7 @@ class BookAgentTools(
             liveCount > 0 ->
                 "并发预检已完成！已筛选出 $liveCount 个已验证可访问（verifiedLive=true）的活站/自定义书源，请直接选用排名第一的 verifiedLive 链接调用 crawl_novel_to_local 或 fetch_webpage，无需再去试失败站点！"
             else ->
-                "并发预检未找到可直接抓取的免拦截活站（已自动屏蔽 ${probeFailedSummary.size} 个失败/反爬域名，避免死循环）。【止损建议】请直接向主人汇报本次结果，不要再连续盲试未知网站；建议主人：1) 在「Agent 设置 → 自定义书源管理」导入可用 Legado 书源，或 2) 换关键词/书名或直接提供网页/TXT 链接。"
+                "并发预检未找到可直接抓取的免拦截活站（已自动屏蔽 ${probeFailedSummary.size} 个失败/反爬域名，并过滤 $filteredPollutionCount 条无关分词污染结果）。【止损建议】请直接向主人汇报本次结果，不要再连续盲试未知网站；建议主人：1) 在「Agent 设置 → 自定义书源管理」导入可用 Legado 书源，或 2) 换关键词/书名或直接提供网页/TXT 链接。"
         }
 
         return gson.toJson(
@@ -798,6 +853,7 @@ class BookAgentTools(
                 "count" to combined.size,
                 "verifiedLiveCount" to liveCount,
                 "crawlableMirrorCount" to combined.count { it["isProtectedOfficial"] == false },
+                "filteredPollutionCount" to filteredPollutionCount,
                 "skippedBlacklistedHostsCount" to skippedBlockedHosts,
                 "probedFailedHosts" to probeFailedSummary.take(6),
                 "stopLossTriggered" to (liveCount == 0),
@@ -923,7 +979,63 @@ class BookAgentTools(
         }.awaitAll()
     }
 
-    private fun runMultiEngineSearch(query: String, maxResults: Int): List<Map<String, String>> {
+    private fun runMultiEngineSearch(
+        query: String,
+        maxResults: Int,
+        exactTitleHint: String? = null,
+        filterBookPollution: Boolean = false
+    ): PollutionFilterOutcome {
+        val strictQuery = buildAntiPollutionSearchQuery(query, exactTitleHint, filterBookPollution)
+        val firstRaw = fetchRawMultiEngineSearch(strictQuery, maxResults + 6, includeDdg = exactTitleHint.isNullOrBlank())
+        val firstFiltered = filterPollutedSearchResults(
+            results = firstRaw,
+            exactTitleHint = exactTitleHint,
+            filterBookPollution = filterBookPollution,
+            rawQuery = query
+        )
+        var totalDropped = firstFiltered.droppedCount
+        val merged = mutableListOf<Map<String, String>>()
+        val seen = mutableSetOf<String>()
+        for (item in firstFiltered.kept) {
+            val u = item["url"].orEmpty()
+            if (u.isNotBlank() && seen.add(u)) merged.add(item)
+        }
+
+        // If strict exact-quoted query returned too few hits, retry unquoted query while STILL applying relevance filtering
+        if (merged.size < 3 && strictQuery != query) {
+            val fallbackRaw = fetchRawMultiEngineSearch(query, maxResults + 6, includeDdg = true)
+            val fallbackFiltered = filterPollutedSearchResults(
+                results = fallbackRaw,
+                exactTitleHint = exactTitleHint,
+                filterBookPollution = filterBookPollution,
+                rawQuery = query
+            )
+            totalDropped += fallbackFiltered.droppedCount
+            for (item in fallbackFiltered.kept) {
+                val u = item["url"].orEmpty()
+                if (u.isNotBlank() && seen.add(u)) merged.add(item)
+            }
+        }
+
+        val sorted = if (!exactTitleHint.isNullOrBlank()) {
+            merged.sortedByDescending { item ->
+                computeChineseTitleRelevance(
+                    exactTitleHint,
+                    item["title"].orEmpty(),
+                    item["snippet"].orEmpty()
+                )
+            }
+        } else {
+            merged
+        }
+        return PollutionFilterOutcome(kept = sorted.take(maxResults), droppedCount = totalDropped)
+    }
+
+    private fun fetchRawMultiEngineSearch(
+        query: String,
+        maxResults: Int,
+        includeDdg: Boolean
+    ): List<Map<String, String>> {
         val results = mutableListOf<Map<String, String>>()
         val seenUrls = mutableSetOf<String>()
 
@@ -971,7 +1083,7 @@ class BookAgentTools(
         }
 
         // 3. DuckDuckGo HTML fallback
-        if (results.size < 4) {
+        if (includeDdg && results.size < 4) {
             runCatching {
                 val encoded = URLEncoder.encode(query, "UTF-8")
                 val url = "https://html.duckduckgo.com/html/?q=$encoded"
@@ -1002,6 +1114,281 @@ class BookAgentTools(
             return runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(rawHref)
         }
         return if (rawHref.startsWith("//")) "https:$rawHref" else rawHref
+    }
+
+    // ==================== 1C. Precision Book Cover Search (Bangumi + Legado + Quoted Bing Image + OpenLibrary) ====================
+    private suspend fun execSearchBookCover(args: JsonObject, onStatus: (String) -> Unit): String {
+        val rawTitle = args.str("title")
+        require(rawTitle.isNotBlank()) { "请提供准确的书名 title" }
+        val cleanTitle = NovelSiteRules.cleanBookTitle(rawTitle).ifBlank { rawTitle }
+        val author = args.str("author")
+        val maxResults = args.int("max_results", 6).coerceIn(1, 12)
+
+        val candidates = mutableListOf<CoverSearchCandidate>()
+        val sourceStats = linkedMapOf<String, Int>()
+
+        // Source 1: Bangumi Public Book API (type=1 = Books / Light Novels / Novels)
+        onStatus("正在检索 Bangumi 书籍封面库：「$cleanTitle」...")
+        runCatching {
+            val encoded = URLEncoder.encode(cleanTitle, "UTF-8").replace("+", "%20")
+            val bgmUrl = "https://api.bgm.tv/search/subject/$encoded?type=1&responseGroup=small&max_results=8"
+            val req = Request.Builder()
+                .url(bgmUrl)
+                .header("User-Agent", "ai-free-audiobook/1.0 (https://github.com/xswlss/tts-)")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            probeClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    val parsed = parseBangumiCoverCandidates(body, cleanTitle)
+                    sourceStats["bangumi"] = parsed.size
+                    candidates.addAll(parsed)
+                }
+            }
+        }
+
+        // Source 2: User-imported Legado book sources (ruleSearch.coverUrl)
+        val enabledSources = bookSourceStore.getEnabledSources()
+        if (enabledSources.isNotEmpty()) {
+            onStatus("正在检索已导入自定义书源的书籍封面...")
+            val hits = queryBookSourcesByKeyword(enabledSources, cleanTitle, limitPerSource = 4)
+            var count = 0
+            for (h in hits) {
+                if (!h.coverUrl.startsWith("http", ignoreCase = true)) continue
+                val rel = computeChineseTitleRelevance(cleanTitle, h.title, h.intro)
+                if (rel < 0.45) continue
+                count++
+                candidates.add(
+                    CoverSearchCandidate(
+                        imageUrl = h.coverUrl,
+                        title = h.title,
+                        source = "book_source:${h.sourceName}",
+                        referer = h.bookUrl.ifBlank { h.sourceUrl },
+                        relevanceScore = rel,
+                        rankScore = (rel * 100.0 + 25.0)
+                    )
+                )
+            }
+            sourceStats["legado_sources"] = count
+        }
+
+        // Source 3: Exact-quoted Bing Image Search (strict relevance + portrait book-cover ratio scoring)
+        onStatus("正在精准检索必应书封图库：「\"$cleanTitle\" 封面」...")
+        runCatching {
+            val qStr = if (author.isNotBlank() && author != "佚名") {
+                "\"$cleanTitle\" \"$author\" 小说 封面"
+            } else {
+                "\"$cleanTitle\" 小说 封面"
+            }
+            val bingImgUrl = "https://cn.bing.com/images/search?q=${URLEncoder.encode(qStr, "UTF-8")}&first=1&tsc=ImageHoverTitle"
+            val fetched = fetchTextAutoCharset(bingImgUrl, client = probeClient)
+            if (fetched.statusCode in 200..299) {
+                val parsed = parseBingImageCandidates(fetched.text, cleanTitle, author)
+                sourceStats["bing_images"] = parsed.size
+                candidates.addAll(parsed)
+            }
+        }
+
+        // Source 4: Open Library Cover API fallback (great for published / English / translated titles)
+        if (candidates.size < 3 || cleanTitle.any { it in 'a'..'z' || it in 'A'..'Z' }) {
+            onStatus("正在补充检索 Open Library 封面库...")
+            runCatching {
+                val olUrl = "https://openlibrary.org/search.json?title=${URLEncoder.encode(cleanTitle, "UTF-8")}&limit=6"
+                val fetched = fetchTextAutoCharset(olUrl, client = probeClient)
+                if (fetched.statusCode in 200..299) {
+                    val parsed = parseOpenLibraryCoverCandidates(fetched.text, cleanTitle)
+                    sourceStats["open_library"] = parsed.size
+                    candidates.addAll(parsed)
+                }
+            }
+        }
+
+        val deduped = candidates
+            .distinctBy { it.imageUrl }
+            .sortedByDescending { it.rankScore }
+            .take(maxResults)
+
+        return gson.toJson(
+            mapOf(
+                "ok" to true,
+                "title" to cleanTitle,
+                "author" to author,
+                "count" to deduped.size,
+                "sourceStats" to sourceStats,
+                "candidates" to deduped.map { c ->
+                    mapOf(
+                        "imageUrl" to c.imageUrl,
+                        "title" to c.title,
+                        "source" to c.source,
+                        "width" to c.width,
+                        "height" to c.height,
+                        "referer" to c.referer,
+                        "relevancePercent" to (c.relevanceScore * 100).toInt()
+                    )
+                },
+                "hint" to if (deduped.isNotEmpty()) {
+                    "已找到 ${deduped.size} 张与《$cleanTitle》高相关的候选封面（已自动剔除分词污染与非竖版杂图）。请挑选相关性最高且清晰的 imageUrl，直接调用 set_book_cover(book_id, image_url, referer) 为书籍应用封面！"
+                } else {
+                    "暂未检索到与《$cleanTitle》高匹配的正规书封（已拦截低相关污染图）。可尝试去掉副标题/别名再调一次 search_book_cover，或让主人直接提供封面图链接。"
+                }
+            )
+        )
+    }
+
+    // ==================== 1D. Apply / Download / Sync Book Cover ====================
+    private suspend fun execSetBookCover(args: JsonObject, onStatus: (String) -> Unit): String {
+        val bookId = args.str("book_id")
+        require(bookId.isNotBlank()) { "请提供目标书籍的 book_id" }
+        val clear = args.bool("clear", false)
+        val syncToServer = args.bool("sync_to_server", true)
+        val imageUrl = args.str("image_url")
+        val explicitReferer = args.str("referer").takeIf { it.isNotBlank() }
+
+        val localBook = repository.getBookById(bookId)
+        val prefs = repository.preferences.preferencesFlow.first()
+        if (localBook == null && !prefs.isCloudApproved) {
+            error("本地书架未找到书籍 $bookId，且当前未连接 VPS 服务器。")
+        }
+
+        val coversDir = File(context.filesDir, "covers").apply { mkdirs() }
+        val bookLabel = localBook?.title ?: bookId
+
+        if (clear) {
+            onStatus("正在清除《$bookLabel》封面...")
+            localBook?.coverUrl?.let { oldPath ->
+                val oldFile = File(oldPath)
+                if (oldFile.exists() && oldFile.parentFile?.absolutePath == coversDir.absolutePath) {
+                    runCatching { oldFile.delete() }
+                }
+            }
+            if (localBook != null) {
+                repository.updateBookCover(bookId, null)
+            }
+            var syncedToServer = false
+            var serverNote = ""
+            if (syncToServer && prefs.isCloudApproved) {
+                val res = repository.mcpClient.agentSetServerBookCover(
+                    baseUrl = prefs.mcpServerUrl,
+                    deviceId = prefs.deviceId,
+                    deviceToken = prefs.deviceToken,
+                    bookId = bookId,
+                    payload = mapOf("clear" to true)
+                )
+                if (res.isSuccess) {
+                    syncedToServer = true
+                } else {
+                    serverNote = res.exceptionOrNull()?.message.orEmpty()
+                }
+            }
+            return gson.toJson(
+                mapOf(
+                    "ok" to true,
+                    "cleared" to true,
+                    "bookId" to bookId,
+                    "title" to bookLabel,
+                    "syncedToServer" to syncedToServer,
+                    "serverSyncNote" to serverNote
+                )
+            )
+        }
+
+        require(imageUrl.startsWith("http://", ignoreCase = true) || imageUrl.startsWith("https://", ignoreCase = true)) {
+            "请提供有效的 http/https 封面图片链接 image_url，或设置 clear=true 清除封面"
+        }
+
+        onStatus("正在下载并校验《$bookLabel》封面图...")
+        val originRef = explicitReferer ?: runCatching {
+            val u = URI(imageUrl)
+            "${u.scheme}://${u.authority}/"
+        }.getOrNull()
+
+        val req = Request.Builder()
+            .url(imageUrl)
+            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .apply { if (!originRef.isNullOrBlank()) header("Referer", originRef) }
+            .get()
+            .build()
+
+        val imageBytes = crawlClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("下载封面图片失败 (HTTP ${resp.code})，请换一张候选图重试")
+            val body = resp.body ?: error("封面图片响应为空")
+            val maxCoverBytes = 10 * 1024 * 1024
+            val contentLen = body.contentLength()
+            if (contentLen > maxCoverBytes) error("封面图片过大（超过 10 MB），请换一张较小的图片")
+            val bytes = body.bytes()
+            if (bytes.size > maxCoverBytes) error("封面图片超过 10 MB 限制")
+            bytes
+        }
+
+        val format = detectImageFormatFromBytes(imageBytes)
+            ?: error("下载到的内容不是有效图片（可能是防盗链 HTML 错误页），请换一张候选封面链接重试")
+
+        val safeSlug = bookId.replace(Regex("[^a-zA-Z0-9._-]+"), "_").take(64).ifBlank { "book" }
+        // Remove previous local cover file for this book if present
+        localBook?.coverUrl?.let { oldPath ->
+            val oldFile = File(oldPath)
+            if (oldFile.exists() && oldFile.parentFile?.absolutePath == coversDir.absolutePath) {
+                runCatching { oldFile.delete() }
+            }
+        }
+        val outFile = File(coversDir, "${safeSlug}_${System.currentTimeMillis()}.${format.ext}")
+        outFile.writeBytes(imageBytes)
+
+        var updatedLocal = false
+        if (localBook != null) {
+            repository.updateBookCover(bookId, outFile.absolutePath)
+            updatedLocal = true
+        }
+
+        var syncedToServer = false
+        var serverCoverUrl: String? = null
+        var serverNote = ""
+        if (syncToServer && prefs.isCloudApproved) {
+            onStatus("正在将《$bookLabel》封面同步至 VPS 服务器...")
+            val b64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
+            val res = repository.mcpClient.agentSetServerBookCover(
+                baseUrl = prefs.mcpServerUrl,
+                deviceId = prefs.deviceId,
+                deviceToken = prefs.deviceToken,
+                bookId = bookId,
+                payload = mapOf(
+                    "imageBase64" to b64,
+                    "mimeType" to format.mimeType
+                )
+            )
+            if (res.isSuccess) {
+                syncedToServer = true
+                serverCoverUrl = res.getOrNull()?.get("coverUrl")?.takeIf { !it.isJsonNull }?.asString
+                if (!updatedLocal) {
+                    runCatching { repository.syncWithMcp() }
+                }
+            } else {
+                val errMsg = res.exceptionOrNull()?.message.orEmpty()
+                serverNote = if (errMsg.contains("404") || errMsg.contains("不存在")) {
+                    "该书目前仅保存在手机本地，未同步到服务器（可先上传书籍后再同步封面）"
+                } else {
+                    "服务器封面同步未完成：$errMsg"
+                }
+            }
+        }
+
+        return gson.toJson(
+            mapOf(
+                "ok" to true,
+                "bookId" to bookId,
+                "title" to bookLabel,
+                "updatedLocal" to updatedLocal,
+                "localCoverPath" to outFile.absolutePath,
+                "mimeType" to format.mimeType,
+                "fileSizeBytes" to imageBytes.size,
+                "syncedToServer" to syncedToServer,
+                "serverCoverUrl" to serverCoverUrl.orEmpty(),
+                "serverSyncNote" to serverNote,
+                "message" to "已为《$bookLabel》设置新封面${if (syncedToServer) "并同步托管到 VPS 服务器" else "（已保存在手机本地）"}，返回书架即可看到新封面！"
+            )
+        )
     }
 
     // ==================== 2. Fetch Webpage (Custom Book Source + Site Rules + WebView JS Fallback) ====================
@@ -1673,6 +2060,8 @@ class BookAgentTools(
                 "title" to b.title,
                 "author" to b.author,
                 "category" to b.category,
+                "hasCover" to !b.coverUrl.isNullOrBlank(),
+                "coverUrl" to b.coverUrl.orEmpty(),
                 "tags" to parseStoredTags(b.aiTagsJson),
                 "sourceType" to b.sourceType,
                 "isLocal" to b.isLocal,
@@ -2203,6 +2592,375 @@ class BookAgentTools(
                         "referenceUrl" to agg.referenceUrl
                     )
                 }
+        }
+
+        // ==================== Anti-Pollution Search & Cover Parsing Helpers ====================
+        internal data class ImageFormatInfo(
+            val mimeType: String,
+            val ext: String
+        )
+
+        internal data class PollutionFilterOutcome(
+            val kept: List<Map<String, String>>,
+            val droppedCount: Int
+        )
+
+        internal data class CoverSearchCandidate(
+            val imageUrl: String,
+            val title: String,
+            val source: String,
+            val width: Int = 0,
+            val height: Int = 0,
+            val referer: String = "",
+            val relevanceScore: Double = 0.0,
+            val rankScore: Double = 0.0
+        )
+
+        private val QUOTED_PHRASE_REGEX = Regex("[\"“”「」『』《》]([^\"“”「」『』《》]{2,36})[\"“”「」『』《》]")
+
+        private val BOOK_CONTEXT_KEYWORDS = listOf(
+            "小说", "轻小说", "封面", "书封", "全本", "笔趣阁", "最新章节", "目录", "在线阅读", "txt", "epub", "免费阅读"
+        )
+
+        private val EXPLICIT_WIKI_INTENT_KEYWORDS = listOf(
+            "百科", "wiki", "wikipedia", "翻译", "词典", "字典", "minecraft", "我的世界"
+        )
+
+        internal val POLLUTION_HOST_KEYWORDS = listOf(
+            "baike.baidu.com",
+            "wikipedia.org",
+            "wiktionary.org",
+            "minecraft.net",
+            "bing.com/dict",
+            "bing.com/translator",
+            "zdic.net",
+            "iciba.com",
+            "youdao.com",
+            "fanyi.baidu.com",
+            "zhidao.baidu.com",
+            "wenwen.sogou.com",
+            "baike.sogou.com",
+            "baike.so.com",
+            "britannica.com",
+            "merriam-webster.com"
+        )
+
+        internal fun detectImageFormatFromBytes(bytes: ByteArray): ImageFormatInfo? {
+            if (bytes.size < 12) return null
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            // JPEG: FF D8 FF
+            if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return ImageFormatInfo("image/jpeg", "jpg")
+            // PNG: 89 50 4E 47
+            if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return ImageFormatInfo("image/png", "png")
+            // GIF: GIF8
+            if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return ImageFormatInfo("image/gif", "gif")
+            // WebP: RIFF....WEBP
+            val b8 = bytes[8].toInt() and 0xFF
+            val b9 = bytes[9].toInt() and 0xFF
+            val b10 = bytes[10].toInt() and 0xFF
+            val b11 = bytes[11].toInt() and 0xFF
+            if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+                b8 == 0x57 && b9 == 0x45 && b10 == 0x42 && b11 == 0x50
+            ) {
+                return ImageFormatInfo("image/webp", "webp")
+            }
+            // BMP: 42 4D
+            if (b0 == 0x42 && b1 == 0x4D) return ImageFormatInfo("image/bmp", "bmp")
+            return null
+        }
+
+        internal fun isBookOrCoverRelatedQuery(query: String): Boolean {
+            val lower = query.lowercase(Locale.US)
+            return BOOK_TITLE_QUOTE_REGEX.containsMatchIn(query) ||
+                BOOK_CONTEXT_KEYWORDS.any { lower.contains(it) }
+        }
+
+        internal fun extractQuotedOrCoreTitle(query: String): String? {
+            val match = QUOTED_PHRASE_REGEX.find(query)
+            if (match != null) {
+                val extracted = match.groupValues[1].trim()
+                if (extracted.length >= 2) return extracted
+            }
+            // Heuristic: if query ends with book/cover suffix like "我家女友没我可爱 小说 封面", extract leading title
+            val trimmed = query.trim()
+            val stripped = trimmed
+                .replace(Regex("\\s+(?:轻小说|小说|封面|书封|全本|笔趣阁|最新章节|目录|在线阅读|免费阅读|txt|epub|下载|高清|图片|壁纸).*$", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (stripped.length in 3..28 && stripped != trimmed && !stripped.contains(" ")) {
+                return stripped
+            }
+            return null
+        }
+
+        internal fun buildAntiPollutionSearchQuery(
+            rawQuery: String,
+            exactTitleHint: String?,
+            filterBookPollution: Boolean
+        ): String {
+            var q = rawQuery.trim()
+            val title = exactTitleHint?.trim().orEmpty()
+            if (title.length >= 2) {
+                val quoted = "\"$title\""
+                val angleQuoted = "《$title》"
+                q = when {
+                    q.contains(quoted) -> q
+                    q.contains(angleQuoted) -> q.replace(angleQuoted, quoted)
+                    q.contains(title) -> q.replaceFirst(title, quoted)
+                    else -> "$quoted $q"
+                }
+            }
+            if (filterBookPollution) {
+                val lower = rawQuery.lowercase(Locale.US)
+                val wantsWiki = EXPLICIT_WIKI_INTENT_KEYWORDS.any { lower.contains(it) }
+                if (!wantsWiki && !q.contains("-site:baike.baidu.com")) {
+                    q = "$q -site:baike.baidu.com -site:wikipedia.org -site:minecraft.net -site:zhidao.baidu.com"
+                }
+            }
+            return q.trim()
+        }
+
+        internal fun normalizeForRelevance(text: String): String {
+            if (text.isBlank()) return ""
+            val sb = StringBuilder(text.length)
+            for (ch in text.lowercase(Locale.US)) {
+                if (ch.isLetterOrDigit() || ch in '\u4E00'..'\u9FFF' || ch in '\u3040'..'\u30FF') {
+                    sb.append(ch)
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun longestCommonSubstringLen(a: String, b: String): Int {
+            if (a.isEmpty() || b.isEmpty()) return 0
+            val m = a.length
+            val n = b.length
+            var prev = IntArray(n + 1)
+            var curr = IntArray(n + 1)
+            var best = 0
+            for (i in 1..m) {
+                val ca = a[i - 1]
+                for (j in 1..n) {
+                    if (ca == b[j - 1]) {
+                        val v = prev[j - 1] + 1
+                        curr[j] = v
+                        if (v > best) best = v
+                    } else {
+                        curr[j] = 0
+                    }
+                }
+                val tmp = prev
+                prev = curr
+                curr = tmp
+                curr.fill(0)
+            }
+            return best
+        }
+
+        /**
+         * Computes [0.0, 1.0] relevance between a target book title and a search candidate's title+snippet.
+         * Uses exact containment + longest common substring + character bigram coverage so single-character
+         * or partial-word splits (e.g. "我" in "我的世界", "圣女" in "圣女贞德") score near 0 and get rejected.
+         */
+        internal fun computeChineseTitleRelevance(
+            targetTitle: String,
+            candidateTitle: String,
+            candidateSnippet: String = ""
+        ): Double {
+            val target = normalizeForRelevance(targetTitle)
+            if (target.isEmpty()) return 1.0
+            val candT = normalizeForRelevance(candidateTitle)
+            val candS = normalizeForRelevance(candidateSnippet)
+            if (candT.isEmpty() && candS.isEmpty()) return 0.0
+
+            if (candT.contains(target)) return 1.0
+            if (candS.contains(target)) return 0.86
+
+            val lcsTitle = longestCommonSubstringLen(target, candT)
+            val lcsSnippet = longestCommonSubstringLen(target, candS)
+            val titleLcsRatio = lcsTitle.toDouble() / target.length
+            val snippetLcsRatio = lcsSnippet.toDouble() / target.length
+
+            if (target.length < 2) {
+                return maxOf(titleLcsRatio, snippetLcsRatio * 0.85)
+            }
+
+            val bigrams = linkedSetOf<String>()
+            for (i in 0 until target.length - 1) {
+                bigrams.add(target.substring(i, i + 2))
+            }
+            val titleBigramCov = bigrams.count { candT.contains(it) }.toDouble() / bigrams.size
+            val combinedBigramCov = bigrams.count { candT.contains(it) || candS.contains(it) }.toDouble() / bigrams.size
+
+            val titleScore = 0.55 * titleLcsRatio + 0.45 * titleBigramCov
+            val combinedScore = 0.50 * maxOf(titleLcsRatio, snippetLcsRatio * 0.90) + 0.50 * combinedBigramCov
+            return maxOf(titleScore, combinedScore * 0.92).coerceIn(0.0, 1.0)
+        }
+
+        internal fun isPollutedHost(url: String): Boolean {
+            val lower = url.lowercase(Locale.US)
+            return POLLUTION_HOST_KEYWORDS.any { lower.contains(it) }
+        }
+
+        internal fun filterPollutedSearchResults(
+            results: List<Map<String, String>>,
+            exactTitleHint: String?,
+            filterBookPollution: Boolean,
+            rawQuery: String = ""
+        ): PollutionFilterOutcome {
+            if (results.isEmpty()) return PollutionFilterOutcome(emptyList(), 0)
+            val lowerQuery = rawQuery.lowercase(Locale.US)
+            val wantsWiki = EXPLICIT_WIKI_INTENT_KEYWORDS.any { lowerQuery.contains(it) }
+            val normalizedTarget = normalizeForRelevance(exactTitleHint.orEmpty())
+            val minRelevance = when {
+                normalizedTarget.isEmpty() -> 0.0
+                normalizedTarget.length <= 3 -> 0.55
+                else -> 0.42
+            }
+
+            val kept = mutableListOf<Map<String, String>>()
+            var dropped = 0
+            for (item in results) {
+                val url = item["url"].orEmpty()
+                val title = item["title"].orEmpty()
+                val snippet = item["snippet"].orEmpty()
+
+                if (filterBookPollution && !wantsWiki && isPollutedHost(url)) {
+                    dropped++
+                    continue
+                }
+                if (normalizedTarget.isNotEmpty()) {
+                    val rel = computeChineseTitleRelevance(normalizedTarget, title, snippet)
+                    if (rel < minRelevance) {
+                        dropped++
+                        continue
+                    }
+                }
+                kept.add(item)
+            }
+            return PollutionFilterOutcome(kept = kept, droppedCount = dropped)
+        }
+
+        internal fun parseBangumiCoverCandidates(jsonStr: String, targetTitle: String): List<CoverSearchCandidate> {
+            val root = runCatching { JsonParser.parseString(jsonStr).asJsonObject }.getOrNull() ?: return emptyList()
+            val list = root.get("list")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+            val out = mutableListOf<CoverSearchCandidate>()
+            for (el in list) {
+                if (!el.isJsonObject) continue
+                val obj = el.asJsonObject
+                val nameCn = obj.get("name_cn")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val nameOrig = obj.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val displayName = nameCn.ifBlank { nameOrig }
+                if (displayName.isBlank()) continue
+
+                val images = obj.get("images")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val rawImg = listOf("large", "common", "medium")
+                    .firstNotNullOfOrNull { k -> images.get(k)?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotBlank() } }
+                    ?: continue
+                val imgUrl = rawImg.replaceFirst("http://lain.bgm.tv", "https://lain.bgm.tv")
+                if (!imgUrl.startsWith("http", ignoreCase = true)) continue
+
+                val rel = maxOf(
+                    computeChineseTitleRelevance(targetTitle, nameCn),
+                    computeChineseTitleRelevance(targetTitle, nameOrig)
+                )
+                if (rel < 0.45) continue
+
+                val subjectUrl = obj.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                out.add(
+                    CoverSearchCandidate(
+                        imageUrl = imgUrl,
+                        title = displayName,
+                        source = "bangumi",
+                        referer = subjectUrl.ifBlank { "https://bgm.tv/" },
+                        relevanceScore = rel,
+                        rankScore = rel * 100.0 + 35.0
+                    )
+                )
+            }
+            return out
+        }
+
+        internal fun parseBingImageCandidates(
+            html: String,
+            targetTitle: String,
+            author: String = ""
+        ): List<CoverSearchCandidate> {
+            val doc = Jsoup.parse(html, "https://cn.bing.com/")
+            val out = mutableListOf<CoverSearchCandidate>()
+            val seen = mutableSetOf<String>()
+            for (a in doc.select("a.iusc")) {
+                val mAttr = a.attr("m").trim()
+                if (mAttr.isBlank()) continue
+                val mObj = runCatching { JsonParser.parseString(mAttr).asJsonObject }.getOrNull() ?: continue
+                val murl = mObj.get("murl")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                if (!murl.startsWith("http://", true) && !murl.startsWith("https://", true)) continue
+                if (!seen.add(murl)) continue
+
+                val purl = mObj.get("purl")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                if (isPollutedHost(murl) || isPollutedHost(purl)) continue
+
+                val title = mObj.get("t")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val desc = mObj.get("desc")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val rel = computeChineseTitleRelevance(targetTitle, title, desc)
+                if (rel < 0.45) continue
+
+                val w = runCatching { mObj.get("w")?.asInt ?: 0 }.getOrDefault(0)
+                val h = runCatching { mObj.get("h")?.asInt ?: 0 }.getOrDefault(0)
+                if ((w in 1..119) || (h in 1..149)) continue
+
+                val aspectBonus = when {
+                    w > 0 && h > 0 && h.toDouble() / w.toDouble() in 1.15..1.95 -> 24.0
+                    w > 0 && h > 0 && h >= w -> 10.0
+                    w > 0 && h > 0 && w > h * 1.4 -> -18.0
+                    else -> 0.0
+                }
+                val authorBonus = if (author.isNotBlank() && (title.contains(author) || desc.contains(author))) 8.0 else 0.0
+                val coverKeywordBonus = if (title.contains("封面") || title.contains("小说") || title.contains("轻小说")) 6.0 else 0.0
+
+                out.add(
+                    CoverSearchCandidate(
+                        imageUrl = murl,
+                        title = title.ifBlank { targetTitle },
+                        source = "bing_images",
+                        width = w,
+                        height = h,
+                        referer = purl.ifBlank { "https://cn.bing.com/" },
+                        relevanceScore = rel,
+                        rankScore = rel * 100.0 + aspectBonus + authorBonus + coverKeywordBonus
+                    )
+                )
+            }
+            return out
+        }
+
+        internal fun parseOpenLibraryCoverCandidates(jsonStr: String, targetTitle: String): List<CoverSearchCandidate> {
+            val root = runCatching { JsonParser.parseString(jsonStr).asJsonObject }.getOrNull() ?: return emptyList()
+            val docs = root.get("docs")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+            val out = mutableListOf<CoverSearchCandidate>()
+            for (el in docs) {
+                if (!el.isJsonObject) continue
+                val obj = el.asJsonObject
+                val coverId = runCatching { obj.get("cover_i")?.asLong ?: 0L }.getOrDefault(0L)
+                if (coverId <= 0L) continue
+                val docTitle = obj.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                if (docTitle.isBlank()) continue
+                val rel = computeChineseTitleRelevance(targetTitle, docTitle)
+                if (rel < 0.45) continue
+                out.add(
+                    CoverSearchCandidate(
+                        imageUrl = "https://covers.openlibrary.org/b/id/$coverId-L.jpg",
+                        title = docTitle,
+                        source = "open_library",
+                        referer = "https://openlibrary.org/",
+                        relevanceScore = rel,
+                        rankScore = rel * 100.0 + 20.0
+                    )
+                )
+            }
+            return out
         }
     }
 }

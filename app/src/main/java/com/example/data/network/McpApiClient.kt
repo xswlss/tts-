@@ -1046,6 +1046,34 @@ class McpApiClient {
         }
     }
 
+    suspend fun agentSetServerBookCover(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String,
+        payload: Map<String, Any?>
+    ): Result<JsonObject> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先在「MewCP 云端连接」绑定并通过服务端审批"))
+        }
+        runCatching {
+            val encodedId = URLEncoder.encode(bookId, "UTF-8").replace("+", "%20")
+            val req = buildRequest(
+                baseUrl,
+                "/api/agent/books/$encodedId/cover",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(payload)
+            )
+            downloadClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "设置服务器书籍封面失败")
+                gson.fromJson(bodyStr, JsonObject::class.java) ?: JsonObject()
+            }
+        }
+    }
+
     private fun guessDownloadFileName(contentDisposition: String?, url: String): String {
         if (!contentDisposition.isNullOrBlank()) {
             val utf8 = Regex("filename\\*=UTF-8''([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
@@ -1070,11 +1098,17 @@ fun BookEntity.toSyncDto(gson: Gson): SyncBookDto {
         gson.fromJson<List<String>>(aiTagsJson, type) ?: emptyList()
     }.getOrDefault(emptyList())
 
+    val syncSafeCoverUrl = coverUrl?.trim()?.takeIf { url ->
+        url.startsWith("http://", ignoreCase = true) ||
+            url.startsWith("https://", ignoreCase = true) ||
+            url.startsWith("/api/")
+    }
+
     return SyncBookDto(
         id = id,
         title = title,
         author = author,
-        coverUrl = coverUrl,
+        coverUrl = syncSafeCoverUrl,
         description = description,
         sourceType = sourceType,
         sourceId = sourceId,

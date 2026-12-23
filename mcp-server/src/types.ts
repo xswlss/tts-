@@ -21,6 +21,12 @@ export interface BookRecord {
   cloudFilePath?: string;
   /** Relative path for structured chapters JSON inside Google Drive remote root */
   cloudChaptersJsonPath?: string;
+  /** Local cached path of hosted book cover image under BOOKS_DIR/covers */
+  localCoverPath?: string;
+  /** Relative Google Drive path for hosted cover image */
+  cloudCoverPath?: string;
+  /** MIME type of hosted cover image */
+  coverMimeType?: string;
   totalWordCount: number;
   totalChapters: number;
   currentChapterIndex: number;

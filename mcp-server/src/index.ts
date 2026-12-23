@@ -12,6 +12,7 @@ import { AppUpdateManager } from "./appUpdate.js";
 import { createAudiobookMcpServer } from "./mcpTools.js";
 import { fetchWebPageSafe, importBookFromUrl, pushBookText } from "./downloader.js";
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
+import { resolveHostedCoverFile, setBookCover } from "./bookCover.js";
 import { AudioJobManager } from "./audioJobs.js";
 import { ColabHeadlessDispatcher, normalizeEnginePreference } from "./colabDispatcher.js";
 import { BookRecord, ClientDownloadTaskStatus, DeviceApprovalStatus } from "./types.js";
@@ -432,6 +433,69 @@ app.get("/api/books/:id/chapters", deviceAuthMiddleware, async (req: Request, re
     res.json({ ok: true, chapters });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message ?? "Failed to load chapters" });
+  }
+});
+
+// ==================== Book Cover Hosting & External REST Cover Endpoint ====================
+app.get("/api/books/:id/cover", async (req: Request, res: Response) => {
+  try {
+    const bookId = decodeURIComponent(String(req.params.id));
+    const book = store.getBook(bookId);
+    if (!book) {
+      res.status(404).json({ ok: false, error: "Book not found" });
+      return;
+    }
+    const resolved = await resolveHostedCoverFile(book, cloudStorage, BOOKS_DIR);
+    if (resolved && fs.existsSync(resolved.filePath)) {
+      res.setHeader("Content-Type", resolved.mimeType);
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      fs.createReadStream(resolved.filePath).pipe(res);
+      return;
+    }
+    if (book.coverUrl && /^https?:\/\//i.test(book.coverUrl)) {
+      res.redirect(302, book.coverUrl);
+      return;
+    }
+    res.status(404).json({ ok: false, error: "Book cover not found" });
+  } catch (err: any) {
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, error: err?.message ?? "Failed to serve book cover" });
+    }
+  }
+});
+
+app.post("/api/books/:id/cover", mcpAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = decodeURIComponent(String(req.params.id));
+    const headers =
+      req.body?.headers && typeof req.body.headers === "object"
+        ? (req.body.headers as Record<string, string>)
+        : undefined;
+    const result = await setBookCover(store, cloudStorage, BOOKS_DIR, {
+      bookId,
+      imageUrl: typeof req.body?.imageUrl === "string" ? req.body.imageUrl : undefined,
+      headers,
+      downloadToServer: typeof req.body?.downloadToServer === "boolean" ? req.body.downloadToServer : true,
+      imageBase64: typeof req.body?.imageBase64 === "string" ? req.body.imageBase64 : undefined,
+      mimeType: typeof req.body?.mimeType === "string" ? req.body.mimeType : undefined,
+      serverFilePath: typeof req.body?.serverFilePath === "string" ? req.body.serverFilePath : undefined,
+      clear: Boolean(req.body?.clear),
+    });
+    res.json({
+      ok: true,
+      bookId: result.book.id,
+      title: result.book.title,
+      coverUrl: result.coverUrl,
+      hostedOnServer: result.hostedOnServer,
+      cloudUploaded: result.cloudUploaded,
+      mimeType: result.mimeType ?? null,
+      fileSizeBytes: result.fileSizeBytes ?? null,
+      revision: store.getRevision(),
+    });
+  } catch (err: any) {
+    const msg = err?.message ?? String(err);
+    const status = msg.includes("不存在") ? 404 : 400;
+    res.status(status).json({ ok: false, error: msg });
   }
 });
 
@@ -933,6 +997,8 @@ app.get("/api/agent/books", deviceAuthMiddleware, async (req: Request, res: Resp
       author: b.author,
       category: b.category ?? "",
       description: (b.description ?? "").slice(0, 160),
+      coverUrl: b.coverUrl ?? null,
+      hasCover: Boolean(b.coverUrl && b.coverUrl.trim()),
       sourceType: b.sourceType,
       totalChapters: b.totalChapters,
       totalWordCount: b.totalWordCount,
@@ -1071,6 +1137,10 @@ app.patch("/api/agent/books/:id", deviceAuthMiddleware, (req: Request, res: Resp
     author: typeof req.body?.author === "string" && req.body.author.trim() ? req.body.author.trim() : existing.author,
     category: typeof req.body?.category === "string" ? req.body.category.trim() : existing.category,
     description: typeof req.body?.description === "string" ? req.body.description.trim() : existing.description,
+    coverUrl:
+      typeof req.body?.coverUrl === "string"
+        ? req.body.coverUrl.trim() || null
+        : existing.coverUrl,
     aiTags: Array.isArray(req.body?.aiTags) ? req.body.aiTags.map(String) : existing.aiTags,
     aiReviewSummary:
       typeof req.body?.aiReviewSummary === "string" ? req.body.aiReviewSummary : existing.aiReviewSummary,
@@ -1085,6 +1155,40 @@ app.patch("/api/agent/books/:id", deviceAuthMiddleware, (req: Request, res: Resp
   };
   const saved = store.upsertBook(updatedRecord, { forceOverwriteMeta: true, emitReason: "book_updated" });
   res.json({ ok: Boolean(saved), book: saved, revision: store.getRevision() });
+});
+
+app.post("/api/agent/books/:id/cover", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = decodeURIComponent(String(req.params.id));
+    const headers =
+      req.body?.headers && typeof req.body.headers === "object"
+        ? (req.body.headers as Record<string, string>)
+        : undefined;
+    const result = await setBookCover(store, cloudStorage, BOOKS_DIR, {
+      bookId,
+      imageUrl: typeof req.body?.imageUrl === "string" ? req.body.imageUrl : undefined,
+      headers,
+      downloadToServer: typeof req.body?.downloadToServer === "boolean" ? req.body.downloadToServer : true,
+      imageBase64: typeof req.body?.imageBase64 === "string" ? req.body.imageBase64 : undefined,
+      mimeType: typeof req.body?.mimeType === "string" ? req.body.mimeType : undefined,
+      clear: Boolean(req.body?.clear),
+    });
+    res.json({
+      ok: true,
+      bookId: result.book.id,
+      title: result.book.title,
+      coverUrl: result.coverUrl,
+      hostedOnServer: result.hostedOnServer,
+      cloudUploaded: result.cloudUploaded,
+      mimeType: result.mimeType ?? null,
+      fileSizeBytes: result.fileSizeBytes ?? null,
+      revision: store.getRevision(),
+    });
+  } catch (err: any) {
+    const msg = err?.message ?? String(err);
+    const status = msg.includes("不存在") ? 404 : 400;
+    res.status(status).json({ ok: false, error: msg });
+  }
 });
 
 adminApp.post("/audio/jobs", async (req: Request, res: Response) => {

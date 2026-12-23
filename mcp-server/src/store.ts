@@ -196,9 +196,27 @@ export class JsonStore {
           (book.aiWarningNotes?.length ?? 0) > 0);
       const serverOwnsContent = Boolean(existing.localFilePath || existing.cloudFilePath);
 
+      const serverHasHostedCover = Boolean(
+        existing.localCoverPath ||
+          existing.cloudCoverPath ||
+          (existing.coverUrl && existing.coverUrl.startsWith("/api/books/"))
+      );
+      const incomingCoverIsRemote =
+        typeof book.coverUrl === "string" &&
+        (/^(https?:\/\/|\/api\/)/i.test(book.coverUrl.trim()));
+      const resolvedCoverUrl = serverHasHostedCover
+        ? existing.coverUrl
+        : incomingCoverIsRemote
+          ? book.coverUrl!.trim()
+          : existing.coverUrl ?? null;
+
       this.data.books[book.id] = {
         ...existing,
         ...book,
+        coverUrl: resolvedCoverUrl,
+        localCoverPath: book.localCoverPath ?? existing.localCoverPath,
+        cloudCoverPath: book.cloudCoverPath ?? existing.cloudCoverPath,
+        coverMimeType: book.coverMimeType ?? existing.coverMimeType,
         localFilePath: book.localFilePath ?? existing.localFilePath,
         chaptersJsonPath: book.chaptersJsonPath ?? existing.chaptersJsonPath,
         cloudFilePath: book.cloudFilePath ?? existing.cloudFilePath,

@@ -905,6 +905,7 @@ class BookRepository(
 
                 val toUpsert = payload.books.map { dto ->
                     val existing = existingMap[dto.id]
+                    val resolvedRemoteCover = resolveRemoteCoverUrl(prefs.mcpServerUrl, dto.coverUrl)
                     if (existing != null) {
                         val useRemoteProgress = dto.lastReadTime > existing.lastReadTime
                         val useRemoteAi = dto.aiUpdatedAt >= existing.aiUpdatedAt &&
@@ -912,7 +913,7 @@ class BookRepository(
                         val updatedEntity = existing.copy(
                             title = dto.title.ifBlank { existing.title },
                             author = dto.author.ifBlank { existing.author },
-                            coverUrl = dto.coverUrl ?: existing.coverUrl,
+                            coverUrl = resolvedRemoteCover ?: existing.coverUrl,
                             description = dto.description.ifBlank { existing.description },
                             category = dto.category.ifBlank { existing.category },
                             totalWordCount = maxOf(dto.totalWordCount, existing.totalWordCount),
@@ -941,7 +942,7 @@ class BookRepository(
                             id = dto.id,
                             title = dto.title,
                             author = dto.author,
-                            coverUrl = dto.coverUrl,
+                            coverUrl = resolvedRemoteCover,
                             coverColorSeed = abs(dto.title.hashCode()),
                             description = dto.description,
                             sourceType = dto.sourceType,
@@ -1014,7 +1015,7 @@ class BookRepository(
                 author = task.author.takeIf { it.isNotBlank() },
                 description = task.description.takeIf { it.isNotBlank() },
                 category = task.category.takeIf { it.isNotBlank() } ?: "AI 下载",
-                coverUrl = task.coverUrl,
+                coverUrl = resolveRemoteCoverUrl(serverUrl, task.coverUrl),
                 sourceType = BookSourceType.AI_URL.name,
                 remoteBookUrl = task.url,
                 aiTagsJson = mcpClient.gson.toJson(task.aiTags),
@@ -1059,6 +1060,13 @@ class BookRepository(
         }
     }
 
+    suspend fun updateBookCover(bookId: String, coverUrl: String?): BookEntity? = withContext(Dispatchers.IO) {
+        val existing = database.bookDao().getBookById(bookId) ?: return@withContext null
+        val updated = existing.copy(coverUrl = coverUrl?.trim()?.takeIf { it.isNotBlank() })
+        database.bookDao().upsertBook(updated)
+        updated
+    }
+
     // Cache Management
     suspend fun calculateCacheSizeBytes(): Long = withContext(Dispatchers.IO) {
         val ttsCacheDir = File(context.cacheDir, "tts_audio")
@@ -1073,5 +1081,20 @@ class BookRepository(
         chapterAudioCacheDir.deleteRecursively()
         chapterAudioCacheDir.mkdirs()
         database.chapterDao().clearRemoteChapterCaches()
+    }
+
+    companion object {
+        fun resolveRemoteCoverUrl(baseUrl: String, remoteCoverUrl: String?): String? {
+            val trimmed = remoteCoverUrl?.trim().orEmpty()
+            if (trimmed.isBlank()) return null
+            if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+                return trimmed
+            }
+            if (trimmed.startsWith("/api/")) {
+                val cleanBase = baseUrl.trim().trimEnd('/')
+                if (cleanBase.isNotBlank()) return "$cleanBase$trimmed"
+            }
+            return trimmed
+        }
     }
 }

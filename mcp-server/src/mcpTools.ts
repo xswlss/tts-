@@ -5,6 +5,7 @@ import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
 import { importBookFromUrl, pushBookText } from "./downloader.js";
 import { attachChapterAudio } from "./chapterAudio.js";
+import { setBookCover } from "./bookCover.js";
 
 export function createAudiobookMcpServer(
   store: JsonStore,
@@ -757,6 +758,86 @@ export function createAudiobookMcpServer(
           },
         ],
       };
+    }
+  );
+
+  // 17. Set / Upload / Clear Book Cover (Hosted on Server + Google Drive Sync)
+  server.tool(
+    "set_book_cover",
+    "【书籍封面管理】为书架上指定书籍添加、替换或清除封面（手机端自动同步显示）。支持三种来源：1) imageUrl 图片直链（默认由服务端下载校验并托管，彻底防盗链与外链失效，同时自动备份到 Google Drive）；2) imageBase64（支持原生 Base64 或 data:image/...;base64,...）；3) serverFilePath 服务器本地图片路径；或设 clear=true 清除封面。",
+    {
+      bookId: z.string().describe("书籍 ID（可先通过 list_bookshelf 获取）"),
+      imageUrl: z.string().url().optional().describe("封面图片直链 URL（http/https）"),
+      headers: z
+        .record(z.string())
+        .optional()
+        .describe("下载 imageUrl 时的自定义请求头，如 Referer、Cookie（可选）"),
+      downloadToServer: z
+        .boolean()
+        .default(true)
+        .describe("当传入 imageUrl 时，是否下载到服务端并托管（默认 true，强烈推荐防盗链；设 false 则仅记录外链）"),
+      imageBase64: z
+        .string()
+        .optional()
+        .describe("图片 Base64 编码内容（支持纯 Base64 或 data:image/jpeg;base64,... 前缀，最大 15 MB）"),
+      mimeType: z.string().optional().describe("可选图片 MIME 类型提示，如 image/jpeg、image/png、image/webp"),
+      serverFilePath: z.string().optional().describe("服务端本地图片文件路径（可选）"),
+      clear: z.boolean().default(false).describe("设为 true 时清除该书封面并删除托管文件"),
+    },
+    async (args) => {
+      try {
+        const result = await setBookCover(store, cloudStorage, booksDir, {
+          bookId: args.bookId,
+          imageUrl: args.imageUrl,
+          headers: args.headers,
+          downloadToServer: args.downloadToServer,
+          imageBase64: args.imageBase64,
+          mimeType: args.mimeType,
+          serverFilePath: args.serverFilePath,
+          clear: args.clear,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  bookId: result.book.id,
+                  title: result.book.title,
+                  coverUrl: result.coverUrl,
+                  hostedOnServer: result.hostedOnServer,
+                  cloudUploaded: result.cloudUploaded,
+                  mimeType: result.mimeType ?? null,
+                  fileSizeBytes: result.fileSizeBytes ?? null,
+                  message: args.clear
+                    ? `已清除《${result.book.title}》的封面，手机端将在下次同步更新。`
+                    : `已为《${result.book.title}》设置封面${result.hostedOnServer ? "并由服务端托管" : ""}${result.cloudUploaded ? "（已备份至 Google Drive）" : ""}，已授权手机将自动同步展示。`,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      } catch (err: any) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: false,
+                  error: err?.message ?? String(err),
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
     }
   );
 

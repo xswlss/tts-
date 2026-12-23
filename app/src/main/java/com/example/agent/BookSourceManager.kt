@@ -99,7 +99,8 @@ data class BookSourceSearchItem(
     val intro: String,
     val lastChapter: String,
     val sourceName: String,
-    val sourceUrl: String
+    val sourceUrl: String,
+    val coverUrl: String = ""
 )
 
 /**
@@ -293,6 +294,8 @@ object LegadoRuleEngine {
             val kind = extractString(itemEl, rule.kind, baseUrl).trim()
             val intro = extractString(itemEl, rule.intro, baseUrl).trim().take(240)
             val lastCh = extractString(itemEl, rule.lastChapter, baseUrl).trim()
+            val rawCover = extractString(itemEl, rule.coverUrl, baseUrl).trim()
+            val coverUrl = if (rawCover.isNotBlank()) resolveUrl(baseUrl, rawCover) else ""
 
             out.add(
                 BookSourceSearchItem(
@@ -303,7 +306,8 @@ object LegadoRuleEngine {
                     intro = intro,
                     lastChapter = lastCh,
                     sourceName = source.bookSourceName,
-                    sourceUrl = source.bookSourceUrl
+                    sourceUrl = source.bookSourceUrl,
+                    coverUrl = coverUrl
                 )
             )
         }
