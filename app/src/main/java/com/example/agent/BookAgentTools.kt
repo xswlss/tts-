@@ -704,7 +704,7 @@ class BookAgentTools(
                     prefs.deviceId,
                     prefs.deviceToken,
                     bookId
-                ).getOrThrow()
+                )
                 repository.database.bookDao().deleteBooksByIds(listOf(bookId))
                 mapOf("ok" to true, "action" to "delete", "deletedBookId" to bookId)
             }
