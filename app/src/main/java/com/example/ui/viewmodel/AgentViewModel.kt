@@ -10,6 +10,8 @@ import com.example.agent.AgentPromptPreset
 import com.example.agent.AgentStepSnapshot
 import com.example.agent.AgentUiMessage
 import com.example.agent.DeepSeekAgentConfig
+import com.example.agent.LlmProviderRegistry
+import com.example.agent.ProviderCredential
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,9 +91,15 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (_: CancellationException) {
                 val partial = _liveSnapshot.value
+                val partialText = partial?.assistantText?.trim().orEmpty()
+                val content = if (partialText.isNotEmpty()) {
+                    "$partialText\n\n（已按主人要求停止继续生成喵~）"
+                } else {
+                    "已按主人要求停止当前操作喵~"
+                }
                 val cancelMsg = AgentUiMessage(
                     role = "assistant",
-                    content = "已按主人要求停止当前操作喵~",
+                    content = content,
                     reasoning = partial?.reasoningText.orEmpty(),
                     toolTraces = partial?.toolTraces.orEmpty()
                 )
@@ -150,23 +158,43 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveApiSettings(
+        providerId: String,
         apiKey: String,
         baseUrl: String,
         model: String,
+        streamEnabled: Boolean,
         temperature: Float,
         maxToolSteps: Int
     ) {
+        val preset = LlmProviderRegistry.findById(providerId)
+        val cleanKey = apiKey.trim()
+        val cleanUrl = baseUrl.trim().ifBlank { preset.defaultBaseUrl }
+        val cleanModel = model.trim().ifBlank { preset.defaultModel }
+
         viewModelScope.launch {
             configStore.updateConfig { cur ->
+                val updatedProfiles = cur.providerProfiles.toMutableMap().apply {
+                    put(
+                        preset.id,
+                        ProviderCredential(
+                            apiKey = cleanKey,
+                            baseUrl = cleanUrl,
+                            model = cleanModel
+                        )
+                    )
+                }
                 cur.copy(
-                    apiKey = apiKey.trim(),
-                    baseUrl = baseUrl.trim().ifBlank { "https://api.deepseek.com" },
-                    model = model.trim().ifBlank { "deepseek-chat" },
+                    providerId = preset.id,
+                    apiKey = cleanKey,
+                    baseUrl = cleanUrl,
+                    model = cleanModel,
+                    streamEnabled = streamEnabled,
                     temperature = temperature.coerceIn(0f, 1.5f),
-                    maxToolSteps = maxToolSteps.coerceIn(1, 15)
+                    maxToolSteps = maxToolSteps.coerceIn(1, 20),
+                    providerProfiles = updatedProfiles
                 )
             }
-            _toastMessage.value = "DeepSeek API 配置已保存"
+            _toastMessage.value = "${preset.name} API 配置已保存"
         }
     }
 

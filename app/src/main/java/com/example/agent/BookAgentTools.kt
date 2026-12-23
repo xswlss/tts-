@@ -15,6 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -26,14 +29,54 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
+private data class HttpFetchResult(
+    val text: String,
+    val finalUrl: String,
+    val statusCode: Int
+)
+
+private class InMemoryCookieJar : CookieJar {
+    private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
+
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        if (cookies.isEmpty()) return
+        val host = url.host.lowercase()
+        val list = store.getOrPut(host) { mutableListOf() }
+        synchronized(list) {
+            for (c in cookies) {
+                list.removeAll { it.name == c.name && it.domain == c.domain && it.path == c.path }
+                if (c.expiresAt > System.currentTimeMillis()) {
+                    list.add(c)
+                }
+            }
+        }
+    }
+
+    override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val now = System.currentTimeMillis()
+        val host = url.host.lowercase()
+        val result = mutableListOf<Cookie>()
+        for ((savedHost, list) in store) {
+            if (host == savedHost || host.endsWith(".$savedHost")) {
+                synchronized(list) {
+                    list.removeAll { it.expiresAt <= now }
+                    result.addAll(list.filter { it.matches(url) })
+                }
+            }
+        }
+        return result
+    }
+}
+
 /**
- * Built-in Book-Hunting & Sandboxed Server Management Tool Suite for the DeepSeek Agent Harness.
+ * Built-in Book-Hunting, Multi-Source Mirror Switching & Sandboxed Server Management Tool Suite.
  *
- * Every tool is injected via standard OpenAI Function Calling JSON schemas and executed directly
- * inside the app (or over the approved VPS restricted book-download/directory endpoints).
+ * Allows searching, fetching, and downloading from all public websites & third-party novel sources
+ * with site-specific parsing rules ([NovelSiteRules]) and automatic VIP/anti-crawl mirror fallback.
  */
 class BookAgentTools(
     private val context: Context,
@@ -41,8 +84,10 @@ class BookAgentTools(
 ) {
     private val gson: Gson = repository.mcpClient.gson
     private val importer = BookImporter(context, repository.database)
+    private val cookieJar = InMemoryCookieJar()
 
     private val crawlClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(cookieJar)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -50,9 +95,10 @@ class BookAgentTools(
         .build()
 
     fun humanLabel(toolName: String): String = when (toolName) {
-        "web_search" -> "联网找书搜索"
-        "fetch_webpage" -> "解析网页与目录"
-        "crawl_novel_to_local" -> "爬取章节到本地书架"
+        "web_search" -> "全网联网搜索"
+        "search_novel_sources" -> "全网换源聚合找书"
+        "fetch_webpage" -> "智能解析网页与目录"
+        "crawl_novel_to_local" -> "按站点规则批量爬书"
         "download_url_to_local" -> "直链下载到本地书架"
         "list_local_books" -> "查看本地书架"
         "delete_local_book" -> "移出本地书架"
@@ -65,28 +111,42 @@ class BookAgentTools(
         else -> toolName
     }
 
-    /** OpenAI-compatible `tools` schema array injected into every DeepSeek chat completion call. */
+    /** OpenAI-compatible `tools` schema array injected into every LLM chat completion call. */
     fun buildToolDefinitionsJson(): JsonArray {
         val arr = JsonArray()
         arr.add(
             fnTool(
                 name = "web_search",
-                description = "联网搜索小说、公版书、TXT/EPUB直链或免费阅读目录页，返回标题、链接与摘要。",
+                description = "全网搜索任意小说、书源站点、笔趣阁/顶点/69书吧/全本小说网、TXT/EPUB直链或免费镜像阅读页，返回带站点规则匹配等级的结果列表。",
                 props = mapOf(
-                    "query" to prop("string", "搜索关键词，例如 '钢铁是怎样炼成的 txt 下载' 或 '三体 在线阅读 目录'"),
-                    "max_results" to prop("integer", "返回条数，默认 8，最大 15")
+                    "query" to prop("string", "搜索关键词，例如 '诡秘之主 笔趣阁 最新章节' 或 '某某小说 txt 全本下载'"),
+                    "max_results" to prop("integer", "返回条数，默认 10，最大 15")
                 ),
                 required = listOf("query")
             )
         )
         arr.add(
             fnTool(
+                name = "search_novel_sources",
+                description = "专用跨站找书与换源聚合工具：传入书名（及可选作者），自动构造多组检索词跨搜索引擎寻找第三方免费阅读站、笔趣阁/69书吧/顶点/飘天/全本镜像站与 TXT/EPUB 直链，自动降权/过滤番茄、起点等反爬付费站并按可抓取度排序。遇原站反爬/VIP/字体加密时首选调用！",
+                props = mapOf(
+                    "title" to prop("string", "准确书名，例如 '十日终焉' 或 '道诡异仙'"),
+                    "author" to prop("string", "可选：作者名，可提高同名小说精准度"),
+                    "prefer_txt" to prop("boolean", "是否同时优先搜索全本 TXT/EPUB 直链（默认 true）"),
+                    "exclude_hosts" to propArray("string", "可选：要排除的已失败/反爬域名，例如 ['fanqienovel.com', 'qidian.com']"),
+                    "max_results" to prop("integer", "返回候选书源数量，默认 12，最大 20")
+                ),
+                required = listOf("title")
+            )
+        )
+        arr.add(
+            fnTool(
                 name = "fetch_webpage",
-                description = "抓取任意网页，自动识别 UTF-8/GBK 编码，提取网页标题、正文内容以及章节/下载链接列表。若手机直连失败可设 via_server=true 借服务器抓取。",
+                description = "抓取任意公开网站，自动识别 UTF-8/GB18030 编码并应用常见小说站点定制规则（笔趣阁/69书吧/顶点/飘天/UU看书/52书库/全本TXT站等），提取书名、作者、清洗后的目录链接、下载直链与正文；同时自动检测反爬/VIP/字体加密并给出换源建议。手机直连失败可设 via_server=true 借 VPS 抓取。",
                 props = mapOf(
                     "url" to prop("string", "要抓取的 http/https 完整网址"),
-                    "mode" to prop("string", "提取模式：auto（默认，正文+链接）、chapters（优先提取章节目录链接）、text（侧重正文）"),
-                    "via_server" to prop("boolean", "是否通过已连接的 VPS 服务器安全拉取该网页（默认 false）")
+                    "mode" to prop("string", "提取模式：auto（默认，正文+目录+下载链）、chapters（侧重目录与下载链）、text（侧重正文与分页）"),
+                    "via_server" to prop("boolean", "是否通过已连接的 VPS 服务器拉取该网页（默认 false）")
                 ),
                 required = listOf("url")
             )
@@ -94,14 +154,16 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "crawl_novel_to_local",
-                description = "从小说目录页或显式章节链接数组批量爬取正文并直接存入手机本地书架，完成后立刻可阅读和听书。",
+                description = "使用站点定制规则从小说目录页或章节链接列表批量爬取完整正文（自动跳过笔趣阁顶部最新章重复块、自动修正倒序目录、自动拼接同章分页、去水印广告），直接存入手机本地书架；长篇可传 append_to_book_id 分批续抓。",
                 props = mapOf(
                     "title" to prop("string", "书名"),
-                    "author" to prop("string", "作者（可选，默认佚名）"),
-                    "toc_url" to prop("string", "目录页 URL（会自动识别章节链接；若已提供 chapter_urls 可省略）"),
+                    "author" to prop("string", "作者（可选，默认自动识别或佚名）"),
+                    "toc_url" to prop("string", "目录页 URL（会自动应用站点规则解析目录；若已提供 chapter_urls 可省略）"),
                     "chapter_urls" to propArray("string", "可选：显式指定要抓取的章节 URL 列表"),
                     "start_chapter" to prop("integer", "从目录第几章开始抓（0 为第一章，默认 0）"),
-                    "max_chapters" to prop("integer", "本次最多抓取章数（默认 25，上限 120）"),
+                    "max_chapters" to prop("integer", "本次最多抓取章数（默认 30，上限 300）"),
+                    "append_to_book_id" to prop("string", "可选：传入已有本地 bookId 时，将新抓取章节追加到该书末尾（适合长篇分批抓全）"),
+                    "via_server" to prop("boolean", "可选：手机直连受阻时设为 true 借 VPS 拉取网页（默认 false）"),
                     "category" to prop("string", "分类标签，默认 '猫娘爬书'")
                 ),
                 required = listOf("title")
@@ -110,7 +172,7 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "download_url_to_local",
-                description = "在手机端直接下载 .txt / .epub / .zip 小说文件并自动分章导入本地书架。",
+                description = "在手机端直接下载任意公开网站的 .txt / .epub / .zip 小说文件并自动分章导入本地书架。",
                 props = mapOf(
                     "url" to prop("string", "TXT/EPUB/ZIP 文件直链 URL"),
                     "title" to prop("string", "可选：自定义书名"),
@@ -145,7 +207,7 @@ class BookAgentTools(
                 description = "为本地（及已同步云端）的书籍写入 AI 标签、一句话简评、排雷提醒与推荐评分（0-10）。",
                 props = mapOf(
                     "book_id" to prop("string", "书籍 ID"),
-                    "tags" to propArray("string", "3-5 个简短标签，如 ['科幻','经典','公版']"),
+                    "tags" to propArray("string", "3-5 个简短标签，如 ['玄幻','完本','高口碑']"),
                     "summary" to prop("string", "简评摘要"),
                     "warnings" to prop("string", "排雷或注意事项，可为空"),
                     "rating" to prop("number", "评分 0~10")
@@ -167,7 +229,7 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "server_download_book",
-                description = "向 VPS 服务器下发受限下载命令：让服务器直接下载 TXT/EPUB/ZIP 直链到服务器书库、自动备份到 Google Drive 并同步回手机书架（服务器仅开放安全下载权限）。",
+                description = "向 VPS 服务器下发受限下载命令：让服务器直接下载任意公开网站的 TXT/EPUB/ZIP 直链到服务器书库、自动备份到 Google Drive 并同步回手机书架。",
                 props = mapOf(
                     "url" to prop("string", "TXT/EPUB/ZIP 直链 URL"),
                     "title" to prop("string", "可选：书名"),
@@ -231,6 +293,7 @@ class BookAgentTools(
 
             when (toolName) {
                 "web_search" -> execWebSearch(args, onStatusUpdate)
+                "search_novel_sources" -> execSearchNovelSources(args, onStatusUpdate)
                 "fetch_webpage" -> execFetchWebpage(args, onStatusUpdate)
                 "crawl_novel_to_local" -> execCrawlNovelToLocal(args, onStatusUpdate)
                 "download_url_to_local" -> execDownloadUrlToLocal(args, onStatusUpdate)
@@ -247,48 +310,140 @@ class BookAgentTools(
         }
     }
 
-    // ==================== 1. Web Search (Bing + DuckDuckGo HTML fallback) ====================
+    // ==================== 1. Web Search (Bing CN + Sogou + DuckDuckGo) ====================
     private fun execWebSearch(args: JsonObject, onStatus: (String) -> Unit): String {
         val query = args.str("query")
         require(query.isNotBlank()) { "搜索关键词 query 不能为空" }
-        val maxResults = args.int("max_results", 8).coerceIn(1, 15)
-        onStatus("正在搜索「$query」...")
+        val maxResults = args.int("max_results", 10).coerceIn(1, 15)
+        onStatus("正在全网搜索「$query」...")
 
+        val raw = runMultiEngineSearch(query, maxResults)
+        val enriched = raw.map { item ->
+            val url = item["url"].orEmpty()
+            val title = item["title"].orEmpty()
+            val snippet = item["snippet"].orEmpty()
+            val (tier, score) = NovelSiteRules.classifySourceUrl(url, title, snippet)
+            val rule = NovelSiteRules.matchRule(url)
+            mapOf(
+                "title" to title,
+                "url" to url,
+                "snippet" to snippet,
+                "sourceTier" to tier,
+                "matchedRule" to rule.name,
+                "isProtectedOfficial" to rule.isProtectedPlatform,
+                "score" to score
+            )
+        }
+
+        return gson.toJson(
+            mapOf(
+                "ok" to true,
+                "query" to query,
+                "count" to enriched.size,
+                "results" to enriched
+            )
+        )
+    }
+
+    // ==================== 1B. Aggregated Mirror / Pirate Source Switcher ====================
+    private fun execSearchNovelSources(args: JsonObject, onStatus: (String) -> Unit): String {
+        val rawTitle = args.str("title")
+        require(rawTitle.isNotBlank()) { "请提供书名 title" }
+        val cleanTitle = NovelSiteRules.cleanBookTitle(rawTitle).ifBlank { rawTitle }
+        val author = args.str("author")
+        val preferTxt = args.bool("prefer_txt", true)
+        val excludeHosts = args.stringList("exclude_hosts").map { it.lowercase() }
+        val maxResults = args.int("max_results", 12).coerceIn(3, 20)
+
+        val baseTerm = if (author.isNotBlank() && author != "佚名") "$cleanTitle $author" else cleanTitle
+        val queries = buildList {
+            add("$baseTerm 笔趣阁 最新章节 目录")
+            add("$baseTerm 全文阅读 无弹窗 69书吧 OR 顶点 OR 飘天")
+            if (preferTxt) add("$baseTerm txt 全本免费下载")
+            add("$cleanTitle 在线阅读 免费 全本小说网")
+        }
+
+        val candidates = mutableListOf<Map<String, Any>>()
+        val seenUrls = mutableSetOf<String>()
+
+        for ((idx, q) in queries.withIndex()) {
+            onStatus("正在跨站换源搜索 (${idx + 1}/${queries.size})：$q")
+            val hits = runMultiEngineSearch(q, 8)
+            for (hit in hits) {
+                val url = hit["url"].orEmpty()
+                val title = hit["title"].orEmpty()
+                val snippet = hit["snippet"].orEmpty()
+                if (!seenUrls.add(url)) continue
+
+                val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
+                if (excludeHosts.any { ex -> host.contains(ex) }) continue
+
+                val (tier, baseScore) = NovelSiteRules.classifySourceUrl(url, title, snippet)
+                val rule = NovelSiteRules.matchRule(url)
+                // Boost results whose title actually contains the requested book title
+                val titleBonus = if (title.contains(cleanTitle, ignoreCase = true)) 15 else 0
+                val authorBonus = if (author.isNotBlank() && (title.contains(author) || snippet.contains(author))) 8 else 0
+                val finalScore = baseScore + titleBonus + authorBonus
+
+                candidates.add(
+                    mapOf(
+                        "title" to title,
+                        "url" to url,
+                        "host" to host,
+                        "snippet" to snippet,
+                        "sourceTier" to tier,
+                        "matchedRule" to rule.name,
+                        "isProtectedOfficial" to rule.isProtectedPlatform,
+                        "crawlablePriority" to finalScore
+                    )
+                )
+            }
+            if (candidates.count { it["isProtectedOfficial"] == false } >= maxResults) break
+        }
+
+        // Prioritize free/mirror/TXT crawlable sources over protected official sites
+        val sorted = candidates
+            .sortedWith(
+                compareBy<Map<String, Any>> { it["isProtectedOfficial"] == true }
+                    .thenByDescending { (it["crawlablePriority"] as? Int) ?: 0 }
+            )
+            .take(maxResults)
+
+        val freeCount = sorted.count { it["isProtectedOfficial"] == false }
+        return gson.toJson(
+            mapOf(
+                "ok" to true,
+                "bookTitle" to cleanTitle,
+                "author" to author,
+                "count" to sorted.size,
+                "crawlableMirrorCount" to freeCount,
+                "hint" to if (freeCount > 0) {
+                    "已找到 $freeCount 个可尝试抓取的第三方/镜像/TXT候选书源，请按顺序用 fetch_webpage(mode='chapters') 验证目录与第一章正文，确认同名同内容后爬取或下载。"
+                } else {
+                    "暂未命中明显的免费镜像站，建议换更短的书名关键词或加作者名用 web_search 再搜一次。"
+                },
+                "sources" to sorted
+            )
+        )
+    }
+
+    private fun runMultiEngineSearch(query: String, maxResults: Int): List<Map<String, String>> {
         val results = mutableListOf<Map<String, String>>()
         val seenUrls = mutableSetOf<String>()
 
-        // Primary: Bing CN HTML
+        // 1. Bing CN HTML
         runCatching {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val url = "https://cn.bing.com/search?q=$encoded&count=$maxResults"
-            val html = fetchTextAutoCharset(url).first
-            val doc = Jsoup.parse(html, url)
-            for (li in doc.select("li.b_algo")) {
-                if (results.size >= maxResults) break
-                val a = li.selectFirst("h2 a") ?: continue
-                val href = a.absUrl("href").trim()
-                val title = a.text().trim()
-                val snippet = li.selectFirst(".b_caption p, p")?.text()?.trim().orEmpty()
-                if (href.startsWith("http") && title.isNotBlank() && seenUrls.add(href)) {
-                    results.add(mapOf("title" to title, "url" to href, "snippet" to snippet.take(220)))
-                }
-            }
-        }
-
-        // Fallback: DuckDuckGo HTML if Bing returned few results
-        if (results.size < 3) {
-            runCatching {
-                val encoded = URLEncoder.encode(query, "UTF-8")
-                val url = "https://html.duckduckgo.com/html/?q=$encoded"
-                val html = fetchTextAutoCharset(url).first
-                val doc = Jsoup.parse(html, url)
-                for (div in doc.select(".result")) {
+            val fetched = fetchTextAutoCharset(url)
+            if (fetched.statusCode in 200..299) {
+                val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
+                for (li in doc.select("li.b_algo")) {
                     if (results.size >= maxResults) break
-                    val a = div.selectFirst("a.result__a") ?: continue
-                    val rawHref = a.attr("href").trim()
-                    val href = extractDdgRealUrl(rawHref)
+                    val a = li.selectFirst("h2 a") ?: continue
+                    val href = a.absUrl("href").trim()
                     val title = a.text().trim()
-                    val snippet = div.selectFirst(".result__snippet")?.text()?.trim().orEmpty()
+                    val snippet = li.selectFirst(".b_caption p, p")?.text()?.trim().orEmpty()
                     if (href.startsWith("http") && title.isNotBlank() && seenUrls.add(href)) {
                         results.add(mapOf("title" to title, "url" to href, "snippet" to snippet.take(220)))
                     }
@@ -296,14 +451,53 @@ class BookAgentTools(
             }
         }
 
-        return gson.toJson(
-            mapOf(
-                "ok" to true,
-                "query" to query,
-                "count" to results.size,
-                "results" to results
-            )
-        )
+        // 2. Sogou Web Search (great coverage for Chinese novel mirrors / Biquge / TXT hubs)
+        if (results.size < maxResults / 2 + 2) {
+            runCatching {
+                val encoded = URLEncoder.encode(query, "UTF-8")
+                val url = "https://www.sogou.com/web?query=$encoded"
+                val fetched = fetchTextAutoCharset(url)
+                if (fetched.statusCode in 200..299) {
+                    val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
+                    for (div in doc.select(".vrwrap, .rb")) {
+                        if (results.size >= maxResults) break
+                        val a = div.selectFirst("h3 a, .vr-title a") ?: continue
+                        val rawHref = a.absUrl("href").trim()
+                        val dataUrl = a.attr("data-url").trim().ifBlank { rawHref }
+                        val title = a.text().trim()
+                        val snippet = div.selectFirst(".star-wiki, .space-txt, .str_info, p")?.text()?.trim().orEmpty()
+                        if (dataUrl.startsWith("http") && !dataUrl.contains("sogou.com/link") && title.isNotBlank() && seenUrls.add(dataUrl)) {
+                            results.add(mapOf("title" to title, "url" to dataUrl, "snippet" to snippet.take(220)))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. DuckDuckGo HTML fallback
+        if (results.size < 4) {
+            runCatching {
+                val encoded = URLEncoder.encode(query, "UTF-8")
+                val url = "https://html.duckduckgo.com/html/?q=$encoded"
+                val fetched = fetchTextAutoCharset(url)
+                if (fetched.statusCode in 200..299) {
+                    val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
+                    for (div in doc.select(".result")) {
+                        if (results.size >= maxResults) break
+                        val a = div.selectFirst("a.result__a") ?: continue
+                        val rawHref = a.attr("href").trim()
+                        val href = extractDdgRealUrl(rawHref)
+                        val title = a.text().trim()
+                        val snippet = div.selectFirst(".result__snippet")?.text()?.trim().orEmpty()
+                        if (href.startsWith("http") && title.isNotBlank() && seenUrls.add(href)) {
+                            results.add(mapOf("title" to title, "url" to href, "snippet" to snippet.take(220)))
+                        }
+                    }
+                }
+            }
+        }
+
+        return results
     }
 
     private fun extractDdgRealUrl(rawHref: String): String {
@@ -314,7 +508,7 @@ class BookAgentTools(
         return if (rawHref.startsWith("//")) "https:$rawHref" else rawHref
     }
 
-    // ==================== 2. Fetch Webpage (Phone Direct OR Sandboxed VPS) ====================
+    // ==================== 2. Fetch Webpage (Site Rules + Block/VIP Detection + VPS Fallback) ====================
     private suspend fun execFetchWebpage(args: JsonObject, onStatus: (String) -> Unit): String {
         val url = args.str("url")
         require(url.startsWith("http://") || url.startsWith("https://")) { "仅支持 http/https 网址" }
@@ -322,7 +516,7 @@ class BookAgentTools(
         val viaServer = args.bool("via_server", false)
 
         if (viaServer) {
-            onStatus("正在借用 VPS 服务器安全抓取网页...")
+            onStatus("正在借用 VPS 服务器抓取网页...")
             val prefs = repository.preferences.preferencesFlow.first()
             require(prefs.isCloudApproved) { "VPS 服务器尚未审批连接，请将 via_server 设为 false 或先在 MewCP 绑定服务器" }
             val res = repository.mcpClient.agentServerDownload(
@@ -333,51 +527,74 @@ class BookAgentTools(
                     "url" to url,
                     "mode" to "fetch_web",
                     "maxTextChars" to if (mode == "text") 10000 else 5000,
-                    "maxLinks" to if (mode == "chapters") 120 else 60
+                    "maxLinks" to if (mode == "chapters") 150 else 60
                 )
             ).getOrThrow()
             return gson.toJson(res)
         }
 
-        onStatus("正在解析网页内容...")
-        val (html, finalUrl) = fetchTextAutoCharset(url)
-        val doc = Jsoup.parse(html, finalUrl)
-        val title = doc.title().trim()
-        doc.select("script, style, noscript, iframe, nav, footer, header, .ad, .ads").remove()
+        val rule = NovelSiteRules.matchRule(url)
+        onStatus("正在按「${rule.name}」解析网页...")
+        val fetched = fetchTextAutoCharset(url)
+        val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
+        val pageTitle = doc.title().trim()
 
-        val allLinks = extractSmartLinks(doc, finalUrl, prioritizeChapters = (mode == "chapters"))
-        val mainText = extractMainReadableText(doc)
+        val catalog = NovelSiteRules.extractCatalog(doc, fetched.finalUrl, rule)
+        val chapter = NovelSiteRules.extractChapter(doc, fetched.finalUrl, rule)
+        val block = NovelSiteRules.analyzeBlockOrProtection(
+            url = fetched.finalUrl,
+            doc = doc,
+            extractedText = chapter.text,
+            httpStatus = fetched.statusCode
+        )
+
         val textLimit = when (mode) {
             "text" -> 9000
             "chapters" -> 1500
             else -> 4500
         }
-        val linkLimit = if (mode == "chapters") 120 else 50
+        val linkLimit = if (mode == "chapters") 140 else 60
 
-        return gson.toJson(
-            mapOf(
-                "ok" to true,
-                "finalUrl" to finalUrl,
-                "title" to title,
-                "textLength" to mainText.length,
-                "textSnippet" to mainText.take(textLimit),
-                "detectedLinksCount" to allLinks.size,
-                "links" to allLinks.take(linkLimit)
-            )
+        val out = linkedMapOf<String, Any?>(
+            "ok" to (fetched.statusCode in 200..299),
+            "httpStatus" to fetched.statusCode,
+            "finalUrl" to fetched.finalUrl,
+            "title" to pageTitle,
+            "matchedRule" to rule.name,
+            "detectedBookTitle" to catalog.bookTitle,
+            "detectedAuthor" to catalog.author,
+            "blocked" to block.blocked,
+            "blockReason" to block.reason,
+            "recommendedAction" to block.recommendedAction,
+            "suggestedMirrorQueries" to block.suggestedMirrorQueries,
+            "textLength" to chapter.text.length,
+            "textSnippet" to chapter.text.take(textLimit),
+            "nextSubPageUrl" to chapter.nextSubPageUrl,
+            "chaptersCount" to catalog.chapters.size,
+            "reversedOrderFixed" to catalog.reversedOrderFixed,
+            "nextTocPageUrl" to catalog.nextTocPageUrl,
+            "downloadLinks" to catalog.downloadLinks,
+            "links" to catalog.chapters.take(linkLimit)
         )
+        return gson.toJson(out)
     }
 
     // ==================== 3. Crawl Web Novel Chapters Directly into Local Bookshelf ====================
     private suspend fun execCrawlNovelToLocal(args: JsonObject, onStatus: (String) -> Unit): String {
-        val title = args.str("title").ifBlank { "未命名网络小说" }
-        val author = args.str("author").ifBlank { "佚名" }
+        val rawTitle = args.str("title").ifBlank { "未命名网络小说" }
+        var author = args.str("author")
         val tocUrl = args.str("toc_url")
         val category = args.str("category").ifBlank { "猫娘爬书" }
         val startIdx = args.int("start_chapter", 0).coerceAtLeast(0)
-        val maxChapters = args.int("max_chapters", 25).coerceIn(1, 120)
+        val maxChapters = args.int("max_chapters", 30).coerceIn(1, 300)
+        val appendBookId = args.str("append_to_book_id")
+        val viaServer = args.bool("via_server", false)
 
         val chapterPairs = mutableListOf<Pair<String, String>>() // (chapterTitle, chapterUrl)
         val explicitUrls = args.stringList("chapter_urls")
+        var matchedRuleName = "显式章节列表"
+        var detectedTitle = rawTitle
+
         if (explicitUrls.isNotEmpty()) {
             explicitUrls.forEachIndexed { i, u ->
                 if (u.startsWith("http")) chapterPairs.add("第 ${i + 1} 章" to u)
@@ -386,101 +603,306 @@ class BookAgentTools(
             require(tocUrl.startsWith("http://") || tocUrl.startsWith("https://")) {
                 "请提供目录页 toc_url 或显式 chapter_urls 列表"
             }
-            onStatus("正在解析目录页章节列表...")
-            val (html, finalTocUrl) = fetchTextAutoCharset(tocUrl)
-            val doc = Jsoup.parse(html, finalTocUrl)
-            doc.select("script, style, nav, footer, header").remove()
-            val links = extractSmartLinks(doc, finalTocUrl, prioritizeChapters = true)
-            val chapterLike = links.filter { isLikelyChapterLink(it["text"].orEmpty()) }
-            val picked = if (chapterLike.size >= 3) chapterLike else links
-            for (item in picked) {
-                val u = item["url"].orEmpty()
-                val t = item["text"].orEmpty()
-                if (u.startsWith("http") && t.isNotBlank()) {
-                    chapterPairs.add(t to u)
+            val rule = NovelSiteRules.matchRule(tocUrl)
+            matchedRuleName = rule.name
+            onStatus("正在按「${rule.name}」解析目录页...")
+
+            if (viaServer) {
+                val serverPage = fetchPageViaServer(tocUrl, maxTextChars = 2000, maxLinks = 400)
+                val linksArr = serverPage.getAsJsonArray("links")
+                if (linksArr != null) {
+                    val allLinks = linksArr.mapNotNull { el ->
+                        val o = el.asJsonObject
+                        val t = o.get("text")?.asString?.trim().orEmpty()
+                        val u = o.get("url")?.asString?.trim().orEmpty()
+                        if (u.startsWith("http") && t.isNotBlank()) t to u else null
+                    }
+                    val chapterLike = allLinks.filter { NovelSiteRules.isLikelyChapterLink(it.first) }
+                    chapterPairs.addAll(if (chapterLike.size >= 3) chapterLike else allLinks)
+                }
+            } else {
+                val fetched = fetchTextAutoCharset(tocUrl)
+                val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
+                val catalog = NovelSiteRules.extractCatalog(doc, fetched.finalUrl, rule)
+                if (catalog.bookTitle.isNotBlank() && rawTitle == "未命名网络小说") {
+                    detectedTitle = catalog.bookTitle
+                }
+                if (author.isBlank() && catalog.author.isNotBlank()) {
+                    author = catalog.author
+                }
+
+                if (fetched.statusCode !in 200..299 || (rule.isProtectedPlatform && catalog.chapters.isEmpty())) {
+                    val block = NovelSiteRules.analyzeBlockOrProtection(
+                        url = fetched.finalUrl,
+                        doc = doc,
+                        extractedText = doc.body()?.text().orEmpty().take(1500),
+                        httpStatus = fetched.statusCode
+                    )
+                    return gson.toJson(
+                        mapOf(
+                            "ok" to false,
+                            "blocked" to true,
+                            "error" to block.reason.ifBlank { "目录页无法抓取 (HTTP ${fetched.statusCode})" },
+                            "recommendedAction" to "switch_source_search_mirror",
+                            "suggestedMirrorQueries" to NovelSiteRules.buildMirrorSearchQueries(detectedTitle, author)
+                        )
+                    )
+                }
+
+                for (item in catalog.chapters) {
+                    val u = item["url"].orEmpty()
+                    val t = item["text"].orEmpty()
+                    if (u.startsWith("http") && t.isNotBlank()) {
+                        chapterPairs.add(t to u)
+                    }
                 }
             }
         }
 
-        require(chapterPairs.isNotEmpty()) { "未能在目录页识别出有效章节链接，请先用 fetch_webpage 核对页面结构" }
+        if (chapterPairs.isEmpty()) {
+            return gson.toJson(
+                mapOf(
+                    "ok" to false,
+                    "blocked" to true,
+                    "error" to "未能在目录页识别出有效章节链接（可能该站需要JS动态渲染、防爬或仅展示简介）",
+                    "recommendedAction" to "switch_source_search_mirror",
+                    "suggestedMirrorQueries" to NovelSiteRules.buildMirrorSearchQueries(detectedTitle, author)
+                )
+            )
+        }
+
         val slice = chapterPairs.drop(startIdx).take(maxChapters)
         require(slice.isNotEmpty()) { "起始章节 start_chapter=$startIdx 超出目录总数 (${chapterPairs.size})" }
 
-        val bookId = "crawl_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val existingBook = appendBookId.takeIf { it.isNotBlank() }?.let { repository.getBookById(it) }
+        val existingChapters = if (existingBook != null) {
+            repository.database.chapterDao().getAllChaptersOnce(existingBook.id)
+        } else {
+            emptyList()
+        }
+        val bookId = existingBook?.id ?: "crawl_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val startIndexOffset = existingChapters.size
+
         val crawledChapters = mutableListOf<ChapterEntity>()
-        var totalWords = 0L
+        var newWords = 0L
         var failedCount = 0
+        var consecutiveBlocked = 0
+        var lastBlockReason = ""
 
         for ((offset, pair) in slice.withIndex()) {
             val (chTitleHint, chUrl) = pair
             onStatus("正在爬取第 ${offset + 1}/${slice.size} 章：$chTitleHint")
-            val fetched = runCatching {
-                val (chHtml, resolvedUrl) = fetchTextAutoCharset(chUrl)
-                val chDoc = Jsoup.parse(chHtml, resolvedUrl)
-                chDoc.select("script, style, noscript, iframe, nav, footer, header, .ad, .ads").remove()
-                val body = extractMainReadableText(chDoc)
-                val heading = chDoc.selectFirst("h1, h2, .bookname h1, .title")?.text()?.trim()
-                    ?.takeIf { it.length in 2..60 }
-                    ?: chTitleHint
-                heading to body
-            }.getOrNull()
 
-            if (fetched == null || fetched.second.replace(Regex("\\s+"), "").length < 30) {
+            val result = crawlSingleChapterWithPagination(
+                chUrl = chUrl,
+                chTitleHint = chTitleHint,
+                referer = tocUrl.ifBlank { null },
+                viaServer = viaServer
+            )
+
+            if (result.blocked) {
+                failedCount++
+                consecutiveBlocked++
+                lastBlockReason = result.blockReason
+                // Fast fail-over: if first 3 chapters are all blocked/VIP/font-obfuscated, abort early and trigger mirror switch
+                if (crawledChapters.isEmpty() && consecutiveBlocked >= 3) {
+                    return gson.toJson(
+                        mapOf(
+                            "ok" to false,
+                            "blocked" to true,
+                            "error" to "连续 $consecutiveBlocked 章触发拦截/加密：$lastBlockReason",
+                            "recommendedAction" to "switch_source_search_mirror",
+                            "suggestedMirrorQueries" to NovelSiteRules.buildMirrorSearchQueries(detectedTitle, author)
+                        )
+                    )
+                }
+                continue
+            }
+
+            if (result.body.replace(Regex("\\s+"), "").length < 30) {
                 failedCount++
                 continue
             }
-            val (finalTitle, body) = fetched
-            val wc = body.count { !it.isWhitespace() }
-            totalWords += wc
+
+            consecutiveBlocked = 0
+            val wc = result.body.count { !it.isWhitespace() }
+            newWords += wc
             crawledChapters.add(
                 ChapterEntity(
                     bookId = bookId,
-                    chapterIndex = crawledChapters.size,
-                    title = finalTitle,
+                    chapterIndex = startIndexOffset + crawledChapters.size,
+                    title = result.title.ifBlank { chTitleHint },
                     remoteUrl = chUrl,
-                    content = body,
+                    content = result.body,
                     wordCount = wc,
                     isCached = true
                 )
             )
-            if (offset < slice.lastIndex) delay(220L)
+            if (offset < slice.lastIndex) delay(180L)
         }
 
-        require(crawledChapters.isNotEmpty()) { "尝试抓取 ${slice.size} 章但全部未提取到有效正文（可能遇到防爬或反代限制）" }
+        if (crawledChapters.isEmpty()) {
+            return gson.toJson(
+                mapOf(
+                    "ok" to false,
+                    "blocked" to true,
+                    "error" to (lastBlockReason.ifBlank { "尝试抓取 ${slice.size} 章但全部未提取到有效正文（可能遇到防爬、VIP锁或动态加密）" }),
+                    "recommendedAction" to "switch_source_search_mirror",
+                    "suggestedMirrorQueries" to NovelSiteRules.buildMirrorSearchQueries(detectedTitle, author)
+                )
+            )
+        }
 
         val now = System.currentTimeMillis()
-        val book = BookEntity(
-            id = bookId,
-            title = title,
-            author = author,
-            coverColorSeed = abs(title.hashCode()),
-            description = "猫娘 Agent 联网爬取，共 ${crawledChapters.size} 章（约 $totalWords 字）",
-            sourceType = BookSourceType.LOCAL_TXT.name,
-            remoteBookUrl = tocUrl.ifBlank { slice.first().second },
-            totalWordCount = totalWords,
-            totalChapters = crawledChapters.size,
-            lastReadTime = now,
-            addedTime = now,
-            category = category
-        )
+        val finalAuthor = author.ifBlank { existingBook?.author ?: "佚名" }
+        val totalChaptersNow = existingChapters.size + crawledChapters.size
+        val totalWordsNow = (existingBook?.totalWordCount ?: 0L) + newWords
+
+        val book = if (existingBook != null) {
+            existingBook.copy(
+                title = detectedTitle.ifBlank { existingBook.title },
+                author = finalAuthor,
+                description = "猫娘 Agent 联网爬取（$matchedRuleName），共 $totalChaptersNow 章（约 $totalWordsNow 字）",
+                totalWordCount = totalWordsNow,
+                totalChapters = totalChaptersNow,
+                lastReadTime = now
+            )
+        } else {
+            BookEntity(
+                id = bookId,
+                title = detectedTitle,
+                author = finalAuthor,
+                coverColorSeed = abs(detectedTitle.hashCode()),
+                description = "猫娘 Agent 联网爬取（$matchedRuleName），共 $totalChaptersNow 章（约 $totalWordsNow 字）",
+                sourceType = BookSourceType.LOCAL_TXT.name,
+                remoteBookUrl = tocUrl.ifBlank { slice.first().second },
+                totalWordCount = totalWordsNow,
+                totalChapters = totalChaptersNow,
+                lastReadTime = now,
+                addedTime = now,
+                category = category
+            )
+        }
 
         repository.database.bookDao().upsertBook(book)
-        repository.database.chapterDao().deleteChaptersForBook(bookId)
+        if (existingBook == null) {
+            repository.database.chapterDao().deleteChaptersForBook(bookId)
+        }
         repository.database.chapterDao().insertChapters(crawledChapters)
 
+        val nextStart = startIdx + slice.size
         return gson.toJson(
             mapOf(
                 "ok" to true,
                 "savedTo" to "手机本地书架",
                 "bookId" to bookId,
-                "title" to title,
-                "author" to author,
+                "title" to book.title,
+                "author" to book.author,
+                "matchedRule" to matchedRuleName,
+                "appended" to (existingBook != null),
                 "chaptersCrawled" to crawledChapters.size,
+                "totalChapters" to totalChaptersNow,
                 "failedChapters" to failedCount,
                 "totalCatalogLinks" to chapterPairs.size,
-                "totalWordCount" to totalWords
+                "hasMoreChapters" to (nextStart < chapterPairs.size),
+                "nextStartChapter" to if (nextStart < chapterPairs.size) nextStart else null,
+                "totalWordCount" to totalWordsNow
             )
         )
+    }
+
+    private data class SingleChapterCrawlResult(
+        val title: String,
+        val body: String,
+        val blocked: Boolean = false,
+        val blockReason: String = ""
+    )
+
+    private suspend fun crawlSingleChapterWithPagination(
+        chUrl: String,
+        chTitleHint: String,
+        referer: String?,
+        viaServer: Boolean
+    ): SingleChapterCrawlResult {
+        if (viaServer) {
+            return runCatching {
+                val obj = fetchPageViaServer(chUrl, maxTextChars = 14000, maxLinks = 10)
+                val body = obj.get("textSnippet")?.asString.orEmpty().trim()
+                val title = obj.get("title")?.asString.orEmpty().takeIf { it.length in 2..60 } ?: chTitleHint
+                SingleChapterCrawlResult(title = title, body = body)
+            }.getOrElse {
+                SingleChapterCrawlResult(title = chTitleHint, body = "", blocked = false)
+            }
+        }
+
+        val rule = NovelSiteRules.matchRule(chUrl)
+        val mergedParts = mutableListOf<String>()
+        val visited = mutableSetOf<String>()
+        var currentUrl: String? = chUrl
+        var currentRef = referer
+        var resolvedTitle = chTitleHint
+
+        // Follow up to 8 intra-chapter split pages (e.g. 12345.html -> 12345_2.html -> 12345_3.html)
+        for (pageIdx in 0 until 8) {
+            val target = currentUrl ?: break
+            if (!visited.add(target)) break
+
+            val fetched = runCatching { fetchTextAutoCharset(target, referer = currentRef) }.getOrNull()
+                ?: break
+
+            val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
+            val extracted = NovelSiteRules.extractChapter(doc, fetched.finalUrl, rule)
+            if (pageIdx == 0) {
+                val block = NovelSiteRules.analyzeBlockOrProtection(
+                    url = fetched.finalUrl,
+                    doc = doc,
+                    extractedText = extracted.text,
+                    httpStatus = fetched.statusCode
+                )
+                if (block.blocked) {
+                    return SingleChapterCrawlResult(
+                        title = chTitleHint,
+                        body = "",
+                        blocked = true,
+                        blockReason = block.reason
+                    )
+                }
+                if (extracted.chapterTitle.isNotBlank()) {
+                    resolvedTitle = extracted.chapterTitle
+                }
+            }
+
+            if (extracted.text.isNotBlank()) {
+                mergedParts.add(extracted.text)
+            }
+            val nextUrl = extracted.nextSubPageUrl
+            if (nextUrl.isNullOrBlank() || nextUrl in visited) break
+            currentRef = fetched.finalUrl
+            currentUrl = nextUrl
+            delay(120L)
+        }
+
+        return SingleChapterCrawlResult(
+            title = resolvedTitle,
+            body = mergedParts.joinToString("\n\n").trim()
+        )
+    }
+
+    private suspend fun fetchPageViaServer(url: String, maxTextChars: Int, maxLinks: Int): JsonObject {
+        val prefs = repository.preferences.preferencesFlow.first()
+        require(prefs.isCloudApproved) { "VPS 服务器尚未审批连接" }
+        val res = repository.mcpClient.agentServerDownload(
+            baseUrl = prefs.mcpServerUrl,
+            deviceId = prefs.deviceId,
+            deviceToken = prefs.deviceToken,
+            payload = mapOf(
+                "url" to url,
+                "mode" to "fetch_web",
+                "maxTextChars" to maxTextChars,
+                "maxLinks" to maxLinks
+            )
+        ).getOrThrow()
+        return JsonParser.parseString(gson.toJson(res)).asJsonObject
     }
 
     // ==================== 4. Download Direct TXT/EPUB/ZIP URL to Local Bookshelf ====================
@@ -494,12 +916,18 @@ class BookAgentTools(
         onStatus("正在下载书籍文件到本地...")
         val tmpFile = File(context.cacheDir, "agent_dl_${UUID.randomUUID().toString().take(8)}.tmp")
         try {
+            val originRef = runCatching {
+                val u = URI(url)
+                "${u.scheme}://${u.authority}/"
+            }.getOrNull()
+
             val req = Request.Builder()
                 .url(url)
                 .header(
                     "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
                 )
+                .apply { if (!originRef.isNullOrBlank()) header("Referer", originRef) }
                 .get()
                 .build()
 
@@ -754,27 +1182,47 @@ class BookAgentTools(
         return gson.toJson(resp)
     }
 
-    // ==================== HTML & Charset Helpers ====================
-    private fun fetchTextAutoCharset(url: String): Pair<String, String> {
-        val req = Request.Builder()
-            .url(url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            )
-            .header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8")
-            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-            .get()
-            .build()
+    // ==================== HTTP Fetch with Auto-Charset, CookieJar & Mobile-UA Retry ====================
+    private fun fetchTextAutoCharset(url: String, referer: String? = null): HttpFetchResult {
+        val userAgents = listOf(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36"
+        )
+        val fallbackRef = referer ?: runCatching {
+            val u = URI(url)
+            "${u.scheme}://${u.authority}/"
+        }.getOrNull()
 
-        crawlClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("请求失败 HTTP ${resp.code}")
-            val bytes = resp.body?.bytes() ?: ByteArray(0)
-            val finalUrl = resp.request.url.toString()
-            val headerCharset = resp.body?.contentType()?.charset()?.name()
-            val text = decodeHtmlBytes(bytes, headerCharset)
-            return text to finalUrl
+        var lastResult: HttpFetchResult? = null
+        for ((attempt, ua) in userAgents.withIndex()) {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", ua)
+                .header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .apply {
+                    if (!fallbackRef.isNullOrBlank()) header("Referer", fallbackRef)
+                }
+                .get()
+                .build()
+
+            crawlClient.newCall(req).execute().use { resp ->
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                val finalUrl = resp.request.url.toString()
+                val headerCharset = resp.body?.contentType()?.charset()?.name()
+                val text = decodeHtmlBytes(bytes, headerCharset)
+                val res = HttpFetchResult(text = text, finalUrl = finalUrl, statusCode = resp.code)
+                if (resp.isSuccessful) return res
+                lastResult = res
+                // Retry once with mobile UA if blocked with 403/503/429
+                if (attempt == 0 && resp.code in listOf(403, 429, 503)) {
+                    // continue loop
+                } else {
+                    return res
+                }
+            }
         }
+        return lastResult ?: error("请求失败：$url")
     }
 
     private fun decodeHtmlBytes(bytes: ByteArray, headerCharset: String?): String {
@@ -788,7 +1236,6 @@ class BookAgentTools(
             return runCatching { String(bytes, Charset.forName("GB18030")) }
                 .getOrElse { String(bytes, Charsets.UTF_8) }
         }
-        // Strict UTF-8 check; if invalid UTF-8 bytes exist, fall back to GB18030 (common on Chinese novel sites)
         val utf8Decoder = Charsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
@@ -798,70 +1245,6 @@ class BookAgentTools(
             runCatching { String(bytes, Charset.forName("GB18030")) }
                 .getOrElse { String(bytes, Charsets.UTF_8) }
         }
-    }
-
-    private fun extractMainReadableText(doc: org.jsoup.nodes.Document): String {
-        val candidates = listOf(
-            "#content", "#chaptercontent", "#BookText", ".content", ".read-content",
-            ".chapter-content", ".novel-content", "article", "main"
-        )
-        for (sel in candidates) {
-            val el = doc.selectFirst(sel) ?: continue
-            val text = cleanHtmlElementText(el)
-            if (text.length >= 180) return text
-        }
-        val paragraphs = doc.select("p").map { it.text().trim() }.filter { it.length >= 12 }
-        if (paragraphs.sumOf { it.length } >= 200) {
-            return paragraphs.joinToString("\n\n")
-        }
-        return cleanHtmlElementText(doc.body() ?: doc)
-    }
-
-    private fun cleanHtmlElementText(el: org.jsoup.nodes.Element): String {
-        val clone = el.clone()
-        clone.select("br").append("\\n")
-        clone.select("p, div, li, h1, h2, h3").prepend("\\n")
-        return clone.text()
-            .replace("\\n", "\n")
-            .replace("\u00A0", " ")
-            .replace(Regex("[ \\t]+"), " ")
-            .replace(Regex("\\n\\s*\\n\\s*\\n+"), "\n\n")
-            .trim()
-    }
-
-    private fun extractSmartLinks(
-        doc: org.jsoup.nodes.Document,
-        baseUrl: String,
-        prioritizeChapters: Boolean
-    ): List<Map<String, String>> {
-        val baseHost = runCatching { URI(baseUrl).host.orEmpty() }.getOrDefault("")
-        val seen = mutableSetOf<String>()
-        val chapterList = mutableListOf<Map<String, String>>()
-        val otherList = mutableListOf<Map<String, String>>()
-
-        for (a in doc.select("a[href]")) {
-            val abs = a.absUrl("href").trim()
-            val text = a.text().trim()
-            if (!abs.startsWith("http://") && !abs.startsWith("https://")) continue
-            if (text.isBlank() || text.length > 90) continue
-            if (!seen.add(abs)) continue
-
-            val item = mapOf("text" to text, "url" to abs)
-            val isDownload = abs.lowercase().let { it.endsWith(".txt") || it.endsWith(".epub") || it.endsWith(".zip") } ||
-                text.contains("下载") || text.contains("TXT", ignoreCase = true) || text.contains("EPUB", ignoreCase = true)
-            val sameHost = runCatching { URI(abs).host == baseHost }.getOrDefault(false)
-            if (isLikelyChapterLink(text) || (isDownload && !prioritizeChapters) || (prioritizeChapters && sameHost && text.length >= 4)) {
-                chapterList.add(item)
-            } else {
-                otherList.add(item)
-            }
-        }
-        return if (prioritizeChapters) chapterList + otherList else chapterList + otherList
-    }
-
-    private fun isLikelyChapterLink(text: String): Boolean {
-        return Regex("第[零一二三四五六七八九十百千万0-9]+[章回节卷集部篇]|^\\d+[\\.、\\s]|序章|楔子|前言|尾声|番外")
-            .containsMatchIn(text)
     }
 
     private fun guessFileName(cd: String?, url: String, customTitle: String?): String {

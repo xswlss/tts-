@@ -55,6 +55,8 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -78,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.agent.AgentPromptConfig
 import com.example.agent.AgentPromptDefaults
+import com.example.agent.LlmProviderRegistry
 import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.pressScaleFeedback
@@ -103,10 +106,12 @@ fun AgentSettingsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val entrance = rememberSecondaryEntranceDriver()
 
-    var apiKey by remember(cfg.apiKey) { mutableStateOf(cfg.apiKey) }
+    var providerId by remember(cfg.providerId) { mutableStateOf(cfg.providerId) }
+    var apiKey by remember(cfg.apiKey, cfg.providerId) { mutableStateOf(cfg.apiKey) }
     var showApiKey by remember { mutableStateOf(false) }
-    var baseUrl by remember(cfg.baseUrl) { mutableStateOf(cfg.baseUrl) }
-    var model by remember(cfg.model) { mutableStateOf(cfg.model) }
+    var baseUrl by remember(cfg.baseUrl, cfg.providerId) { mutableStateOf(cfg.baseUrl) }
+    var model by remember(cfg.model, cfg.providerId) { mutableStateOf(cfg.model) }
+    var streamEnabled by remember(cfg.streamEnabled) { mutableStateOf(cfg.streamEnabled) }
     var temperature by remember(cfg.temperature) { mutableFloatStateOf(cfg.temperature) }
     var maxToolSteps by remember(cfg.maxToolSteps) { mutableIntStateOf(cfg.maxToolSteps) }
 
@@ -119,6 +124,9 @@ fun AgentSettingsScreen(
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var newPresetName by remember { mutableStateOf("") }
     var newPresetDesc by remember { mutableStateOf("") }
+
+    val selectedProvider = remember(providerId) { LlmProviderRegistry.findById(providerId) }
+    val isReasoning = remember(model) { LlmProviderRegistry.isReasoningModel(model) }
 
     LaunchedEffect(toastMsg) {
         toastMsg?.let {
@@ -137,9 +145,9 @@ fun AgentSettingsScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("Agent API 与提示词管理", fontWeight = FontWeight.Bold)
+                        Text("Agent 多模型与提示词管理", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "DeepSeek Harness · 12 项找书与受限服务器工具",
+                            text = "多供应商 SSE 流式 · 13 项全网换源爬书与书库工具",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -168,7 +176,7 @@ fun AgentSettingsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. DeepSeek API Configuration Card
+            // 1. Multi-Provider LLM API Configuration Card
             item {
                 Card(
                     shape = RoundedCornerShape(16.dp),
@@ -191,17 +199,50 @@ fun AgentSettingsScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "DeepSeek API 接入（仅存本机私有目录）",
+                                text = "模型供应商与 API 接入（仅存本机）",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                         }
 
+                        Text(
+                            text = "选择模型供应商（每个供应商独立记住密钥与模型）",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            LlmProviderRegistry.providers.forEachIndexed { idx, p ->
+                                val hasSavedKey = !cfg.providerProfiles[p.id]?.apiKey.isNullOrBlank() ||
+                                    (cfg.providerId == p.id && cfg.apiKey.isNotBlank())
+                                FilterChip(
+                                    selected = providerId == p.id,
+                                    onClick = {
+                                        providerId = p.id
+                                        val saved = cfg.providerProfiles[p.id]
+                                        apiKey = saved?.apiKey ?: if (cfg.providerId == p.id) cfg.apiKey else ""
+                                        baseUrl = saved?.baseUrl?.takeIf { it.isNotBlank() } ?: p.defaultBaseUrl
+                                        model = saved?.model?.takeIf { it.isNotBlank() } ?: p.defaultModel
+                                    },
+                                    label = {
+                                        Text(if (hasSavedKey) "${p.shortName} ✓" else p.shortName)
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = TomatoRed,
+                                        selectedLabelColor = Color.White
+                                    ),
+                                    modifier = Modifier.menuButtonMotion(entrance, index = 2 + idx.coerceAtMost(5), slideOffsetDp = 8.dp)
+                                )
+                            }
+                        }
+
                         OutlinedTextField(
                             value = apiKey,
                             onValueChange = { apiKey = it },
-                            label = { Text("DeepSeek API Key (sk-...)") },
-                            placeholder = { Text("前往 platform.deepseek.com 创建密钥") },
+                            label = { Text("${selectedProvider.name} API Key") },
+                            placeholder = { Text(selectedProvider.apiKeyPlaceholder) },
                             singleLine = true,
                             visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                             trailingIcon = {
@@ -218,35 +259,75 @@ fun AgentSettingsScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        Text("选择 DeepSeek 模型", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            listOf(
-                                "deepseek-chat" to "DeepSeek-V3（推荐 · 工具快）",
-                                "deepseek-reasoner" to "DeepSeek-R1（深度思考）"
-                            ).forEachIndexed { idx, (mId, label) ->
-                                FilterChip(
-                                    selected = model == mId,
-                                    onClick = { model = mId },
-                                    label = { Text(label) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = TomatoRed,
-                                        selectedLabelColor = Color.White
-                                    ),
-                                    modifier = Modifier.menuButtonMotion(entrance, index = 2 + idx, slideOffsetDp = 8.dp)
-                                )
+                        if (selectedProvider.suggestedModels.isNotEmpty()) {
+                            Text(
+                                text = "快捷模型预设（下方输入框也可填任意模型 ID）",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                selectedProvider.suggestedModels.forEach { (mId, label) ->
+                                    FilterChip(
+                                        selected = model == mId,
+                                        onClick = { model = mId },
+                                        label = { Text(label) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MewcpMidnightBlue,
+                                            selectedLabelColor = Color.White
+                                        )
+                                    )
+                                }
                             }
                         }
 
                         OutlinedTextField(
-                            value = baseUrl,
-                            onValueChange = { baseUrl = it },
-                            label = { Text("API Base URL（默认官方地址）") },
+                            value = model,
+                            onValueChange = { model = it },
+                            label = { Text("模型名称 Model ID") },
+                            placeholder = { Text(selectedProvider.defaultModel) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+
+                        OutlinedTextField(
+                            value = baseUrl,
+                            onValueChange = { baseUrl = it },
+                            label = { Text("API Base URL（OpenAI 兼容地址）") },
+                            placeholder = { Text(selectedProvider.defaultBaseUrl) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        // SSE Streaming Toggle
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "SSE 流式逐字输出",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "实时逐字输出回复与深度思考过程（若少数中转站不兼容流式工具调用可关闭）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = streamEnabled,
+                                onCheckedChange = { streamEnabled = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = TomatoRed
+                                )
+                            )
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -258,12 +339,12 @@ fun AgentSettingsScreen(
                         }
                         Slider(
                             value = maxToolSteps.toFloat(),
-                            onValueChange = { maxToolSteps = it.roundToInt().coerceIn(2, 15) },
-                            valueRange = 2f..15f,
+                            onValueChange = { maxToolSteps = it.roundToInt().coerceIn(2, 20) },
+                            valueRange = 2f..20f,
                             colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed)
                         )
 
-                        if (model != "deepseek-reasoner") {
+                        if (!isReasoning) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -287,9 +368,11 @@ fun AgentSettingsScreen(
                         Button(
                             onClick = {
                                 viewModel.saveApiSettings(
+                                    providerId = providerId,
                                     apiKey = apiKey,
                                     baseUrl = baseUrl,
                                     model = model,
+                                    streamEnabled = streamEnabled,
                                     temperature = temperature,
                                     maxToolSteps = maxToolSteps
                                 )
@@ -303,7 +386,7 @@ fun AgentSettingsScreen(
                         ) {
                             Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("保存 DeepSeek API 配置", fontWeight = FontWeight.SemiBold)
+                            Text("保存 ${selectedProvider.shortName} 配置并启用", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -353,7 +436,7 @@ fun AgentSettingsScreen(
                         }
 
                         Text(
-                            text = "一键切换内置人设或管理你保存的自定义方案；下方 4 块模块化提示词均可单独微调。",
+                            text = "一键切换内置人设或管理自定义方案；默认已开启全网任意站点找书、遇反爬/VIP自动换源策略，下方 4 块提示词均可自由编辑。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -424,8 +507,8 @@ fun AgentSettingsScreen(
 
             item {
                 PromptEditorCard(
-                    title = "2. 找书与爬书策略提示词",
-                    hint = "控制搜索关键词构造、目录过滤与直链/爬书优先级",
+                    title = "2. 全网找书与自动换源策略提示词",
+                    hint = "控制全站检索、遇反爬/VIP/全文保护自动换第三方镜像站及爬书策略",
                     value = bookSearchPrompt,
                     onValueChange = { bookSearchPrompt = it },
                     onRestoreDefault = { bookSearchPrompt = AgentPromptDefaults.BOOK_SEARCH_STRATEGY },
@@ -436,7 +519,7 @@ fun AgentSettingsScreen(
             item {
                 PromptEditorCard(
                     title = "3. 工具调用与服务器权限规则",
-                    hint = "约束本地书架与 VPS 受限下载/目录管理工具的使用规范",
+                    hint = "约束本地书架、跨站抓取与 VPS 受限下载/目录管理工具的使用规范",
                     value = toolRulesPrompt,
                     onValueChange = { toolRulesPrompt = it },
                     onRestoreDefault = { toolRulesPrompt = AgentPromptDefaults.TOOL_AND_SERVER_RULES },
@@ -447,7 +530,7 @@ fun AgentSettingsScreen(
             item {
                 PromptEditorCard(
                     title = "4. 回复与汇报格式提示词",
-                    hint = "定义找书结果清单与下载完成后的汇报模板",
+                    hint = "定义候选书源清单、换源说明与下载完成后的汇报模板",
                     value = outputStylePrompt,
                     onValueChange = { outputStylePrompt = it },
                     onRestoreDefault = { outputStylePrompt = AgentPromptDefaults.OUTPUT_STYLE },
@@ -494,7 +577,7 @@ fun AgentSettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "预览最终注入给 DeepSeek 的完整 System Prompt",
+                                    text = "预览最终注入给模型的完整 System Prompt",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f)

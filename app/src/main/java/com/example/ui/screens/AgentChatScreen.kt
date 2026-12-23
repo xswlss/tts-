@@ -83,6 +83,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.agent.AgentPromptDefaults
 import com.example.agent.AgentToolTrace
 import com.example.agent.AgentUiMessage
+import com.example.agent.LlmProviderRegistry
 import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.pressScaleFeedback
@@ -119,6 +120,7 @@ fun AgentChatScreen(
     var showSessionsDialog by remember { mutableStateOf(false) }
 
     val messages = activeSession?.messages.orEmpty()
+    val activeProvider = remember(cfg.providerId) { LlmProviderRegistry.findById(cfg.providerId) }
     val activePresetName = remember(cfg.prompts.activePresetId, cfg.customPresets) {
         (AgentPromptDefaults.builtInPresets + cfg.customPresets)
             .firstOrNull { it.id == cfg.prompts.activePresetId }?.name ?: "自定义提示词"
@@ -131,10 +133,12 @@ fun AgentChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size, liveSnapshot?.toolTraces?.size, liveSnapshot?.statusLine) {
+    // Smooth auto-scroll on new messages, tool steps, and streaming text chunks (bucketed every 48 chars)
+    val streamScrollBucket = ((liveSnapshot?.assistantText?.length ?: 0) + (liveSnapshot?.reasoningText?.length ?: 0)) / 48
+    LaunchedEffect(messages.size, liveSnapshot?.toolTraces?.size, liveSnapshot?.statusLine, streamScrollBucket) {
         val totalItems = messages.size + (if (isRunning) 1 else 0)
         if (totalItems > 0) {
-            listState.animateScrollToItem((totalItems - 1).coerceAtLeast(0))
+            listState.scrollToItem((totalItems - 1).coerceAtLeast(0))
         }
     }
 
@@ -146,7 +150,7 @@ fun AgentChatScreen(
                     Column {
                         Text("喵CP 找书猫娘", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            text = "${cfg.model} · $activePresetName · ${if (prefs.isCloudApproved) "VPS在线" else "仅本地"}",
+                            text = "${activeProvider.shortName}/${cfg.model} · $activePresetName · ${if (prefs.isCloudApproved) "VPS在线" else "仅本地"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -185,7 +189,7 @@ fun AgentChatScreen(
                         onClick = onOpenSettings,
                         modifier = Modifier.menuButtonMotion(entrance, index = 4, slideOffsetDp = 8.dp, pressedScale = 0.88f)
                     ) {
-                        Icon(Icons.Filled.Tune, contentDescription = "API与提示词设置", tint = TomatoRed)
+                        Icon(Icons.Filled.Tune, contentDescription = "多模型与提示词设置", tint = TomatoRed)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -202,7 +206,7 @@ fun AgentChatScreen(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            // Setup banner when DeepSeek API Key is missing
+            // Setup banner when active provider API Key is missing
             if (!cfg.isConfigured) {
                 Surface(
                     onClick = onOpenSettings,
@@ -220,9 +224,9 @@ fun AgentChatScreen(
                         Icon(Icons.Filled.Key, contentDescription = null, tint = TomatoRed, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("尚未填入 DeepSeek API Key", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text("尚未填入 ${activeProvider.name} API Key", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                             Text(
-                                text = "点此前往设置填入 API Key，也可自由定制猫娘人设与全部提示词喵~",
+                                text = "点此配置 DeepSeek / OpenAI / OpenRouter / 硅基流动 / 智谱 / Gemini 等供应商并自定义提示词喵~",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -267,12 +271,12 @@ fun AgentChatScreen(
                                 )
                             }
                             Text(
-                                text = "主人好呀，小喵找书 Agent 就绪喵~",
+                                text = "主人好呀，小喵全网找书 Agent 就绪喵~",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "内置 12 项专用工具：联网搜书 · 自动爬章节到本地书架 · TXT/EPUB直链下载 · 上传到VPS · 服务器安全下载与书库目录管理 · 一键派发甜美少女音压制。",
+                                text = "SSE 实时流式响应 · 多模型切换 · 内置 13 项工具与常见小说站点定制规则：支持全网任意站点找书爬书，遇番茄/起点等反爬、VIP 或字体加密自动换源寻找同名镜像站与 TXT 直链入库。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 12.dp)
@@ -280,7 +284,7 @@ fun AgentChatScreen(
 
                             val quickPrompts = listOf(
                                 "查看我本地书架和服务器书架里都有哪些书",
-                                "帮我上网搜一本经典中文公版小说，找到可读源并下载到本地书架",
+                                "帮我全网找《十日终焉》的可读完整书源（如番茄抓不了就自动换其他免费/镜像站），先抓取前 20 章到本地书架",
                                 "把我本地最新的书上传到服务器并备份到云盘",
                                 "帮我给书架里的书补充 AI 标签和一句话简评"
                             )
@@ -316,12 +320,12 @@ fun AgentChatScreen(
                     }
                 }
 
-                // Live streaming tool execution card while harness is running
+                // Live SSE streaming card (reasoning + tool traces + incremental token output)
                 if (isRunning) {
                     item(key = "live_agent_running") {
                         val snap = liveSnapshot
                         Card(
-                            shape = RoundedCornerShape(16.dp),
+                            shape = RoundedCornerShape(4.dp, 18.dp, 18.dp, 18.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                             modifier = Modifier.fillMaxWidth()
@@ -332,7 +336,7 @@ fun AgentChatScreen(
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
+                                        modifier = Modifier.size(15.dp),
                                         strokeWidth = 2.dp,
                                         color = TomatoRed
                                     )
@@ -341,7 +345,15 @@ fun AgentChatScreen(
                                         text = snap?.statusLine?.ifBlank { "小喵正在处理中..." } ?: "小喵思考中...",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = TomatoRed,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (!snap?.reasoningText.isNullOrBlank()) {
+                                    ReasoningBlock(
+                                        reasoning = snap!!.reasoningText,
+                                        defaultExpanded = snap.assistantText.isBlank()
                                     )
                                 }
                                 if (!snap?.toolTraces.isNullOrEmpty()) {
@@ -349,8 +361,9 @@ fun AgentChatScreen(
                                 }
                                 if (!snap?.assistantText.isNullOrBlank()) {
                                     Text(
-                                        text = snap!!.assistantText,
-                                        style = MaterialTheme.typography.bodyMedium
+                                        text = if (snap!!.isStreamingText) "${snap.assistantText}▍" else snap.assistantText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                             }
@@ -374,7 +387,7 @@ fun AgentChatScreen(
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
-                        placeholder = { Text("让小喵帮你找书、爬书、上传或管理服务器书库...") },
+                        placeholder = { Text("发书名或网址，小喵全网找书/换源/爬书/入库...") },
                         maxLines = 4,
                         shape = RoundedCornerShape(22.dp),
                         modifier = Modifier.weight(1f)
@@ -528,7 +541,7 @@ private fun AgentMessageBubble(message: AgentUiMessage) {
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (message.reasoning.isNotBlank()) {
-                        ReasoningBlock(reasoning = message.reasoning)
+                        ReasoningBlock(reasoning = message.reasoning, defaultExpanded = false)
                     }
                     if (message.toolTraces.isNotEmpty()) {
                         ToolTracesPanel(traces = message.toolTraces, defaultExpanded = false)
@@ -547,8 +560,11 @@ private fun AgentMessageBubble(message: AgentUiMessage) {
 }
 
 @Composable
-private fun ReasoningBlock(reasoning: String) {
-    var expanded by remember { mutableStateOf(false) }
+private fun ReasoningBlock(
+    reasoning: String,
+    defaultExpanded: Boolean = false
+) {
+    var expanded by remember(defaultExpanded) { mutableStateOf(defaultExpanded) }
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -561,7 +577,7 @@ private fun ReasoningBlock(reasoning: String) {
                 Icon(Icons.Filled.Psychology, contentDescription = null, tint = MewcpWarmWood, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = "深度思考过程",
+                    text = "深度思考过程（${reasoning.length} 字）",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f)
