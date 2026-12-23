@@ -27,11 +27,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Visibility
@@ -41,6 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -77,10 +80,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.agent.AgentPromptConfig
 import com.example.agent.AgentPromptDefaults
+import com.example.agent.LegadoRuleEngine
 import com.example.agent.LlmProviderRegistry
 import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.menuButtonMotion
@@ -103,6 +108,9 @@ fun AgentSettingsScreen(
     val cfg by viewModel.config.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val localBookCount by viewModel.localBookCount.collectAsStateWithLifecycle()
+    val bookSources by viewModel.bookSources.collectAsStateWithLifecycle()
+    val blockedDomainCount by viewModel.blockedDomainCount.collectAsStateWithLifecycle()
+    val isImportingSources by viewModel.isImportingSources.collectAsStateWithLifecycle()
     val toastMsg by viewModel.toastMessage.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val entrance = rememberSecondaryEntranceDriver()
@@ -127,6 +135,9 @@ fun AgentSettingsScreen(
 
     var showAssembledPreview by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
+    var showImportSourceDialog by remember { mutableStateOf(false) }
+    var showSourceListExpanded by remember { mutableStateOf(false) }
+    var importSourceInput by remember { mutableStateOf("") }
     var newPresetName by remember { mutableStateOf("") }
     var newPresetDesc by remember { mutableStateOf("") }
 
@@ -156,7 +167,7 @@ fun AgentSettingsScreen(
                     Column {
                         Text("Agent 多模型与提示词管理", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "多供应商 SSE 流式 · 13 项全网换源爬书与书库工具",
+                            text = "多供应商 SSE 流式 · 15 项全网探活/按标签找书与自定义书源",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -512,6 +523,215 @@ fun AgentSettingsScreen(
                 }
             }
 
+            // 1B. Custom Legado Book Sources & Anti-Crawl Domain Blocklist Card
+            item {
+                val enabledCount = bookSources.count { it.enabled }
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 4)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(
+                                    imageVector = Icons.Filled.MenuBook,
+                                    contentDescription = null,
+                                    tint = MewcpMidnightBlue,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "自定义书源与域名黑名单",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            if (bookSources.isNotEmpty()) {
+                                TextButton(
+                                    onClick = { showSourceListExpanded = !showSourceListExpanded },
+                                    modifier = Modifier.pressScaleFeedback(pressedScale = 0.92f)
+                                ) {
+                                    Text(if (showSourceListExpanded) "收起列表" else "管理 (${bookSources.size})")
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "兼容「阅读 Legado」JSON 书源（含站内搜索与分类标签发现页）；AI 找书与按标签搜书时会优先走已导入书源，并自动屏蔽失效/反爬域名避免反复试错。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MewcpMidnightBlue.copy(alpha = 0.08f),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                    Text(
+                                        text = "已导入书源",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "$enabledCount / ${bookSources.size} 启用",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MewcpMidnightBlue
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = TomatoRed.copy(alpha = 0.08f),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                    Text(
+                                        text = "已屏蔽失效域名",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "$blockedDomainCount 个冷却中",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TomatoRed
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    importSourceInput = ""
+                                    showImportSourceDialog = true
+                                },
+                                enabled = !isImportingSources,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = MewcpMidnightBlue),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (isImportingSources) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                } else {
+                                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                                }
+                                Spacer(Modifier.width(5.dp))
+                                Text("导入 Legado 书源", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+
+                            OutlinedButton(
+                                onClick = { viewModel.clearBlockedDomains() },
+                                enabled = blockedDomainCount > 0,
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Filled.Block, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("清黑名单")
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = showSourceListExpanded && bookSources.isNotEmpty(),
+                            enter = expandVertically(tween(200)) + fadeIn(),
+                            exit = shrinkVertically(tween(160)) + fadeOut()
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                bookSources.take(25).forEach { src ->
+                                    val tagCount = remember(src.exploreUrl) {
+                                        LegadoRuleEngine.parseExploreCategories(src).size
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = src.bookSourceName,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${src.bookSourceUrl}${if (tagCount > 0) " · $tagCount 个标签分类" else ""}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Switch(
+                                                checked = src.enabled,
+                                                onCheckedChange = { viewModel.toggleBookSource(src.bookSourceUrl, it) },
+                                                colors = SwitchDefaults.colors(
+                                                    checkedThumbColor = Color.White,
+                                                    checkedTrackColor = MewcpMidnightBlue
+                                                )
+                                            )
+                                            IconButton(
+                                                onClick = { viewModel.deleteBookSource(src.bookSourceUrl) },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.DeleteOutline,
+                                                    contentDescription = "删除书源",
+                                                    tint = Color(0xFFD32F2F),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (bookSources.size > 25) {
+                                    Text(
+                                        text = "仅展示前 25 个（共 ${bookSources.size} 个书源已生效）",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { viewModel.clearAllBookSources() },
+                                    modifier = Modifier.align(Alignment.End)
+                                ) {
+                                    Text("清空全部书源", color = Color(0xFFD32F2F))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2. Prompt Preset Manager Card
             item {
                 Card(
@@ -802,6 +1022,47 @@ fun AgentSettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showSavePresetDialog = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    if (showImportSourceDialog) {
+        AlertDialog(
+            onDismissRequest = { showImportSourceDialog = false },
+            title = { Text("导入自定义书源（Legado JSON）") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "直接粘贴 Legado 书源 JSON（单个对象或数组），或粘贴书源 JSON 订阅链接（https://...）：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = importSourceInput,
+                        onValueChange = { importSourceInput = it },
+                        placeholder = { Text("https://.../bookSource.json 或 [{ \"bookSourceName\": ... }]") },
+                        minLines = 5,
+                        maxLines = 10,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.importBookSources(importSourceInput)
+                        showImportSourceDialog = false
+                    },
+                    enabled = importSourceInput.isNotBlank() && !isImportingSources,
+                    colors = ButtonDefaults.buttonColors(containerColor = MewcpMidnightBlue)
+                ) {
+                    Text("导入")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportSourceDialog = false }) {
                     Text("取消")
                 }
             }
