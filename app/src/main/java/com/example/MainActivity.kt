@@ -78,6 +78,8 @@ import com.example.ui.components.BookTransitionOverlay
 import com.example.ui.components.ExpandableReadingAnalyticsOverlay
 import com.example.ui.components.FloatingAudioOrbOverlay
 import com.example.ui.components.rememberBookTransitionController
+import com.example.ui.screens.AgentChatScreen
+import com.example.ui.screens.AgentSettingsScreen
 import com.example.ui.screens.AudioPlayerScreen
 import com.example.ui.screens.AudioSynthStudioScreen
 import com.example.ui.screens.BookshelfScreen
@@ -88,6 +90,7 @@ import com.example.ui.screens.ReadingImportSettingsScreen
 import com.example.ui.screens.TtsSettingsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.TomatoRed
+import com.example.ui.viewmodel.AgentViewModel
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.ReaderViewModel
 import kotlin.math.roundToInt
@@ -97,6 +100,8 @@ private const val ROUTE_PLAYER = "player"
 private const val ROUTE_TTS_SETTINGS = "settings/tts"
 private const val ROUTE_AUDIO_STUDIO = "studio/audio"
 private const val ROUTE_IMPORT_SETTINGS = "settings/import"
+private const val ROUTE_AGENT_CHAT = "agent/chat"
+private const val ROUTE_AGENT_SETTINGS = "settings/agent"
 
 private data class BottomTabItem(
     val label: String,
@@ -152,6 +157,7 @@ private fun AiFreeAudioBookRoot(
     val coverBoundsRegistry = remember { mutableMapOf<String, Rect>() }
     var rootBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
     val readerViewModel: ReaderViewModel = viewModel()
+    val agentViewModel: AgentViewModel = viewModel()
 
     // Auto-sync & live SSE stream while app is in foreground
     DisposableEffect(lifecycleOwner) {
@@ -326,6 +332,9 @@ private fun AiFreeAudioBookRoot(
                                 },
                                 onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
                                 onNavigateToMcp = { selectedTab = 1 },
+                                onOpenAgentChat = {
+                                    navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                },
                                 hiddenBookId = bookTransitionController.hiddenShelfBookId,
                                 isTransitionBusy = bookTransitionController.isAnimating,
                                 onReportCoverBounds = { id, rect ->
@@ -344,6 +353,12 @@ private fun AiFreeAudioBookRoot(
                             )
                             2 -> MeScreen(
                                 viewModel = mainViewModel,
+                                onOpenAgentChat = {
+                                    navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                },
+                                onOpenAgentSettings = {
+                                    navController.navigate(ROUTE_AGENT_SETTINGS) { launchSingleTop = true }
+                                },
                                 onOpenAudioStudio = {
                                     navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
                                 },
@@ -463,6 +478,23 @@ private fun AiFreeAudioBookRoot(
         composable(ROUTE_IMPORT_SETTINGS) {
             ReadingImportSettingsScreen(
                 viewModel = mainViewModel,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(ROUTE_AGENT_CHAT) {
+            AgentChatScreen(
+                viewModel = agentViewModel,
+                onBack = { navController.popBackStack() },
+                onOpenSettings = {
+                    navController.navigate(ROUTE_AGENT_SETTINGS) { launchSingleTop = true }
+                }
+            )
+        }
+
+        composable(ROUTE_AGENT_SETTINGS) {
+            AgentSettingsScreen(
+                viewModel = agentViewModel,
                 onBack = { navController.popBackStack() }
             )
         }

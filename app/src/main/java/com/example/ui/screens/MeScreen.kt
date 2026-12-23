@@ -24,7 +24,9 @@ import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
@@ -71,6 +73,8 @@ import java.util.Locale
 @Composable
 fun MeScreen(
     viewModel: MainViewModel,
+    onOpenAgentChat: () -> Unit = {},
+    onOpenAgentSettings: () -> Unit = {},
     onOpenAudioStudio: () -> Unit = {},
     onOpenTtsSettings: () -> Unit,
     onOpenImportSettings: () -> Unit,
@@ -256,6 +260,34 @@ fun MeScreen(
                             modifier = Modifier.testTag("dark_mode_switch")
                         )
                     }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+
+                    // Secondary Menu: Built-in DeepSeek Catgirl Book-Hunting Agent Chat
+                    SettingsNavigationRow(
+                        icon = Icons.Filled.Forum,
+                        title = "找书猫娘 AI 对话",
+                        subtitle = "内置 DeepSeek Agent · 联网爬书 · 本地/服务器书库管理",
+                        onClick = onOpenAgentChat,
+                        testTag = "me_open_agent_chat"
+                    )
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+
+                    // Secondary Menu: DeepSeek API & Prompt Management System
+                    SettingsNavigationRow(
+                        icon = Icons.Filled.Psychology,
+                        title = "Agent API 与提示词管理",
+                        subtitle = "配置 DeepSeek 密钥 · 自由编辑猫娘人设与全部系统提示词",
+                        onClick = onOpenAgentSettings,
+                        testTag = "me_open_agent_settings"
+                    )
 
                     HorizontalDivider(
                         modifier = Modifier.padding(horizontal = 16.dp),

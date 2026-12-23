@@ -587,3 +587,122 @@ export async function pushBookText(
 
   return { book: store.getBook(saved.id) ?? saved, recentChapters, cloudUploaded };
 }
+
+const MAX_WEBPAGE_BYTES = 2 * 1024 * 1024; // 2 MB cap for safe HTML inspection
+
+export interface SafeWebPageResult {
+  finalUrl: string;
+  contentType: string;
+  title: string;
+  textSnippet: string;
+  links: Array<{ text: string; url: string }>;
+}
+
+/**
+ * Strictly sandboxed HTTP GET webpage fetcher for the built-in book-hunting agent.
+ * Reuses SSRF protection (`assertSafePublicUrl`), strict size/timeout caps, and returns
+ * sanitized text + resolved links (zero shell execution, zero disk write).
+ */
+export async function fetchWebPageSafe(
+  scanner: LocalLibraryScanner,
+  rawUrl: string,
+  customHeaders?: Record<string, string>,
+  maxTextChars = 8000,
+  maxLinks = 60
+): Promise<SafeWebPageResult> {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const urlObj = await assertSafePublicUrl(currentUrl);
+    const resp = await fetch(urlObj.toString(), {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        ...(customHeaders ?? {}),
+      },
+      signal: AbortSignal.timeout(25_000),
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get("location");
+      if (!loc) throw new Error(`HTTP ${resp.status} 重定向缺少 Location`);
+      currentUrl = new URL(loc, urlObj).toString();
+      continue;
+    }
+
+    if (!resp.ok) {
+      throw new Error(`网页抓取失败: HTTP ${resp.status} ${resp.statusText}`);
+    }
+
+    const reader = resp.body?.getReader();
+    if (!reader) throw new Error("响应体为空");
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_WEBPAGE_BYTES) {
+          chunks.push(Buffer.from(value).subarray(0, Math.max(0, value.byteLength - (total - MAX_WEBPAGE_BYTES))));
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+
+    const buf = Buffer.concat(chunks);
+    const html = scanner.decodeBufferAuto(buf);
+    const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
+
+    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = (titleMatch?.[1] ?? "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+
+    const links: Array<{ text: string; url: string }> = [];
+    const seen = new Set<string>();
+    const linkRe = /<a\s+[^>]*href\s*=\s*["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = linkRe.exec(html)) !== null && links.length < maxLinks) {
+      const href = m[1].trim();
+      const anchorText = m[2].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+      if (!href || href.toLowerCase().startsWith("javascript:") || !anchorText) continue;
+      try {
+        const resolved = new URL(href, urlObj).toString();
+        if (!resolved.startsWith("http://") && !resolved.startsWith("https://")) continue;
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        links.push({ text: anchorText.slice(0, 80), url: resolved });
+      } catch {
+        // ignore invalid href
+      }
+    }
+
+    const stripped = html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+      .replace(/<(br|p|div|li|h[1-6]|tr)\b[^>]*>/gi, "\n")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&amp;/gi, "&")
+      .replace(/&quot;/gi, '"')
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+    return {
+      finalUrl: urlObj.toString(),
+      contentType,
+      title,
+      textSnippet: stripped.slice(0, Math.min(Math.max(500, maxTextChars), 16000)),
+      links,
+    };
+  }
+  throw new Error(`重定向次数超过上限 (${MAX_REDIRECTS})`);
+}

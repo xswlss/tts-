@@ -93,6 +93,7 @@ import com.example.ui.components.BookCoverCard
 import com.example.ui.components.BookDetailAiSheet
 import com.example.ui.components.PushDownRefreshLayout
 import com.example.ui.components.formatWordCount
+import com.example.ui.components.pressScaleFeedback
 import com.example.ui.components.rememberPushDownRefreshState
 import com.example.ui.components.sourceBadgeLabel
 import com.example.ui.theme.TomatoGradientBrush
@@ -106,6 +107,7 @@ fun BookshelfScreen(
     onOpenReader: (book: BookEntity, originBoundsInRoot: Rect?, showCoverBadges: Boolean) -> Unit,
     onStartListening: (String) -> Unit,
     onNavigateToMcp: () -> Unit,
+    onOpenAgentChat: () -> Unit = {},
     hiddenBookId: String? = null,
     isTransitionBusy: Boolean = false,
     onReportCoverBounds: (bookId: String, boundsInRoot: Rect) -> Unit = { _, _ -> },
@@ -212,6 +214,20 @@ fun BookshelfScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    IconButton(
+                        onClick = onOpenAgentChat,
+                        modifier = Modifier
+                            .pressScaleFeedback(pressedScale = 0.88f)
+                            .testTag("open_agent_chat_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = "找书猫娘 AI 对话",
+                            tint = TomatoRed,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+
                     IconButton(
                         onClick = { viewModel.toggleBookshelfGridMode() },
                         modifier = Modifier.testTag("toggle_view_mode_button")

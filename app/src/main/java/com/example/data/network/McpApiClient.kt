@@ -283,6 +283,7 @@ class McpApiClient {
         when (method) {
             "POST" -> builder.post((jsonBody ?: "{}").toRequestBody(jsonMediaType))
             "PUT" -> builder.put((jsonBody ?: "{}").toRequestBody(jsonMediaType))
+            "PATCH" -> builder.patch((jsonBody ?: "{}").toRequestBody(jsonMediaType))
             "DELETE" -> builder.delete()
             else -> builder.get()
         }
@@ -940,6 +941,107 @@ class McpApiClient {
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "停止 Colab 失败")
                 true
+            }
+        }
+    }
+
+    // ==================== Built-in Book-Hunting Agent Server APIs (Download & Book Dir Only) ====================
+    suspend fun agentListServerBooks(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        query: String = ""
+    ): Result<JsonObject> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先在「MewCP 云端连接」绑定并通过服务端审批"))
+        }
+        runCatching {
+            val suffix = if (query.isNotBlank()) "?q=${URLEncoder.encode(query.trim(), "UTF-8")}" else ""
+            val req = buildRequest(baseUrl, "/api/agent/books$suffix", deviceId, deviceToken)
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "查询服务器书架失败")
+                gson.fromJson(bodyStr, JsonObject::class.java) ?: JsonObject()
+            }
+        }
+    }
+
+    suspend fun agentServerDownload(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        payload: Map<String, Any?>
+    ): Result<JsonObject> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先在「MewCP 云端连接」绑定并通过服务端审批"))
+        }
+        runCatching {
+            val req = buildRequest(
+                baseUrl,
+                "/api/agent/download",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(payload)
+            )
+            downloadClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "服务器下载失败")
+                gson.fromJson(bodyStr, JsonObject::class.java) ?: JsonObject()
+            }
+        }
+    }
+
+    suspend fun agentUploadBookToServer(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        payload: Map<String, Any?>
+    ): Result<JsonObject> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先在「MewCP 云端连接」绑定并通过服务端审批"))
+        }
+        runCatching {
+            val req = buildRequest(
+                baseUrl,
+                "/api/agent/upload-book",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(payload)
+            )
+            downloadClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "上传书籍到服务器失败")
+                gson.fromJson(bodyStr, JsonObject::class.java) ?: JsonObject()
+            }
+        }
+    }
+
+    suspend fun agentPatchServerBook(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String,
+        payload: Map<String, Any?>
+    ): Result<JsonObject> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先在「MewCP 云端连接」绑定并通过服务端审批"))
+        }
+        runCatching {
+            val encodedId = URLEncoder.encode(bookId, "UTF-8").replace("+", "%20")
+            val req = buildRequest(
+                baseUrl,
+                "/api/agent/books/$encodedId",
+                deviceId,
+                deviceToken,
+                method = "PATCH",
+                jsonBody = gson.toJson(payload)
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "更新服务器书籍信息失败")
+                gson.fromJson(bodyStr, JsonObject::class.java) ?: JsonObject()
             }
         }
     }

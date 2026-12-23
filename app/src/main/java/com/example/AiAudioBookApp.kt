@@ -1,6 +1,9 @@
 package com.example
 
 import android.app.Application
+import com.example.agent.AgentConfigStore
+import com.example.agent.BookAgentTools
+import com.example.agent.DeepSeekAgentHarness
 import com.example.audio.TtsPlaybackController
 import com.example.data.local.AppDatabase
 import com.example.data.local.UserPreferencesRepository
@@ -24,6 +27,15 @@ class AiAudioBookApp : Application() {
     lateinit var playbackController: TtsPlaybackController
         private set
 
+    lateinit var agentConfigStore: AgentConfigStore
+        private set
+
+    lateinit var bookAgentTools: BookAgentTools
+        private set
+
+    lateinit var deepSeekAgentHarness: DeepSeekAgentHarness
+        private set
+
     override fun onCreate() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
@@ -37,6 +49,16 @@ class AiAudioBookApp : Application() {
         )
         playbackController = TtsPlaybackController(
             context = this,
+            repository = repository
+        )
+        agentConfigStore = AgentConfigStore(this)
+        bookAgentTools = BookAgentTools(
+            context = this,
+            repository = repository
+        )
+        deepSeekAgentHarness = DeepSeekAgentHarness(
+            configStore = agentConfigStore,
+            tools = bookAgentTools,
             repository = repository
         )
     }

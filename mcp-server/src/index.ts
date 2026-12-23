@@ -10,7 +10,7 @@ import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
 import { AppUpdateManager } from "./appUpdate.js";
 import { createAudiobookMcpServer } from "./mcpTools.js";
-import { pushBookText } from "./downloader.js";
+import { fetchWebPageSafe, importBookFromUrl, pushBookText } from "./downloader.js";
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
 import { AudioJobManager } from "./audioJobs.js";
 import { ColabHeadlessDispatcher, normalizeEnginePreference } from "./colabDispatcher.js";
@@ -908,6 +908,183 @@ app.get("/api/audio/colab-status", deviceAuthMiddleware, async (_req: Request, r
 app.post("/api/audio/colab-stop", deviceAuthMiddleware, async (_req: Request, res: Response) => {
   const result = await colabDispatcher.forceStopAll();
   res.json(result);
+});
+
+// ==================== Built-in App Agent Restricted Server APIs (Download & Book Directory Only) ====================
+// Strictly sandboxed: NO arbitrary shell commands. Only SSRF-checked book downloads, webpage fetch,
+// book uploads, and server book directory management for approved mobile devices.
+app.get("/api/agent/books", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const q = String(req.query.q ?? "").trim().toLowerCase();
+    const all = store.getAllBooks();
+    const filtered = q
+      ? all.filter(
+          (b) =>
+            b.title.toLowerCase().includes(q) ||
+            b.author.toLowerCase().includes(q) ||
+            (b.category ?? "").toLowerCase().includes(q) ||
+            (b.aiTags ?? []).some((t) => t.toLowerCase().includes(q))
+        )
+      : all;
+
+    const books = filtered.map((b) => ({
+      id: b.id,
+      title: b.title,
+      author: b.author,
+      category: b.category ?? "",
+      description: (b.description ?? "").slice(0, 160),
+      sourceType: b.sourceType,
+      totalChapters: b.totalChapters,
+      totalWordCount: b.totalWordCount,
+      audioChaptersCount: store.listChapterAudioForBook(b.id).length,
+      cloudBacked: Boolean(b.cloudFilePath),
+      aiTags: b.aiTags ?? [],
+      aiRating: b.aiRating ?? 0,
+      updatedAt: b.updatedAt ?? b.lastReadTime,
+    }));
+
+    const storage = await cloudStorage.getStats(store);
+    res.json({
+      ok: true,
+      totalCount: all.length,
+      matchedCount: books.length,
+      books,
+      storage,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+app.post("/api/agent/download", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const url = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    if (!url) {
+      res.status(400).json({ ok: false, error: "缺少下载链接 url" });
+      return;
+    }
+    const mode = typeof req.body?.mode === "string" ? req.body.mode.trim().toLowerCase() : "book";
+    const headers =
+      req.body?.headers && typeof req.body.headers === "object"
+        ? (req.body.headers as Record<string, string>)
+        : undefined;
+
+    if (mode === "fetch_web") {
+      const page = await fetchWebPageSafe(
+        scanner,
+        url,
+        headers,
+        Number(req.body?.maxTextChars ?? 8000) || 8000,
+        Number(req.body?.maxLinks ?? 60) || 60
+      );
+      res.json({ ok: true, mode: "fetch_web", ...page });
+      return;
+    }
+
+    const result = await importBookFromUrl(
+      store,
+      scanner,
+      {
+        url,
+        title: typeof req.body?.title === "string" ? req.body.title : undefined,
+        author: typeof req.body?.author === "string" ? req.body.author : undefined,
+        description: typeof req.body?.description === "string" ? req.body.description : undefined,
+        category: typeof req.body?.category === "string" ? req.body.category : "AI 下载",
+        coverUrl: typeof req.body?.coverUrl === "string" ? req.body.coverUrl : undefined,
+        headers,
+        aiTags: Array.isArray(req.body?.aiTags) ? req.body.aiTags.map(String) : undefined,
+        aiReviewSummary: typeof req.body?.aiReviewSummary === "string" ? req.body.aiReviewSummary : undefined,
+        aiWarningNotes: typeof req.body?.aiWarningNotes === "string" ? req.body.aiWarningNotes : undefined,
+        aiRating: typeof req.body?.aiRating === "number" ? req.body.aiRating : undefined,
+      },
+      cloudStorage
+    );
+    res.json({
+      ok: true,
+      mode: "book",
+      bookId: result.book.id,
+      title: result.book.title,
+      author: result.book.author,
+      totalChapters: result.book.totalChapters,
+      totalWordCount: result.book.totalWordCount,
+      detectedFormat: result.detectedFormat,
+      fileSize: result.fileSize,
+      cloudUploaded: result.cloudUploaded,
+      revision: store.getRevision(),
+    });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+app.post("/api/agent/upload-book", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const result = await pushBookText(
+      store,
+      scanner,
+      {
+        bookId: typeof req.body?.bookId === "string" ? req.body.bookId : undefined,
+        mode:
+          req.body?.mode === "append" || req.body?.mode === "replace" || req.body?.mode === "create"
+            ? req.body.mode
+            : "replace",
+        title: typeof req.body?.title === "string" ? req.body.title : undefined,
+        author: typeof req.body?.author === "string" ? req.body.author : undefined,
+        description: typeof req.body?.description === "string" ? req.body.description : undefined,
+        category: typeof req.body?.category === "string" ? req.body.category : "手机上传",
+        coverUrl: typeof req.body?.coverUrl === "string" ? req.body.coverUrl : undefined,
+        content: typeof req.body?.content === "string" ? req.body.content : undefined,
+        chapters: Array.isArray(req.body?.chapters) ? req.body.chapters : undefined,
+        aiTags: Array.isArray(req.body?.aiTags) ? req.body.aiTags.map(String) : undefined,
+        aiReviewSummary: typeof req.body?.aiReviewSummary === "string" ? req.body.aiReviewSummary : undefined,
+        aiWarningNotes: typeof req.body?.aiWarningNotes === "string" ? req.body.aiWarningNotes : undefined,
+        aiRating: typeof req.body?.aiRating === "number" ? req.body.aiRating : undefined,
+      },
+      cloudStorage
+    );
+    res.json({
+      ok: true,
+      bookId: result.book.id,
+      title: result.book.title,
+      author: result.book.author,
+      totalChapters: result.book.totalChapters,
+      totalWordCount: result.book.totalWordCount,
+      cloudUploaded: result.cloudUploaded,
+      revision: store.getRevision(),
+    });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+app.patch("/api/agent/books/:id", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const bookId = decodeURIComponent(String(req.params.id));
+  const existing = store.getBook(bookId);
+  if (!existing) {
+    res.status(404).json({ ok: false, error: `未找到书籍: ${bookId}` });
+    return;
+  }
+  const now = Date.now();
+  const updatedRecord: BookRecord = {
+    ...existing,
+    title: typeof req.body?.title === "string" && req.body.title.trim() ? req.body.title.trim() : existing.title,
+    author: typeof req.body?.author === "string" && req.body.author.trim() ? req.body.author.trim() : existing.author,
+    category: typeof req.body?.category === "string" ? req.body.category.trim() : existing.category,
+    description: typeof req.body?.description === "string" ? req.body.description.trim() : existing.description,
+    aiTags: Array.isArray(req.body?.aiTags) ? req.body.aiTags.map(String) : existing.aiTags,
+    aiReviewSummary:
+      typeof req.body?.aiReviewSummary === "string" ? req.body.aiReviewSummary : existing.aiReviewSummary,
+    aiWarningNotes:
+      typeof req.body?.aiWarningNotes === "string" ? req.body.aiWarningNotes : existing.aiWarningNotes,
+    aiRating: typeof req.body?.aiRating === "number" ? req.body.aiRating : existing.aiRating,
+    aiUpdatedAt:
+      req.body?.aiTags || req.body?.aiReviewSummary || req.body?.aiWarningNotes || req.body?.aiRating !== undefined
+        ? now
+        : existing.aiUpdatedAt,
+    updatedAt: now,
+  };
+  const saved = store.upsertBook(updatedRecord, { forceOverwriteMeta: true, emitReason: "book_updated" });
+  res.json({ ok: Boolean(saved), book: saved, revision: store.getRevision() });
 });
 
 adminApp.post("/audio/jobs", async (req: Request, res: Response) => {
