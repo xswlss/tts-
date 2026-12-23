@@ -4,6 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -627,6 +629,11 @@ private fun BookshelfGridItem(
     onOpenDetail: () -> Unit
 ) {
     val hasAi = book.aiReviewSummary.isNotBlank() || book.aiTagsJson.length > 4
+    val overlayBadgeAlpha by animateFloatAsState(
+        targetValue = if (isHiddenForTransition) 0f else 1f,
+        animationSpec = tween(durationMillis = if (isHiddenForTransition) 90 else 180),
+        label = "shelf_overlay_badge_alpha"
+    )
 
     Column(
         modifier = Modifier
@@ -641,10 +648,6 @@ private fun BookshelfGridItem(
                 .onGloballyPositioned { coords ->
                     onCoverBoundsChanged(coords.boundsInRoot())
                 }
-                .graphicsLayer {
-                    // Keep exact layout footprint while opened/animating so the grid never reflows
-                    alpha = if (isHiddenForTransition) 0f else 1f
-                }
         ) {
             BookCoverCard(
                 title = book.title,
@@ -655,6 +658,10 @@ private fun BookshelfGridItem(
                 sourceBadge = sourceBadgeLabel(book.sourceType),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .graphicsLayer {
+                        // Keep exact layout footprint while opened/animating so the grid never reflows
+                        alpha = if (isHiddenForTransition) 0f else 1f
+                    }
                     .then(
                         if (isSelected) Modifier.border(2.5.dp, TomatoRed, RoundedCornerShape(8.dp))
                         else Modifier
@@ -669,6 +676,7 @@ private fun BookshelfGridItem(
                         .align(Alignment.TopStart)
                         .padding(6.dp)
                         .size(22.dp)
+                        .graphicsLayer { alpha = overlayBadgeAlpha }
                         .background(Color.Black.copy(alpha = 0.35f), CircleShape)
                 )
             } else if (hasAi) {
@@ -678,6 +686,7 @@ private fun BookshelfGridItem(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(4.dp)
+                        .graphicsLayer { alpha = overlayBadgeAlpha }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
@@ -699,7 +708,8 @@ private fun BookshelfGridItem(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .minimumInteractiveComponentSize()
-                        .clickable(onClick = onQuickListen)
+                        .graphicsLayer { alpha = overlayBadgeAlpha }
+                        .clickable(enabled = !isHiddenForTransition, onClick = onQuickListen)
                         .testTag("grid_quick_listen_${book.id}"),
                     contentAlignment = Alignment.BottomEnd
                 ) {
