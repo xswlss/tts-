@@ -104,7 +104,10 @@ import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
 import com.example.ui.components.AnimatedAudioWave
 import com.example.ui.components.BookCoverCard
+import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.rememberCoverAdaptiveTheme
+import com.example.ui.components.rememberSecondaryEntranceDriver
+import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.TomatoRed
 import java.util.Locale
 
@@ -117,6 +120,7 @@ fun AudioPlayerScreen(
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val adaptiveTheme = rememberCoverAdaptiveTheme(state.coverUrl, state.coverColorSeed)
+    val entrance = rememberSecondaryEntranceDriver()
 
     var showFollowAlongLyrics by remember { mutableStateOf(false) }
     var showVoiceSheet by remember { mutableStateOf(false) }
@@ -157,7 +161,9 @@ fun AudioPlayerScreen(
         ) {
             IconButton(
                 onClick = onCollapse,
-                modifier = Modifier.testTag("player_collapse_button")
+                modifier = Modifier
+                    .menuButtonMotion(entrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                    .testTag("player_collapse_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.KeyboardArrowDown,
@@ -185,13 +191,15 @@ fun AudioPlayerScreen(
                             text = "封面",
                             selected = !showFollowAlongLyrics,
                             onClick = { showFollowAlongLyrics = false },
-                            testTag = "player_mode_cover"
+                            testTag = "player_mode_cover",
+                            modifier = Modifier.menuButtonMotion(entrance, index = 1, slideOffsetDp = 8.dp)
                         )
                         PlayerModeChip(
                             text = "跟读",
                             selected = showFollowAlongLyrics,
                             onClick = { showFollowAlongLyrics = true },
-                            testTag = "player_mode_lyrics"
+                            testTag = "player_mode_lyrics",
+                            modifier = Modifier.menuButtonMotion(entrance, index = 2, slideOffsetDp = 8.dp)
                         )
                     }
                 }
@@ -202,7 +210,9 @@ fun AudioPlayerScreen(
                     controller.stopAndDismiss()
                     onCollapse()
                 },
-                modifier = Modifier.testTag("player_stop_dismiss_button")
+                modifier = Modifier
+                    .menuButtonMotion(entrance, index = 3, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                    .testTag("player_stop_dismiss_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.Close,
@@ -218,6 +228,7 @@ fun AudioPlayerScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .staggeredMenuEntrance(entrance, index = 2, slideOffsetDp = 16.dp, scaleFrom = 0.95f)
         ) {
             AnimatedContent(
                 targetState = showFollowAlongLyrics,
@@ -350,7 +361,9 @@ fun AudioPlayerScreen(
         ) {
             IconButton(
                 onClick = { controller.previousChapter() },
-                modifier = Modifier.testTag("player_prev_chapter")
+                modifier = Modifier
+                    .menuButtonMotion(entrance, index = 4, slideOffsetDp = 10.dp, pressedScale = 0.88f)
+                    .testTag("player_prev_chapter")
             ) {
                 Icon(
                     imageVector = Icons.Filled.SkipPrevious,
@@ -365,7 +378,9 @@ fun AudioPlayerScreen(
                     if (isChapterAudio) controller.stepAudioSeconds(-15)
                     else controller.stepParagraph(-1)
                 },
-                modifier = Modifier.testTag("player_prev_para")
+                modifier = Modifier
+                    .menuButtonMotion(entrance, index = 5, slideOffsetDp = 10.dp, pressedScale = 0.88f)
+                    .testTag("player_prev_para")
             ) {
                 Icon(
                     imageVector = Icons.Filled.Replay10,
@@ -383,6 +398,13 @@ fun AudioPlayerScreen(
                 shadowElevation = 10.dp,
                 modifier = Modifier
                     .size(68.dp)
+                    .menuButtonMotion(
+                        progressProvider = entrance,
+                        index = 6,
+                        slideOffsetDp = 12.dp,
+                        scaleFrom = 0.82f,
+                        pressedScale = 0.90f
+                    )
                     .testTag("player_play_pause_button")
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -408,7 +430,9 @@ fun AudioPlayerScreen(
                     if (isChapterAudio) controller.stepAudioSeconds(15)
                     else controller.stepParagraph(1)
                 },
-                modifier = Modifier.testTag("player_next_para")
+                modifier = Modifier
+                    .menuButtonMotion(entrance, index = 7, slideOffsetDp = 10.dp, pressedScale = 0.88f)
+                    .testTag("player_next_para")
             ) {
                 Icon(
                     imageVector = Icons.Filled.Forward10,
@@ -420,7 +444,9 @@ fun AudioPlayerScreen(
 
             IconButton(
                 onClick = { controller.nextChapter() },
-                modifier = Modifier.testTag("player_next_chapter")
+                modifier = Modifier
+                    .menuButtonMotion(entrance, index = 8, slideOffsetDp = 10.dp, pressedScale = 0.88f)
+                    .testTag("player_next_chapter")
             ) {
                 Icon(
                     imageVector = Icons.Filled.SkipNext,
@@ -447,7 +473,8 @@ fun AudioPlayerScreen(
                 highlighted = false,
                 accentColor = adaptiveTheme.accentColor,
                 onClick = { showChapterSheet = true },
-                testTag = "player_toc_button"
+                testTag = "player_toc_button",
+                modifier = Modifier.menuButtonMotion(entrance, index = 7, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
             TomatoUtilityButton(
                 icon = Icons.Filled.Speed,
@@ -455,7 +482,8 @@ fun AudioPlayerScreen(
                 highlighted = state.speechRate != 1.0f,
                 accentColor = adaptiveTheme.accentColor,
                 onClick = { showSpeedSheet = true },
-                testTag = "player_speed_button"
+                testTag = "player_speed_button",
+                modifier = Modifier.menuButtonMotion(entrance, index = 8, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
             TomatoUtilityButton(
                 icon = Icons.Filled.RecordVoiceOver,
@@ -463,7 +491,8 @@ fun AudioPlayerScreen(
                 highlighted = false,
                 accentColor = adaptiveTheme.accentColor,
                 onClick = { showVoiceSheet = true },
-                testTag = "player_voice_button"
+                testTag = "player_voice_button",
+                modifier = Modifier.menuButtonMotion(entrance, index = 9, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
             val timerLabel = when {
                 state.sleepTimerMode == SleepTimerMode.END_OF_CHAPTER -> "播完本章"
@@ -480,7 +509,8 @@ fun AudioPlayerScreen(
                 highlighted = state.sleepTimerMode != SleepTimerMode.OFF,
                 accentColor = adaptiveTheme.accentColor,
                 onClick = { showTimerSheet = true },
-                testTag = "player_timer_button"
+                testTag = "player_timer_button",
+                modifier = Modifier.menuButtonMotion(entrance, index = 10, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
             TomatoUtilityButton(
                 icon = Icons.AutoMirrored.Filled.MenuBook,
@@ -492,7 +522,8 @@ fun AudioPlayerScreen(
                         onViewOriginalText(state.bookId, state.chapterIndex, state.currentParagraphIndex)
                     }
                 },
-                testTag = "player_view_original_button"
+                testTag = "player_view_original_button",
+                modifier = Modifier.menuButtonMotion(entrance, index = 11, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
         }
     }
@@ -569,10 +600,11 @@ private fun PlayerModeChip(
     text: String,
     selected: Boolean,
     onClick: () -> Unit,
-    testTag: String
+    testTag: String,
+    modifier: Modifier = Modifier
 ) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(15.dp))
             .background(if (selected) Color.White.copy(alpha = 0.24f) else Color.Transparent)
@@ -919,11 +951,12 @@ private fun TomatoUtilityButton(
     highlighted: Boolean,
     accentColor: Color,
     onClick: () -> Unit,
-    testTag: String
+    testTag: String,
+    modifier: Modifier = Modifier
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
+        modifier = modifier
             .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)

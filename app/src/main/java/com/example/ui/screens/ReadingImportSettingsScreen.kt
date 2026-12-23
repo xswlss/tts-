@@ -43,6 +43,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.AppPreferences
+import com.example.ui.components.menuButtonMotion
+import com.example.ui.components.rememberSecondaryEntranceDriver
+import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
 
@@ -53,6 +56,7 @@ fun ReadingImportSettingsScreen(
     onBack: () -> Unit
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
+    val entrance = rememberSecondaryEntranceDriver()
 
     var txtRegex by remember(prefs.txtChapterRegex) { mutableStateOf(prefs.txtChapterRegex) }
     var preCacheCount by remember(prefs.preCacheChapterCount) { mutableIntStateOf(prefs.preCacheChapterCount) }
@@ -64,7 +68,9 @@ fun ReadingImportSettingsScreen(
                 navigationIcon = {
                     IconButton(
                         onClick = onBack,
-                        modifier = Modifier.testTag("import_settings_back_button")
+                        modifier = Modifier
+                            .menuButtonMotion(entrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                            .testTag("import_settings_back_button")
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
@@ -89,7 +95,9 @@ fun ReadingImportSettingsScreen(
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 1)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -146,6 +154,7 @@ fun ReadingImportSettingsScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
+                                    .menuButtonMotion(entrance, index = 2)
                             ) {
                                 Text("恢复默认")
                             }
@@ -158,6 +167,7 @@ fun ReadingImportSettingsScreen(
                                 modifier = Modifier
                                     .weight(1.2f)
                                     .height(48.dp)
+                                    .menuButtonMotion(entrance, index = 3)
                                     .testTag("save_import_settings_button")
                             ) {
                                 Text("保存设置")

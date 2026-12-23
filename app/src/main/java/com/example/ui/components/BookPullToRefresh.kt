@@ -20,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -354,35 +355,40 @@ fun PushDownRefreshLayout(
         }
     }
 
-    val currentOffsetPx = state.offsetAnimatable.value
-    val pullProgress = (currentOffsetPx / triggerThresholdPx).coerceIn(0f, 1f)
-    val settlingVisibility = if (state.isSettling && hoverHeightPx > 1f) {
-        (currentOffsetPx / hoverHeightPx).coerceIn(0f, 1f)
-    } else {
-        1f
+    // Coarse visibility gate: changes ONLY on pull start / settle end (ZERO per-frame recompositions!)
+    val showRefreshSlot by remember(state) {
+        derivedStateOf { state.offsetAnimatable.value > 0.5f || state.isRefreshing }
     }
+    val indicatorHeightPx = with(density) { PullRefreshConfig.INDICATOR_HEIGHT.toPx() }
+    val offsetProvider: () -> Float = remember(state) { { state.offsetAnimatable.value } }
+    val settlingProvider: () -> Boolean = remember(state) { { state.isSettling } }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .nestedScroll(nestedScrollConnection)
-            .then(if (currentOffsetPx > 0.5f) Modifier.clipToBounds() else Modifier)
+            .then(if (showRefreshSlot) Modifier.clipToBounds() else Modifier)
             .testTag("push_down_refresh_layout")
     ) {
-        // Revealed background slot centered between the fixed top bar and the pushed-down bookshelf
-        if (currentOffsetPx > 0.5f || state.isRefreshing) {
-            val slotHeightDp = with(density) { currentOffsetPx.coerceAtLeast(0f).toDp() }
+        // Revealed background slot centered dynamically in Draw phase (zero per-frame height relayouts!)
+        if (showRefreshSlot) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(slotHeightDp)
+                    .height(PullRefreshConfig.MAX_PULL_OFFSET)
                     .align(Alignment.TopCenter),
-                contentAlignment = Alignment.Center
+                contentAlignment = Alignment.TopCenter
             ) {
                 BookFlipRefreshIndicator(
-                    pullProgress = pullProgress,
+                    offsetProvider = offsetProvider,
+                    triggerThresholdPx = triggerThresholdPx,
+                    hoverHeightPx = hoverHeightPx,
                     isRefreshing = state.isRefreshing,
-                    settlingVisibility = settlingVisibility
+                    isSettlingProvider = settlingProvider,
+                    modifier = Modifier.graphicsLayer {
+                        val curOffset = state.offsetAnimatable.value.coerceAtLeast(0f)
+                        translationY = (curOffset - indicatorHeightPx) * 0.5f
+                    }
                 )
             }
         }
@@ -403,26 +409,23 @@ fun PushDownRefreshLayout(
 /**
  * Plan A+: Minimalist Flip-Book with Peeking Cat Ears Refresh Indicator (Pure Compose Canvas).
  *
- * - Footprint: 38.dp x 36.dp (centered inside the 60.dp refresh hover slot with headroom for ear twitch).
- * - Upper ~38% renders a pair of minimalist curved cat ears + inner ear triangles peeking from behind the book.
- * - Lower ~62% renders the open book & 2D perspective-arched flipping page, preceded by a solid
- *   [maskColor] fill over the book pages so the ears cleanly tuck behind the book with zero bleed-through.
- * - Stage 1 (Pulling): ears peek up smoothly (0.15..1.0) with alpha 0->1 and scale 0.7->1 as book unfurls.
- * - Stage 2 (Threshold crossed): single 280ms right-ear alert twitch (0° -> +16° -> -6° -> 0°).
- * - Stage 3 (Refreshing): subtle ±1.2dp breathing bob, ±3° sway, and periodic right-ear micro-twitch (~2.7s).
+ * All per-frame pull progress, settling alpha, flip progress, and ear twitch angles are read
+ * exclusively inside Draw-phase lambdas (`graphicsLayer` / `Canvas`) for zero-recomposition 120fps motion.
  */
 @Composable
 fun BookFlipRefreshIndicator(
-    pullProgress: Float,
+    offsetProvider: () -> Float,
+    triggerThresholdPx: Float,
+    hoverHeightPx: Float,
     isRefreshing: Boolean,
+    isSettlingProvider: () -> Boolean,
     modifier: Modifier = Modifier,
-    settlingVisibility: Float = 1f,
     color: Color = MaterialTheme.colorScheme.primary,
     maskColor: Color = MaterialTheme.colorScheme.background
 ) {
-    val flipProgress: Float = if (isRefreshing) {
+    val flipProgressState = if (isRefreshing) {
         val infiniteTransition = rememberInfiniteTransition(label = "book_flip_refresh")
-        val animated by infiniteTransition.animateFloat(
+        infiniteTransition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -434,13 +437,14 @@ fun BookFlipRefreshIndicator(
             ),
             label = "book_flip_progress"
         )
-        animated
     } else {
-        0f
+        null
     }
 
-    // Stage 2: Alert right-ear twitch the moment pull crosses threshold (synced with haptic)
-    val isReady = pullProgress >= 1f && !isRefreshing
+    // Stage 2: Alert right-ear twitch the moment pull crosses threshold (derivedStateOf avoids per-pixel recomposition)
+    val isReady by remember(isRefreshing, triggerThresholdPx) {
+        derivedStateOf { !isRefreshing && offsetProvider() >= triggerThresholdPx }
+    }
     val rightEarTwitchDeg = remember { Animatable(0f) }
 
     LaunchedEffect(isReady) {
@@ -465,31 +469,14 @@ fun BookFlipRefreshIndicator(
         }
     }
 
-    val clampedPull = pullProgress.coerceIn(0f, 1f)
-    val clampedSettle = settlingVisibility.coerceIn(0f, 1f)
-
-    val overallAlpha = if (isRefreshing) {
-        clampedSettle
-    } else {
-        ((clampedPull - 0.15f) / 0.60f).coerceIn(0f, 1f)
+    val density = LocalDensity.current
+    val strokePx = with(density) { PullRefreshConfig.INDICATOR_STROKE_WIDTH.toPx() }
+    val innerEarStrokePx = with(density) { PullRefreshConfig.INNER_EAR_STROKE_WIDTH.toPx() }
+    val strokeStyle = remember(strokePx) {
+        Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
     }
-
-    val overallScale = if (isRefreshing) {
-        lerp(0.65f, 1f, clampedSettle)
-    } else {
-        lerp(0.65f, 1f, clampedPull)
-    }
-
-    val spreadFactor = if (isRefreshing) {
-        1f
-    } else {
-        lerp(0.28f, 1f, clampedPull)
-    }
-
-    val earPeek = if (isRefreshing) {
-        1f
-    } else {
-        ((clampedPull - 0.15f) / 0.85f).coerceIn(0f, 1f)
+    val innerEarStrokeStyle = remember(innerEarStrokePx) {
+        Stroke(width = innerEarStrokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
     }
 
     val leftEarOuterPath = remember { Path() }
@@ -509,26 +496,46 @@ fun BookFlipRefreshIndicator(
                 height = PullRefreshConfig.INDICATOR_HEIGHT
             )
             .graphicsLayer {
+                val curOffset = offsetProvider()
+                val clampedPull = (curOffset / triggerThresholdPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                val clampedSettle = if (isSettlingProvider() && hoverHeightPx > 1f) {
+                    (curOffset / hoverHeightPx).coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
+                val overallAlpha = if (isRefreshing) {
+                    clampedSettle
+                } else {
+                    ((clampedPull - 0.15f) / 0.60f).coerceIn(0f, 1f)
+                }
+                val overallScale = if (isRefreshing) {
+                    lerp(0.65f, 1f, clampedSettle)
+                } else {
+                    lerp(0.65f, 1f, clampedPull)
+                }
                 alpha = overallAlpha
                 scaleX = overallScale
                 scaleY = overallScale
             }
             .testTag("book_flip_refresh_indicator")
     ) {
+        val curOffset = offsetProvider()
+        val clampedPull = (curOffset / triggerThresholdPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val clampedSettle = if (isSettlingProvider() && hoverHeightPx > 1f) {
+            (curOffset / hoverHeightPx).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        val overallAlpha = if (isRefreshing) {
+            clampedSettle
+        } else {
+            ((clampedPull - 0.15f) / 0.60f).coerceIn(0f, 1f)
+        }
         if (overallAlpha <= 0.005f) return@Canvas
 
-        val strokePx = PullRefreshConfig.INDICATOR_STROKE_WIDTH.toPx()
-        val innerEarStrokePx = PullRefreshConfig.INNER_EAR_STROKE_WIDTH.toPx()
-        val strokeStyle = Stroke(
-            width = strokePx,
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round
-        )
-        val innerEarStrokeStyle = Stroke(
-            width = innerEarStrokePx,
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round
-        )
+        val spreadFactor = if (isRefreshing) 1f else lerp(0.28f, 1f, clampedPull)
+        val earPeek = if (isRefreshing) 1f else ((clampedPull - 0.15f) / 0.85f).coerceIn(0f, 1f)
+        val flipProgress = flipProgressState?.value ?: 0f
 
         val w = size.width
         val h = size.height

@@ -68,6 +68,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.network.AudioSynthJobDto
 import com.example.data.network.ColabUsageStatusDto
+import com.example.ui.components.menuButtonMotion
+import com.example.ui.components.pressScaleFeedback
+import com.example.ui.components.rememberSecondaryEntranceDriver
+import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.MewcpBellGold
 import com.example.ui.theme.MewcpCatEarBlush
@@ -92,6 +96,7 @@ fun AudioSynthStudioScreen(
     val isLoading by viewModel.isLoadingAudioJobs.collectAsStateWithLifecycle()
     val isCreating by viewModel.isCreatingAudioJob.collectAsStateWithLifecycle()
     val isStopping by viewModel.isStoppingColab.collectAsStateWithLifecycle()
+    val entrance = rememberSecondaryEntranceDriver()
 
     var selectedBookId by remember { mutableStateOf("") }
     var batchSize by remember { mutableStateOf(5) }
@@ -153,7 +158,10 @@ fun AudioSynthStudioScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.menuButtonMotion(entrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                    ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
@@ -161,7 +169,14 @@ fun AudioSynthStudioScreen(
                     if (isApproved) {
                         IconButton(
                             onClick = { viewModel.refreshAudioJobs(refreshFromDrive = false) },
-                            enabled = !isLoading
+                            enabled = !isLoading,
+                            modifier = Modifier.menuButtonMotion(
+                                progressProvider = entrance,
+                                index = 1,
+                                enabled = !isLoading,
+                                slideOffsetDp = 8.dp,
+                                pressedScale = 0.88f
+                            )
                         ) {
                             if (isLoading) {
                                 CircularProgressIndicator(
@@ -232,6 +247,7 @@ fun AudioSynthStudioScreen(
                     hasActiveJob = hasActiveJob,
                     nowMs = nowMs,
                     isStopping = isStopping,
+                    entrance = entrance,
                     onEmergencyStop = { viewModel.stopColabNow() }
                 )
             }
@@ -242,7 +258,9 @@ fun AudioSynthStudioScreen(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 3)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -279,7 +297,7 @@ fun AudioSynthStudioScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                books.filterNot { it.id.startsWith("builtin_") }.take(8).forEach { book ->
+                                books.filterNot { it.id.startsWith("builtin_") }.take(8).forEachIndexed { idx, book ->
                                     FilterChip(
                                         selected = book.id == selectedBookId,
                                         onClick = { selectedBookId = book.id },
@@ -293,7 +311,8 @@ fun AudioSynthStudioScreen(
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = MewcpWarmWood.copy(alpha = 0.16f),
                                             selectedLabelColor = MewcpWarmWood
-                                        )
+                                        ),
+                                        modifier = Modifier.menuButtonMotion(entrance, index = 4 + idx, slideOffsetDp = 8.dp)
                                     )
                                 }
                             }
@@ -307,7 +326,7 @@ fun AudioSynthStudioScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                listOf(1, 3, 5, 10, 20, 50).forEach { count ->
+                                listOf(1, 3, 5, 10, 20, 50).forEachIndexed { idx, count ->
                                     FilterChip(
                                         selected = batchSize == count,
                                         onClick = { batchSize = count },
@@ -315,7 +334,8 @@ fun AudioSynthStudioScreen(
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = MewcpWarmWood.copy(alpha = 0.16f),
                                             selectedLabelColor = MewcpWarmWood
-                                        )
+                                        ),
+                                        modifier = Modifier.menuButtonMotion(entrance, index = 5 + idx, slideOffsetDp = 8.dp)
                                     )
                                 }
                             }
@@ -335,7 +355,7 @@ fun AudioSynthStudioScreen(
                                     "t4_2x" to "T4 双进程",
                                     "t4_vllm" to "T4 vLLM",
                                     "l4_4x" to "L4 四进程"
-                                ).forEach { (key, label) ->
+                                ).forEachIndexed { idx, (key, label) ->
                                     FilterChip(
                                         selected = enginePreference == key,
                                         onClick = { enginePreference = key },
@@ -343,7 +363,8 @@ fun AudioSynthStudioScreen(
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = MewcpMidnightBlue.copy(alpha = 0.14f),
                                             selectedLabelColor = MewcpMidnightBlue
-                                        )
+                                        ),
+                                        modifier = Modifier.menuButtonMotion(entrance, index = 6 + idx, slideOffsetDp = 8.dp)
                                     )
                                 }
                             }
@@ -387,6 +408,11 @@ fun AudioSynthStudioScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
+                                    .menuButtonMotion(
+                                        progressProvider = entrance,
+                                        index = 8,
+                                        enabled = selectedBook != null && !isCreating
+                                    )
                             ) {
                                 if (isCreating) {
                                     CircularProgressIndicator(
@@ -463,6 +489,7 @@ private fun DashboardTelemetryHeroCard(
     hasActiveJob: Boolean,
     nowMs: Long,
     isStopping: Boolean,
+    entrance: () -> Float,
     onEmergencyStop: () -> Unit
 ) {
     val balance = status?.balanceUnits
@@ -488,6 +515,7 @@ private fun DashboardTelemetryHeroCard(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .staggeredMenuEntrance(entrance, index = 2)
             .clip(RoundedCornerShape(18.dp))
             .background(
                 Brush.linearGradient(
@@ -705,6 +733,11 @@ private fun DashboardTelemetryHeroCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(44.dp)
+                    .menuButtonMotion(
+                        progressProvider = entrance,
+                        index = 3,
+                        enabled = canEmergencyStop && !isStopping
+                    )
             ) {
                 Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
@@ -832,7 +865,8 @@ private fun StudioJobCard(
                     Spacer(Modifier.width(8.dp))
                     OutlinedButton(
                         onClick = onStopJob,
-                        enabled = !isStopping
+                        enabled = !isStopping,
+                        modifier = Modifier.pressScaleFeedback(enabled = !isStopping, pressedScale = 0.93f)
                     ) {
                         Text("断开", color = DangerRed)
                     }

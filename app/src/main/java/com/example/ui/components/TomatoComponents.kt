@@ -1,11 +1,12 @@
 package com.example.ui.components
 
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -62,6 +63,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -82,7 +86,9 @@ import com.example.ui.theme.TomatoRed
 import com.example.ui.theme.WarmGold
 import java.io.File
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
 
 fun formatWordCount(words: Long): String {
     return when {
@@ -264,36 +270,47 @@ fun AnimatedAudioWave(
     modifier: Modifier = Modifier,
     barColor: Color = TomatoRed
 ) {
-    val infinite = rememberInfiniteTransition(label = "audio_wave")
-    val heights = listOf(0, 120, 240, 80).mapIndexed { index, delayMs ->
+    // Single phase ticker only while actively playing (0 CPU / 0 recompositions when paused)
+    val phaseState = if (isPlaying) {
+        val infinite = rememberInfiniteTransition(label = "audio_wave")
         infinite.animateFloat(
-            initialValue = 0.25f,
-            targetValue = 1f,
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(
-                    durationMillis = 480 + index * 70,
-                    delayMillis = delayMs,
-                    easing = FastOutSlowInEasing
-                ),
-                repeatMode = RepeatMode.Reverse
+                animation = tween(durationMillis = 1050, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
             ),
-            label = "bar_$index"
+            label = "wave_phase"
         )
+    } else {
+        null
     }
 
-    Row(
-        modifier = modifier.height(16.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
-        verticalAlignment = Alignment.Bottom
+    Canvas(
+        modifier = modifier
+            .width(20.dp)
+            .height(16.dp)
     ) {
-        heights.forEachIndexed { i, anim ->
-            val fraction = if (isPlaying) anim.value else (0.3f + (i % 2) * 0.2f)
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .fillMaxHeight(fraction)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(barColor)
+        val count = 4
+        val gapPx = 2.5.dp.toPx()
+        val barW = ((size.width - gapPx * (count - 1)) / count).coerceAtLeast(1.5.dp.toPx())
+        val radius = CornerRadius(barW * 0.5f, barW * 0.5f)
+        val phase = phaseState?.value ?: 0f
+
+        for (i in 0 until count) {
+            val fraction = if (phaseState != null) {
+                val wave = sin(phase + i * 1.15f + if (i == 2) 0.5f else 0f)
+                0.28f + 0.70f * ((wave + 1f) * 0.5f)
+            } else {
+                0.30f + (i % 2) * 0.22f
+            }
+            val barH = (size.height * fraction).coerceAtLeast(barW)
+            val x = i * (barW + gapPx)
+            drawRoundRect(
+                color = barColor,
+                topLeft = Offset(x, size.height - barH),
+                size = Size(barW, barH),
+                cornerRadius = radius
             )
         }
     }

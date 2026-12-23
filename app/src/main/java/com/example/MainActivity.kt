@@ -9,6 +9,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -66,6 +73,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.data.local.BookEntity
+import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.BookTransitionOverlay
 import com.example.ui.components.ExpandableReadingAnalyticsOverlay
 import com.example.ui.components.FloatingAudioOrbOverlay
@@ -82,6 +90,7 @@ import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.ReaderViewModel
+import kotlin.math.roundToInt
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_PLAYER = "player"
@@ -233,7 +242,31 @@ private fun AiFreeAudioBookRoot(
     NavHost(
         navController = navController,
         startDestination = ROUTE_HOME,
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize(),
+        enterTransition = {
+            slideInHorizontally(
+                animationSpec = tween(AppMotionSpec.NAV_ENTER_MS, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                initialOffsetX = { (it * 0.22f).roundToInt() }
+            ) + fadeIn(tween(220, easing = AppMotionSpec.EMPHASIZED_DECEL))
+        },
+        exitTransition = {
+            slideOutHorizontally(
+                animationSpec = tween(AppMotionSpec.NAV_EXIT_MS, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                targetOffsetX = { -(it * 0.10f).roundToInt() }
+            ) + fadeOut(tween(180))
+        },
+        popEnterTransition = {
+            slideInHorizontally(
+                animationSpec = tween(AppMotionSpec.NAV_EXIT_MS + 30, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                initialOffsetX = { -(it * 0.10f).roundToInt() }
+            ) + fadeIn(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL))
+        },
+        popExitTransition = {
+            slideOutHorizontally(
+                animationSpec = tween(AppMotionSpec.NAV_EXIT_MS, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                targetOffsetX = { (it * 0.24f).roundToInt() }
+            ) + fadeOut(tween(180))
+        }
     ) {
         composable(ROUTE_HOME) {
             Box(
@@ -375,7 +408,21 @@ private fun AiFreeAudioBookRoot(
             }
         }
 
-        composable(ROUTE_PLAYER) {
+        composable(
+            route = ROUTE_PLAYER,
+            enterTransition = {
+                slideInVertically(
+                    animationSpec = tween(AppMotionSpec.NAV_ENTER_MS + 20, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                    initialOffsetY = { (it * 0.18f).roundToInt() }
+                ) + fadeIn(tween(220, easing = AppMotionSpec.EMPHASIZED_DECEL))
+            },
+            popExitTransition = {
+                slideOutVertically(
+                    animationSpec = tween(AppMotionSpec.NAV_EXIT_MS, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                    targetOffsetY = { (it * 0.20f).roundToInt() }
+                ) + fadeOut(tween(180))
+            }
+        ) {
             AudioPlayerScreen(
                 controller = mainViewModel.playbackController,
                 onCollapse = { navController.popBackStack() },

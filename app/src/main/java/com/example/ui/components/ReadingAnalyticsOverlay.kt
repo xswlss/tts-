@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -58,8 +57,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -67,12 +66,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
@@ -87,7 +88,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 private val ReadingSeriesColor = TomatoRed
 private val ListeningSeriesColor = Color(0xFF0EA5A4)
@@ -147,8 +147,8 @@ fun ExpandableReadingAnalyticsOverlay(
         onDismiss()
     }
 
-    val p = progress.value.coerceIn(0f, 1f)
     val density = LocalDensity.current
+    val densityVal = density.density
 
     BoxWithConstraints(
         modifier = Modifier
@@ -164,62 +164,78 @@ fun ExpandableReadingAnalyticsOverlay(
             right = fullWidthPx - with(density) { 16.dp.toPx() },
             bottom = with(density) { 230.dp.toPx() }
         )
+        val startW = startRect.width.coerceAtLeast(120f)
+        val startH = startRect.height.coerceAtLeast(120f)
 
-        val currentLeft = lerp(startRect.left, 0f, p)
-        val currentTop = lerp(startRect.top, 0f, p)
-        val currentWidthPx = lerp(startRect.width.coerceAtLeast(120f), fullWidthPx, p)
-        val currentHeightPx = lerp(startRect.height.coerceAtLeast(120f), fullHeightPx, p)
-        val currentCornerDp = lerp(18f, 0f, p).dp
-
-        // 1. Translucent expanding scrim/mask wrapping the main screen
+        // 1. Translucent expanding scrim/mask (100% Draw phase — zero recomposition)
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.62f * p))
+                .drawBehind {
+                    val p = progress.value.coerceIn(0f, 1f)
+                    if (p > 0.002f) {
+                        drawRect(color = Color.Black, alpha = 0.62f * p)
+                    }
+                }
                 .clickable(enabled = visible, onClick = onDismiss)
         )
 
-        // 2. Morphing card surface expanding from the hero card to full screen
-        Surface(
-            shape = RoundedCornerShape(currentCornerDp),
-            color = MaterialTheme.colorScheme.background,
-            shadowElevation = (16f * p).dp,
+        // 2. Morphing card surface: laid out ONCE at fullscreen and FLIP-transformed purely in GPU Draw phase!
+        // Eliminates 100% of per-frame recomposition & LazyColumn/Canvas re-layout during expand/collapse.
+        Box(
             modifier = Modifier
-                .offset { IntOffset(currentLeft.roundToInt(), currentTop.roundToInt()) }
-                .size(
-                    width = with(density) { currentWidthPx.toDp() },
-                    height = with(density) { currentHeightPx.toDp() }
-                )
-        ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                // Warm gradient veil during initial morph so expansion originates seamlessly from orange card
-                if (p < 0.85f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .alpha((1f - (p / 0.85f)).coerceIn(0f, 1f))
-                            .background(TomatoGradientBrush)
-                    )
-                }
-
-                // Expanded full analytics content fading in smoothly as card wraps screen
-                val contentAlpha = ((p - 0.25f) / 0.75f).coerceIn(0f, 1f)
-                if (contentAlpha > 0.01f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .alpha(contentAlpha)
-                    ) {
-                        ReadingAnalyticsDashboardContent(
-                            books = books,
-                            allSessions = allSessions,
-                            totalStats = totalStats,
-                            initialBookId = initialBookId,
-                            onClose = onDismiss
-                        )
+                .fillMaxSize()
+                .graphicsLayer {
+                    val p = progress.value.coerceIn(0f, 1f)
+                    val curW = lerp(startW, fullWidthPx, p)
+                    val curH = lerp(startH, fullHeightPx, p)
+                    val sx = (curW / fullWidthPx).coerceAtLeast(0.05f)
+                    val sy = (curH / fullHeightPx).coerceAtLeast(0.05f)
+                    transformOrigin = TransformOrigin(0f, 0f)
+                    scaleX = sx
+                    scaleY = sy
+                    translationX = lerp(startRect.left, 0f, p)
+                    translationY = lerp(startRect.top, 0f, p)
+                    val cornerPx = lerp(18f, 0f, p) * densityVal
+                    if (cornerPx > 0.25f) {
+                        shape = CompensatedRoundedShape(cornerPx / sx, cornerPx / sy)
+                        clip = true
+                    } else {
+                        shape = RectangleShape
+                        clip = false
                     }
+                    shadowElevation = (16f * p * (1f - p * 0.65f)) * densityVal
                 }
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            // Expanded full analytics content fading in purely in Draw phase
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val p = progress.value.coerceIn(0f, 1f)
+                        alpha = ((p - 0.22f) / 0.68f).coerceIn(0f, 1f)
+                    }
+            ) {
+                ReadingAnalyticsDashboardContent(
+                    books = books,
+                    allSessions = allSessions,
+                    totalStats = totalStats,
+                    initialBookId = initialBookId,
+                    onClose = onDismiss
+                )
             }
+
+            // Warm gradient veil fading out cleanly in Draw phase so expansion originates from the hero card
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val p = progress.value.coerceIn(0f, 1f)
+                        alpha = (1f - (p / 0.78f)).coerceIn(0f, 1f)
+                    }
+                    .background(TomatoGradientBrush)
+            )
         }
     }
 }
@@ -327,6 +343,7 @@ private fun ReadingAnalyticsDashboardContent(
 
     // Chart entrance animation whenever user switches book or reading/listening filter
     val chartAnim = remember { Animatable(0f) }
+    val entrance = rememberSecondaryEntranceDriver(durationMs = 480)
     LaunchedEffect(selectedBook?.id, modeFilter, chapterBuckets.size) {
         chartAnim.snapTo(0f)
         chartAnim.animateTo(1f, tween(durationMillis = 560, easing = FastOutSlowInEasing))
@@ -381,7 +398,9 @@ private fun ReadingAnalyticsDashboardContent(
 
                     IconButton(
                         onClick = onClose,
-                        modifier = Modifier.testTag("analytics_close_button")
+                        modifier = Modifier
+                            .menuButtonMotion(entrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                            .testTag("analytics_close_button")
                     ) {
                         Surface(
                             shape = CircleShape,
@@ -410,11 +429,14 @@ private fun ReadingAnalyticsDashboardContent(
                     ) {
                         items(books, key = { it.id }) { book ->
                             val isSelected = book.id == selectedBook?.id
+                            val tabIdx = books.indexOf(book).coerceAtMost(8)
                             Surface(
                                 onClick = { selectedBookId = book.id },
                                 shape = RoundedCornerShape(18.dp),
                                 color = Color.Transparent,
-                                modifier = Modifier.testTag("analytics_book_tab_${book.id}")
+                                modifier = Modifier
+                                    .menuButtonMotion(entrance, index = 1 + tabIdx, slideOffsetDp = 8.dp, pressedScale = 0.94f)
+                                    .testTag("analytics_book_tab_${book.id}")
                             ) {
                                 Box(
                                     modifier = Modifier
@@ -491,7 +513,7 @@ private fun ReadingAnalyticsDashboardContent(
                                     .padding(4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                AnalyticsModeFilter.entries.forEach { mode ->
+                                AnalyticsModeFilter.entries.forEachIndexed { modeIdx, mode ->
                                     val active = modeFilter == mode
                                     val activeBg = when (mode) {
                                         AnalyticsModeFilter.LISTENING -> ListeningSeriesColor
@@ -504,6 +526,7 @@ private fun ReadingAnalyticsDashboardContent(
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(48.dp)
+                                            .menuButtonMotion(entrance, index = 3 + modeIdx, slideOffsetDp = 10.dp, pressedScale = 0.95f)
                                             .testTag("analytics_mode_${mode.name}")
                                     ) {
                                         Row(
@@ -705,7 +728,7 @@ private fun ReadingAnalyticsDashboardContent(
                                 ChapterDurationBarChart(
                                     buckets = chapterBuckets,
                                     avgSeconds = avgChapterSec,
-                                    animFraction = chartAnim.value,
+                                    animFractionProvider = { chartAnim.value },
                                     selectedIndex = selectedBarIndex,
                                     onSelectBar = { idx ->
                                         selectedBarIndex = if (selectedBarIndex == idx) -1 else idx
@@ -805,7 +828,7 @@ private fun ReadingAnalyticsDashboardContent(
 private fun ChapterDurationBarChart(
     buckets: List<ChapterDurationBucket>,
     avgSeconds: Long,
-    animFraction: Float,
+    animFractionProvider: () -> Float,
     selectedIndex: Int,
     onSelectBar: (Int) -> Unit
 ) {
@@ -859,7 +882,8 @@ private fun ChapterDurationBarChart(
                         )
                     }
 
-                    // Bars (stacked Reading + Listening with smooth growth animation)
+                    // Bars (stacked Reading + Listening with smooth growth animation read in DrawScope)
+                    val animFraction = animFractionProvider()
                     buckets.forEachIndexed { idx, bucket ->
                         val x = startX + idx * step
                         val totalFrac = (bucket.totalSeconds.toFloat() / maxSec.toFloat()).coerceIn(0.05f, 1f) * animFraction

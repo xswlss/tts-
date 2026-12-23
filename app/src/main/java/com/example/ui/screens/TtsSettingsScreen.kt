@@ -66,6 +66,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.CustomTtsPresets
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
+import com.example.ui.components.menuButtonMotion
+import com.example.ui.components.pressScaleFeedback
+import com.example.ui.components.rememberSecondaryEntranceDriver
+import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
 import kotlin.math.roundToInt
@@ -79,6 +83,7 @@ fun TtsSettingsScreen(
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val isTestingCustomTts by viewModel.isTestingCustomTts.collectAsStateWithLifecycle()
+    val entrance = rememberSecondaryEntranceDriver()
 
     var azureKey by remember { mutableStateOf(prefs.azureApiKey) }
     var azureRegion by remember { mutableStateOf(prefs.azureRegion) }
@@ -123,7 +128,9 @@ fun TtsSettingsScreen(
                 navigationIcon = {
                     IconButton(
                         onClick = onBack,
-                        modifier = Modifier.testTag("tts_settings_back_button")
+                        modifier = Modifier
+                            .menuButtonMotion(entrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                            .testTag("tts_settings_back_button")
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
@@ -148,7 +155,9 @@ fun TtsSettingsScreen(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 1)
                 ) {
                     Row(
                         modifier = Modifier.padding(12.dp),
@@ -176,7 +185,9 @@ fun TtsSettingsScreen(
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 2)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -314,6 +325,8 @@ fun TtsSettingsScreen(
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 3)
+                        .pressScaleFeedback(pressedScale = 0.98f)
                         .clickable { onOpenAudioStudio() }
                 ) {
                     Row(
@@ -342,7 +355,10 @@ fun TtsSettingsScreen(
                             )
                         }
                         Spacer(Modifier.width(8.dp))
-                        OutlinedButton(onClick = onOpenAudioStudio) {
+                        OutlinedButton(
+                            onClick = onOpenAudioStudio,
+                            modifier = Modifier.menuButtonMotion(entrance, index = 4)
+                        ) {
                             Text("进入合成台")
                         }
                     }
@@ -355,7 +371,9 @@ fun TtsSettingsScreen(
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 5)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -367,11 +385,17 @@ fun TtsSettingsScreen(
                             fontWeight = FontWeight.Bold
                         )
 
-                        TtsEngineType.entries.forEach { engine ->
+                        TtsEngineType.entries.forEachIndexed { engineIdx, engine ->
                             val selected = prefs.ttsEngineType == engine
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .menuButtonMotion(
+                                        progressProvider = entrance,
+                                        index = 5 + engineIdx,
+                                        slideOffsetDp = 10.dp,
+                                        pressedScale = 0.98f
+                                    )
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(
                                         if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
@@ -431,7 +455,7 @@ fun TtsSettingsScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                CustomTtsPresets.all.forEach { preset ->
+                                CustomTtsPresets.all.forEachIndexed { presetIdx, preset ->
                                     val isCurrentPreset = customName == preset.name
                                     FilterChip(
                                         selected = isCurrentPreset,
@@ -450,7 +474,9 @@ fun TtsSettingsScreen(
                                             selectedContainerColor = TomatoRed,
                                             selectedLabelColor = Color.White
                                         ),
-                                        modifier = Modifier.testTag("custom_tts_preset_${preset.id}")
+                                        modifier = Modifier
+                                            .menuButtonMotion(entrance, index = 6 + presetIdx, slideOffsetDp = 8.dp)
+                                            .testTag("custom_tts_preset_${preset.id}")
                                     )
                                 }
                             }
@@ -477,7 +503,8 @@ fun TtsSettingsScreen(
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = TomatoRed,
                                             selectedLabelColor = Color.White
-                                        )
+                                        ),
+                                        modifier = Modifier.pressScaleFeedback(pressedScale = 0.93f)
                                     )
                                 }
                             }
@@ -542,7 +569,8 @@ fun TtsSettingsScreen(
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = TomatoRed,
                                             selectedLabelColor = Color.White
-                                        )
+                                        ),
+                                        modifier = Modifier.pressScaleFeedback(pressedScale = 0.93f)
                                     )
                                 }
                             }
@@ -579,6 +607,7 @@ fun TtsSettingsScreen(
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
+                                        .menuButtonMotion(entrance, index = 8)
                                         .testTag("save_custom_tts_button")
                                 ) {
                                     Text("仅保存")
@@ -603,6 +632,7 @@ fun TtsSettingsScreen(
                                     modifier = Modifier
                                         .weight(1.3f)
                                         .height(48.dp)
+                                        .menuButtonMotion(entrance, index = 9, enabled = !isTestingCustomTts)
                                         .testTag("test_custom_tts_button")
                                 ) {
                                     if (isTestingCustomTts) {
@@ -702,6 +732,7 @@ fun TtsSettingsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
+                                    .menuButtonMotion(entrance, index = 8)
                                     .testTag("save_tts_credentials_button")
                             ) {
                                 Text("保存引擎配置")
@@ -734,6 +765,12 @@ fun TtsSettingsScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .menuButtonMotion(
+                                            progressProvider = entrance,
+                                            index = 7 + idx,
+                                            slideOffsetDp = 10.dp,
+                                            pressedScale = 0.98f
+                                        )
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(
                                             if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)

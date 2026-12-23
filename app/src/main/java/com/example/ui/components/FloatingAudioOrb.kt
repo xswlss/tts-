@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -56,10 +55,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -67,7 +68,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -76,7 +76,6 @@ import com.example.ui.theme.CoverPalettePairs
 import com.example.ui.theme.TomatoRed
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /**
  * Tomato Novel-style draggable floating audiobook orb:
@@ -106,25 +105,38 @@ fun FloatingAudioOrbOverlay(
     var isExpanded by remember { mutableStateOf(false) }
     var dockedRight by remember { mutableStateOf(true) }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "orbSpin")
-    val spinAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 12_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "discRotation"
-    )
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1_100),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "ringPulse"
-    )
+    // Only tick infinite animations while actively playing (0 wakeups & 0 recompositions when paused)
+    val spinAngleState = if (state.isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "orbSpin")
+        infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 12_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "discRotation"
+        )
+    } else {
+        null
+    }
+    val pulseAlphaState = if (state.isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "orbPulse")
+        infiniteTransition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1_100),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "ringPulse"
+        )
+    } else {
+        null
+    }
+    val rotationProvider: () -> Float = remember(spinAngleState) {
+        { spinAngleState?.value ?: 0f }
+    }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val containerWidthPx = with(density) { maxWidth.toPx() }
@@ -172,16 +184,24 @@ fun FloatingAudioOrbOverlay(
             }
         }
 
-        val capsuleBrush = Brush.horizontalGradient(
-            listOf(
-                adaptiveTheme.topColor.copy(alpha = 0.96f),
-                adaptiveTheme.bottomColor.copy(alpha = 0.96f)
+        val capsuleBrush = remember(adaptiveTheme.topColor, adaptiveTheme.bottomColor) {
+            Brush.horizontalGradient(
+                listOf(
+                    adaptiveTheme.topColor.copy(alpha = 0.96f),
+                    adaptiveTheme.bottomColor.copy(alpha = 0.96f)
+                )
             )
-        )
+        }
+        val ringBrush = remember(adaptiveTheme.accentColor) {
+            Brush.sweepGradient(listOf(TomatoRed, adaptiveTheme.accentColor, TomatoRed))
+        }
 
         Box(
             modifier = Modifier
-                .offset { IntOffset(offsetX.value.roundToInt(), offsetY.value.roundToInt()) }
+                .graphicsLayer {
+                    translationX = offsetX.value
+                    translationY = offsetY.value
+                }
                 .pointerInput(isExpanded, containerWidthPx, minY, maxY) {
                     detectDragGestures(
                         onDragEnd = {
@@ -223,24 +243,25 @@ fun FloatingAudioOrbOverlay(
                 label = "floatingAudioOrbState"
             ) { expanded ->
                 if (!expanded) {
-                    // Collapsed Circular Tomato Orb with Cover Preview
+                    // Collapsed Circular Tomato Orb with Cover Preview (Draw-phase pulsing ring)
                     Box(
                         modifier = Modifier
                             .size(orbSizeDp)
+                            .pressScaleFeedback(pressedScale = 0.92f)
                             .shadow(elevation = 10.dp, shape = CircleShape)
                             .clip(CircleShape)
                             .background(adaptiveTheme.bottomColor)
-                            .border(
-                                width = 2.5.dp,
-                                brush = Brush.sweepGradient(
-                                    listOf(
-                                        TomatoRed.copy(alpha = if (state.isPlaying) pulseAlpha else 0.7f),
-                                        adaptiveTheme.accentColor,
-                                        TomatoRed.copy(alpha = if (state.isPlaying) pulseAlpha else 0.7f)
-                                    )
-                                ),
-                                shape = CircleShape
-                            )
+                            .drawWithContent {
+                                drawContent()
+                                val ringAlpha = pulseAlphaState?.value ?: 0.7f
+                                val strokePx = 2.5.dp.toPx()
+                                drawCircle(
+                                    brush = ringBrush,
+                                    radius = (size.minDimension - strokePx) * 0.5f,
+                                    alpha = ringAlpha,
+                                    style = Stroke(width = strokePx)
+                                )
+                            }
                             .clickable { isExpanded = true }
                             .testTag("floating_audio_orb"),
                         contentAlignment = Alignment.Center
@@ -250,7 +271,7 @@ fun FloatingAudioOrbOverlay(
                             coverUrl = state.coverUrl,
                             colorSeed = state.coverColorSeed,
                             size = 50.dp,
-                            rotationDegrees = if (state.isPlaying) spinAngle else 0f
+                            rotationProvider = rotationProvider
                         )
 
                         // Subtle center vinyl spindle & live wave badge
@@ -332,7 +353,7 @@ fun FloatingAudioOrbOverlay(
                                         coverUrl = state.coverUrl,
                                         colorSeed = state.coverColorSeed,
                                         size = 44.dp,
-                                        rotationDegrees = if (state.isPlaying) spinAngle else 0f
+                                        rotationProvider = rotationProvider
                                     )
                                 }
 
@@ -369,7 +390,9 @@ fun FloatingAudioOrbOverlay(
                             // Play / Pause
                             IconButton(
                                 onClick = onTogglePlayPause,
-                                modifier = Modifier.testTag("floating_orb_play_pause")
+                                modifier = Modifier
+                                    .pressScaleFeedback(pressedScale = 0.88f)
+                                    .testTag("floating_orb_play_pause")
                             ) {
                                 if (state.isBuffering) {
                                     CircularProgressIndicator(
@@ -390,7 +413,9 @@ fun FloatingAudioOrbOverlay(
                             // Collapse back to circular orb
                             IconButton(
                                 onClick = { isExpanded = false },
-                                modifier = Modifier.testTag("floating_orb_collapse")
+                                modifier = Modifier
+                                    .pressScaleFeedback(pressedScale = 0.88f)
+                                    .testTag("floating_orb_collapse")
                             ) {
                                 Icon(
                                     imageVector = if (dockedRight) {
@@ -410,7 +435,9 @@ fun FloatingAudioOrbOverlay(
                                     isExpanded = false
                                     onClose()
                                 },
-                                modifier = Modifier.testTag("floating_orb_close")
+                                modifier = Modifier
+                                    .pressScaleFeedback(pressedScale = 0.88f)
+                                    .testTag("floating_orb_close")
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
@@ -433,15 +460,18 @@ private fun OrbCoverThumbnail(
     coverUrl: String?,
     colorSeed: Int,
     size: Dp,
-    rotationDegrees: Float
+    rotationProvider: () -> Float
 ) {
     val palette = CoverPalettePairs[abs(colorSeed) % CoverPalettePairs.size]
+    val bgBrush = remember(palette.first, palette.second) {
+        Brush.linearGradient(listOf(palette.first, palette.second))
+    }
     Box(
         modifier = Modifier
             .size(size)
             .clip(CircleShape)
-            .rotate(rotationDegrees)
-            .background(Brush.linearGradient(listOf(palette.first, palette.second))),
+            .graphicsLayer { rotationZ = rotationProvider() }
+            .background(bgBrush),
         contentAlignment = Alignment.Center
     ) {
         if (!coverUrl.isNullOrBlank()) {

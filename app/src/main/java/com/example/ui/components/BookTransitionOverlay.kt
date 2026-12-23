@@ -21,23 +21,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import com.example.data.local.BookEntity
@@ -108,35 +102,6 @@ object BookTransitionConfig {
 
     /** Backdrop scrim curve. */
     val SCRIM_EASING: Easing = CubicBezierEasing(0.25f, 0.00f, 0.20f, 1.00f)
-}
-
-/**
- * Rounded-rectangle [Shape] with independent X/Y corner radii in pixels.
- * Counter-compensates non-uniform scaleX/scaleY so corners remain truly circular
- * in screen space throughout the entire shared-element transition.
- */
-private data class CompensatedRoundedShape(
-    val radiusX: Float,
-    val radiusY: Float
-) : Shape {
-    override fun createOutline(
-        size: Size,
-        layoutDirection: LayoutDirection,
-        density: Density
-    ): Outline {
-        val rx = radiusX.coerceIn(0f, size.width * 0.5f)
-        val ry = radiusY.coerceIn(0f, size.height * 0.5f)
-        val corner = if (abs(rx - ry) < 0.25f) CornerRadius(rx, rx) else CornerRadius(rx, ry)
-        return Outline.Rounded(
-            RoundRect(
-                left = 0f,
-                top = 0f,
-                right = size.width,
-                bottom = size.height,
-                cornerRadius = corner
-            )
-        )
-    }
 }
 
 private data class BookTransitionPose(

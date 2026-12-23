@@ -62,6 +62,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
+import com.example.ui.components.pressScaleFeedback
 import com.example.ui.theme.TomatoGradientBrush
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
@@ -127,6 +128,7 @@ fun MeScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .pressScaleFeedback(pressedScale = 0.97f)
                     .onGloballyPositioned { coords ->
                         heroCardBounds = coords.boundsInRoot()
                     }
@@ -347,7 +349,9 @@ fun MeScreen(
                         }
                         TextButton(
                             onClick = { viewModel.clearLocalCaches() },
-                            modifier = Modifier.testTag("clear_cache_button")
+                            modifier = Modifier
+                                .pressScaleFeedback(pressedScale = 0.92f)
+                                .testTag("clear_cache_button")
                         ) {
                             Text("一键清理", color = TomatoRed, fontWeight = FontWeight.SemiBold)
                         }
@@ -396,7 +400,9 @@ fun MeScreen(
                     TextButton(
                         onClick = { viewModel.checkAppUpdate(manual = true) },
                         enabled = !updateState.isChecking,
-                        modifier = Modifier.testTag("check_app_update_button")
+                        modifier = Modifier
+                            .pressScaleFeedback(enabled = !updateState.isChecking, pressedScale = 0.92f)
+                            .testTag("check_app_update_button")
                     ) {
                         if (updateState.isChecking) {
                             CircularProgressIndicator(
@@ -446,6 +452,7 @@ private fun SettingsNavigationRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .pressScaleFeedback(pressedScale = 0.98f)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp)
             .testTag(testTag),

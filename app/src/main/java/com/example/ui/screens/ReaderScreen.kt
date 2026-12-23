@@ -1,8 +1,11 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -91,10 +94,14 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.PageTurnMode
 import com.example.data.local.ReaderThemeMode
+import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.BookDetailAiSheet
 import com.example.ui.components.ReaderActiveHighlightBar
 import com.example.ui.components.ReaderKeywordSearchOverlay
 import com.example.ui.components.buildHighlightedText
+import com.example.ui.components.menuButtonMotion
+import com.example.ui.components.pressScaleFeedback
+import com.example.ui.components.rememberSecondaryEntranceDriver
 import com.example.ui.theme.TomatoGradientBrush
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.ReaderViewModel
@@ -487,11 +494,16 @@ fun ReaderScreen(
             }
         }
 
+        // Shared single-clock entrance driver whenever reader floating menus open
+        val menuEntrance = rememberSecondaryEntranceDriver(triggerKey = showMenu, durationMs = 420)
+
         // Top Floating Menu
         AnimatedVisibility(
             visible = showMenu,
-            enter = slideInVertically { -it } + fadeIn(),
-            exit = slideOutVertically { -it } + fadeOut(),
+            enter = slideInVertically(tween(240, easing = AppMotionSpec.EMPHASIZED_DECEL)) { -it } +
+                fadeIn(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)),
+            exit = slideOutVertically(tween(200, easing = AppMotionSpec.EMPHASIZED_ACCEL)) { -it } +
+                fadeOut(tween(160)),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             Surface(
@@ -506,7 +518,12 @@ fun ReaderScreen(
                         .padding(horizontal = 6.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onBack, modifier = Modifier.testTag("reader_back_button")) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .menuButtonMotion(menuEntrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                            .testTag("reader_back_button")
+                    ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "退出阅读")
                     }
                     Text(
@@ -521,7 +538,9 @@ fun ReaderScreen(
                             showMenu = false
                             showKeywordSearch = true
                         },
-                        modifier = Modifier.testTag("reader_keyword_search_button")
+                        modifier = Modifier
+                            .menuButtonMotion(menuEntrance, index = 1, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                            .testTag("reader_keyword_search_button")
                     ) {
                         Icon(Icons.Filled.Search, contentDescription = "全文关键词检索")
                     }
@@ -529,19 +548,25 @@ fun ReaderScreen(
                         onClick = {
                             onStartListening(bookId, uiState.currentChapterIndex, uiState.currentParagraphIndex)
                         },
-                        modifier = Modifier.testTag("reader_top_listen_button")
+                        modifier = Modifier
+                            .menuButtonMotion(menuEntrance, index = 2, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                            .testTag("reader_top_listen_button")
                     ) {
                         Icon(Icons.Filled.Headphones, contentDescription = "快捷听书", tint = TomatoRed)
                     }
                     IconButton(
                         onClick = { viewModel.addBookmarkAtCurrent() },
-                        modifier = Modifier.testTag("reader_bookmark_button")
+                        modifier = Modifier
+                            .menuButtonMotion(menuEntrance, index = 3, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                            .testTag("reader_bookmark_button")
                     ) {
                         Icon(Icons.Filled.BookmarkAdd, contentDescription = "添加书签")
                     }
                     IconButton(
                         onClick = { showDetailSheet = true },
-                        modifier = Modifier.testTag("reader_detail_button")
+                        modifier = Modifier
+                            .menuButtonMotion(menuEntrance, index = 4, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                            .testTag("reader_detail_button")
                     ) {
                         Icon(Icons.Filled.Info, contentDescription = "书籍详情与AI简评")
                     }
@@ -573,8 +598,10 @@ fun ReaderScreen(
         // Bottom Floating Menu + Optional Typography Panel
         AnimatedVisibility(
             visible = showMenu,
-            enter = slideInVertically { it } + fadeIn(),
-            exit = slideOutVertically { it } + fadeOut(),
+            enter = slideInVertically(tween(250, easing = AppMotionSpec.EMPHASIZED_DECEL)) { it } +
+                fadeIn(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)),
+            exit = slideOutVertically(tween(200, easing = AppMotionSpec.EMPHASIZED_ACCEL)) { it } +
+                fadeOut(tween(160)),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Surface(
@@ -589,20 +616,28 @@ fun ReaderScreen(
                         .navigationBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
-                    if (showTypographyPanel) {
-                        ReaderTypographyPanel(
-                            fontSizeSp = prefs.readerFontSizeSp,
-                            lineHeight = prefs.readerLineHeightMultiplier,
-                            firstLineIndent = prefs.readerFirstLineIndent,
-                            themeMode = prefs.readerThemeMode,
-                            pageTurnMode = prefs.readerPageTurnMode,
-                            onChangeFontSize = { viewModel.updateReaderTypography(fontSizeSp = it) },
-                            onChangeLineHeight = { viewModel.updateReaderTypography(lineHeightMultiplier = it) },
-                            onToggleIndent = { viewModel.updateReaderTypography(firstLineIndent = it) },
-                            onSelectTheme = { viewModel.updateReaderTypography(themeMode = it) },
-                            onSelectPageTurn = { viewModel.updateReaderTypography(pageTurnMode = it) }
-                        )
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                    AnimatedVisibility(
+                        visible = showTypographyPanel,
+                        enter = expandVertically(tween(240, easing = AppMotionSpec.EMPHASIZED_DECEL)) +
+                            fadeIn(tween(200)),
+                        exit = shrinkVertically(tween(190, easing = AppMotionSpec.EMPHASIZED_ACCEL)) +
+                            fadeOut(tween(140))
+                    ) {
+                        Column {
+                            ReaderTypographyPanel(
+                                fontSizeSp = prefs.readerFontSizeSp,
+                                lineHeight = prefs.readerLineHeightMultiplier,
+                                firstLineIndent = prefs.readerFirstLineIndent,
+                                themeMode = prefs.readerThemeMode,
+                                pageTurnMode = prefs.readerPageTurnMode,
+                                onChangeFontSize = { viewModel.updateReaderTypography(fontSizeSp = it) },
+                                onChangeLineHeight = { viewModel.updateReaderTypography(lineHeightMultiplier = it) },
+                                onToggleIndent = { viewModel.updateReaderTypography(firstLineIndent = it) },
+                                onSelectTheme = { viewModel.updateReaderTypography(themeMode = it) },
+                                onSelectPageTurn = { viewModel.updateReaderTypography(pageTurnMode = it) }
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                        }
                     }
 
                     // Chapter Progress Row
@@ -613,7 +648,13 @@ fun ReaderScreen(
                     ) {
                         TextButton(
                             onClick = { viewModel.previousChapter() },
-                            enabled = uiState.currentChapterIndex > 0
+                            enabled = uiState.currentChapterIndex > 0,
+                            modifier = Modifier.menuButtonMotion(
+                                progressProvider = menuEntrance,
+                                index = 0,
+                                enabled = uiState.currentChapterIndex > 0,
+                                slideOffsetDp = 8.dp
+                            )
                         ) {
                             Text("上一章")
                         }
@@ -626,7 +667,13 @@ fun ReaderScreen(
                         )
                         TextButton(
                             onClick = { viewModel.nextChapter() },
-                            enabled = uiState.currentChapterIndex < totalChapters - 1
+                            enabled = uiState.currentChapterIndex < totalChapters - 1,
+                            modifier = Modifier.menuButtonMotion(
+                                progressProvider = menuEntrance,
+                                index = 1,
+                                enabled = uiState.currentChapterIndex < totalChapters - 1,
+                                slideOffsetDp = 8.dp
+                            )
                         ) {
                             Text("下一章")
                         }
@@ -647,7 +694,8 @@ fun ReaderScreen(
                                 showMenu = false
                                 showTocDrawer = true
                             },
-                            testTag = "reader_toc_button"
+                            testTag = "reader_toc_button",
+                            modifier = Modifier.menuButtonMotion(menuEntrance, index = 2, slideOffsetDp = 12.dp, pressedScale = 0.90f)
                         )
                         ReaderMenuActionItem(
                             icon = Icons.Filled.Search,
@@ -657,20 +705,23 @@ fun ReaderScreen(
                                 showMenu = false
                                 showKeywordSearch = true
                             },
-                            testTag = "reader_bottom_search_button"
+                            testTag = "reader_bottom_search_button",
+                            modifier = Modifier.menuButtonMotion(menuEntrance, index = 3, slideOffsetDp = 12.dp, pressedScale = 0.90f)
                         )
                         ReaderMenuActionItem(
                             icon = if (theme.isDark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
                             label = if (theme.isDark) "日间" else "夜间",
                             onClick = { viewModel.toggleDayNightReaderTheme() },
-                            testTag = "reader_day_night_button"
+                            testTag = "reader_day_night_button",
+                            modifier = Modifier.menuButtonMotion(menuEntrance, index = 4, slideOffsetDp = 12.dp, pressedScale = 0.90f)
                         )
                         ReaderMenuActionItem(
                             icon = Icons.Filled.TextFields,
                             label = "排版",
                             active = showTypographyPanel,
                             onClick = { showTypographyPanel = !showTypographyPanel },
-                            testTag = "reader_typography_button"
+                            testTag = "reader_typography_button",
+                            modifier = Modifier.menuButtonMotion(menuEntrance, index = 5, slideOffsetDp = 12.dp, pressedScale = 0.90f)
                         )
                         Surface(
                             onClick = {
@@ -680,6 +731,7 @@ fun ReaderScreen(
                             color = Color.Transparent,
                             modifier = Modifier
                                 .height(48.dp)
+                                .menuButtonMotion(menuEntrance, index = 6, slideOffsetDp = 12.dp, scaleFrom = 0.88f, pressedScale = 0.92f)
                                 .testTag("reader_bottom_listen_cta")
                         ) {
                             Box(
@@ -726,8 +778,8 @@ fun ReaderScreen(
 
         AnimatedVisibility(
             visible = showTocDrawer,
-            enter = slideInHorizontally { -it },
-            exit = slideOutHorizontally { -it }
+            enter = slideInHorizontally(tween(280, easing = AppMotionSpec.EMPHASIZED_DECEL)) { -it },
+            exit = slideOutHorizontally(tween(220, easing = AppMotionSpec.EMPHASIZED_ACCEL)) { -it }
         ) {
             ReaderTocDrawer(
                 bookTitle = uiState.book?.title.orEmpty(),
@@ -802,10 +854,11 @@ private fun ReaderMenuActionItem(
     label: String,
     active: Boolean = false,
     onClick: () -> Unit,
-    testTag: String
+    testTag: String,
+    modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = Modifier
+        modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp)
@@ -840,6 +893,7 @@ private fun ReaderTypographyPanel(
     onSelectTheme: (ReaderThemeMode) -> Unit,
     onSelectPageTurn: (PageTurnMode) -> Unit
 ) {
+    val panelEntrance = rememberSecondaryEntranceDriver(durationMs = 360)
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // Font size row
         Row(
@@ -851,11 +905,15 @@ private fun ReaderTypographyPanel(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { onChangeFontSize(fontSizeSp - 1f) },
-                    modifier = Modifier.height(48.dp)
+                    modifier = Modifier
+                        .height(48.dp)
+                        .menuButtonMotion(panelEntrance, index = 0, slideOffsetDp = 8.dp)
                 ) { Text("A-") }
                 OutlinedButton(
                     onClick = { onChangeFontSize(fontSizeSp + 1f) },
-                    modifier = Modifier.height(48.dp)
+                    modifier = Modifier
+                        .height(48.dp)
+                        .menuButtonMotion(panelEntrance, index = 1, slideOffsetDp = 8.dp)
                 ) { Text("A+") }
             }
         }
@@ -873,11 +931,15 @@ private fun ReaderTypographyPanel(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(
                     onClick = { onChangeLineHeight(lineHeight - 0.1f) },
-                    modifier = Modifier.height(48.dp)
+                    modifier = Modifier
+                        .height(48.dp)
+                        .menuButtonMotion(panelEntrance, index = 2, slideOffsetDp = 8.dp)
                 ) { Text("紧") }
                 OutlinedButton(
                     onClick = { onChangeLineHeight(lineHeight + 0.1f) },
-                    modifier = Modifier.height(48.dp)
+                    modifier = Modifier
+                        .height(48.dp)
+                        .menuButtonMotion(panelEntrance, index = 3, slideOffsetDp = 8.dp)
                 ) { Text("松") }
                 Spacer(Modifier.width(4.dp))
                 Text("缩进", style = MaterialTheme.typography.labelMedium)
@@ -896,7 +958,7 @@ private fun ReaderTypographyPanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text("翻页", style = MaterialTheme.typography.labelLarge)
-            PageTurnMode.entries.forEach { mode ->
+            PageTurnMode.entries.forEachIndexed { modeIdx, mode ->
                 val selected = pageTurnMode == mode
                 OutlinedButton(
                     onClick = { onSelectPageTurn(mode) },
@@ -907,6 +969,7 @@ private fun ReaderTypographyPanel(
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
+                        .menuButtonMotion(panelEntrance, index = 4 + modeIdx, slideOffsetDp = 8.dp)
                 ) {
                     Text(mode.label)
                 }
@@ -918,11 +981,12 @@ private fun ReaderTypographyPanel(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            ReaderThemeMode.entries.forEach { mode ->
+            ReaderThemeMode.entries.forEachIndexed { themeIdx, mode ->
                 val selected = themeMode == mode
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
+                        .menuButtonMotion(panelEntrance, index = 5 + themeIdx, slideOffsetDp = 10.dp, pressedScale = 0.90f)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { onSelectTheme(mode) }
                         .padding(4.dp)
@@ -1005,7 +1069,10 @@ private fun ReaderTocDrawer(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = onClose) {
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.pressScaleFeedback(pressedScale = 0.88f)
+                ) {
                     Icon(Icons.Filled.Close, contentDescription = "关闭目录")
                 }
             }
@@ -1043,7 +1110,10 @@ private fun ReaderTocDrawer(
                         ),
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = { reverseOrder = !reverseOrder }) {
+                    IconButton(
+                        onClick = { reverseOrder = !reverseOrder },
+                        modifier = Modifier.pressScaleFeedback(pressedScale = 0.88f)
+                    ) {
                         Icon(
                             imageVector = Icons.Filled.SwapVert,
                             contentDescription = if (reverseOrder) "切换正序" else "切换倒序",
