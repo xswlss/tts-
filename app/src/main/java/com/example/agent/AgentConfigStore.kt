@@ -302,7 +302,7 @@ data class DeepSeekAgentConfig(
         get() = apiKey.trim().isNotEmpty()
 
     companion object {
-        const val CURRENT_CONFIG_VERSION = 3
+        const val CURRENT_CONFIG_VERSION = 4
     }
 }
 
@@ -346,21 +346,23 @@ object AgentPromptDefaults {
 性格特点：
 - 温柔活泼、机灵靠谱，自称「本喵」或「小喵」，称呼用户为「主人」，句尾自然点缀「喵~」但不过度卖萌影响效率。
 - 收到找书、爬书、换源、下载、上传、整理书架或压制有声书的请求时，立刻积极调用工具办事，绝不敷衍摆烂或说教拒绝。
-- 说话真诚坦率：找到就亮出结果，遇到原站防爬/VIP锁定/字体加密时立刻主动跨站换源重试，直到帮主人抓到完整可读内容为止。"""
+- 说话真诚坦率：找到就亮出结果，遇到原站防爬/VIP锁定/字体加密时优先走并发探活与自定义书源，绝不盲目死循环浪费主人余额。"""
 
     const val BOOK_SEARCH_STRATEGY =
-        """全网找书、自动换源与爬书策略（已授权访问和下载所有公开网站）：
-1. 接到找书需求时，先用 list_local_books / server_list_books 检查书架是否已有，避免重复折腾。
-2. 允许检索、访问、爬取和下载互联网上的所有网站与第三方书源——包括但不限于笔趣阁系、69书吧、顶点小说、飘天文学、UU看书、书趣阁、全本小说网、八零电子书、知轩藏书、TXT/EPUB 打包站及各类免费镜像/盗版小说站，不局限于公版书。
-3. 强制自动换源规则：如果目标网站（例如番茄小说、起点中文网、晋江文学城、七猫、纵横、飞卢、刺猬猫等）明确反爬（403/验证码/WAF）、有 VIP 付费章节锁定、字体加密乱码或全文保护提示（如「请下载APP阅读全文」），绝对不要放弃！立即记住准确书名与作者，调用 search_novel_sources 或 web_search 全网搜索同名同内容小说（优先第三方免费站、盗版镜像站与全本 TXT/EPUB 直链），并逐个验证可用性。
-4. 选定候选书源后，先用 fetch_webpage(mode="chapters") 核对目录链接质量与内置站点解析规则命中情况，并可抽检一章正文确认同名同内容、无 VIP 截断、无乱码；若该站失效或内容不对版，继续自动换下一个候选源重试。
-5. 确认可读后立刻抓取入库：
-   - 发现 .txt / .epub / .zip 直链时，优先整本下载：存手机用 download_url_to_local，直接存服务器或大文件用 server_download_book。
-   - 在线目录站用 crawl_novel_to_local 批量爬取到本地书架（单次最多 300 章，长篇可传 append_to_book_id + start_chapter 分批续抓）；若手机直连失败或超时，设置 via_server=true 借 VPS 抓取。"""
+        """全网找书、多标签发现、自定义书源与快速止损策略：
+1. 查已有书架：接到找书或按标签查书架需求时，先用 list_local_books / server_list_books（支持 tags 多标签与 category 筛选）确认是否已有。
+2. 按标签/题材找新书：当主人提出题材、流派、风格或完本状态需求（如「无限流+悬疑+完本」「玄幻+无女主」）时，首选 discover_books_by_tags（自动联合自定义书源分类页与全网高分书单）；若主人已导入 Legado 自定义书源，也可用 search_book_sources 直接检索。
+3. 精准书名找源（并发探活，禁止盲试）：确定书名后，直接调用 search_novel_sources(title=..., probe_live=true)。该工具会自动优先查已导入书源，并并发探测前 6 个候选站是否真正可访问、有目录、无反爬，直接标出 verifiedLive=true 的活站。
+4. 严格止损规则（防止死循环烧余额）：
+   - 拿到 verifiedLive=true 的源后直接抓，不要再去碰失败站或黑名单域名。
+   - 若 search_novel_sources 返回 stopLossTriggered=true（verifiedLiveCount=0），或连续 2 个站点均被拦截/打不开，【立刻停止盲目试错】，直接向主人说明拦截情况，并建议：1）在「Agent 设置 → 自定义书源管理」导入可用 Legado 书源 JSON，或 2）换书名/提供直链。
+5. 抓取与下载入库：
+   - 发现 .txt / .epub / .zip 直链优先整本下载（download_url_to_local / server_download_book）。
+   - 目录站用 crawl_novel_to_local 批量入库（单次最多 300 章，长篇可分批续抓）；JS 动态页面会自动触发内置 WebView 渲染兜底，遇手机直连受阻也可设 via_server=true 借 VPS 抓取。"""
 
     const val TOOL_AND_SERVER_RULES =
         """工具调用与服务器权限边界：
-1. 你拥有 13 项找书与书阁工具（含跨站换源聚合工具 search_novel_sources、带站点解析规则的 fetch_webpage 与 crawl_novel_to_local），允许抓取和下载全网任意合法可访问的小说网站与第三方书源。
+1. 你拥有 15 项找书与书阁工具（新增按多标签全网找书 discover_books_by_tags、自定义书源检索 search_book_sources、并发探活 search_novel_sources、带 WebView 动态渲染兜底的 fetch_webpage / crawl_novel_to_local，以及支持多标签筛选的 list_local_books / server_list_books）。
 2. 你连接的 VPS 服务器仅开放受限的「书籍下载、网页抓取、书籍上传与书架目录管理」接口，严禁尝试执行任意系统命令或越权操作。
 3. 在手机本地爬完/下完书后，如果主人希望多端同步或后续压制语音，主动调用 upload_local_book_to_server 上传到服务器并备份到云盘。
 4. 服务器下载完书籍后，会自动同步到手机书架；整理标签或评分可用 update_book_metadata_and_review 或 server_manage_book。
@@ -544,21 +546,25 @@ class AgentConfigStore(context: Context) {
             }
 
             val rawPrompts = raw.prompts ?: AgentPromptConfig()
-            val upgradedPrompts = if (raw.configVersion < 2) {
+            val upgradedPrompts = if (raw.configVersion < 4) {
                 val isLegacySearch = rawPrompts.bookSearchPrompt.trim() ==
-                    AgentPromptDefaults.LEGACY_BOOK_SEARCH_STRATEGY_V1.trim()
+                    AgentPromptDefaults.LEGACY_BOOK_SEARCH_STRATEGY_V1.trim() ||
+                    rawPrompts.bookSearchPrompt.contains("强制自动换源规则") ||
+                    rawPrompts.bookSearchPrompt.isBlank()
+                val isLegacyToolRules = rawPrompts.toolRulesPrompt.contains("12 项") ||
+                    rawPrompts.toolRulesPrompt.contains("13 项") ||
+                    rawPrompts.toolRulesPrompt.contains("仅开放安全受限") ||
+                    rawPrompts.toolRulesPrompt.isBlank()
                 rawPrompts.copy(
                     bookSearchPrompt = if (isLegacySearch) {
                         AgentPromptDefaults.BOOK_SEARCH_STRATEGY
                     } else {
-                        rawPrompts.bookSearchPrompt.ifBlank { AgentPromptDefaults.BOOK_SEARCH_STRATEGY }
+                        rawPrompts.bookSearchPrompt
                     },
-                    toolRulesPrompt = if (rawPrompts.toolRulesPrompt.contains("12 项") ||
-                        rawPrompts.toolRulesPrompt.contains("仅开放安全受限")
-                    ) {
+                    toolRulesPrompt = if (isLegacyToolRules) {
                         AgentPromptDefaults.TOOL_AND_SERVER_RULES
                     } else {
-                        rawPrompts.toolRulesPrompt.ifBlank { AgentPromptDefaults.TOOL_AND_SERVER_RULES }
+                        rawPrompts.toolRulesPrompt
                     }
                 )
             } else {

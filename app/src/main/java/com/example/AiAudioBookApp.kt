@@ -3,7 +3,9 @@ package com.example
 import android.app.Application
 import com.example.agent.AgentConfigStore
 import com.example.agent.BookAgentTools
+import com.example.agent.BookSourceStore
 import com.example.agent.DeepSeekAgentHarness
+import com.example.agent.DomainHealthStore
 import com.example.audio.TtsPlaybackController
 import com.example.data.local.AppDatabase
 import com.example.data.local.UserPreferencesRepository
@@ -30,6 +32,12 @@ class AiAudioBookApp : Application() {
     lateinit var agentConfigStore: AgentConfigStore
         private set
 
+    lateinit var bookSourceStore: BookSourceStore
+        private set
+
+    lateinit var domainHealthStore: DomainHealthStore
+        private set
+
     lateinit var bookAgentTools: BookAgentTools
         private set
 
@@ -52,9 +60,13 @@ class AiAudioBookApp : Application() {
             repository = repository
         )
         agentConfigStore = AgentConfigStore(this)
+        bookSourceStore = BookSourceStore(this)
+        domainHealthStore = DomainHealthStore(this)
         bookAgentTools = BookAgentTools(
             context = this,
-            repository = repository
+            repository = repository,
+            bookSourceStore = bookSourceStore,
+            domainHealthStore = domainHealthStore
         )
         deepSeekAgentHarness = DeepSeekAgentHarness(
             configStore = agentConfigStore,

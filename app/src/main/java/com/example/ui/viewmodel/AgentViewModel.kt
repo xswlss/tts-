@@ -10,9 +10,11 @@ import com.example.agent.AgentPromptPreset
 import com.example.agent.AgentStepSnapshot
 import com.example.agent.AgentUiMessage
 import com.example.agent.DeepSeekAgentConfig
+import com.example.agent.LegadoBookSource
 import com.example.agent.LlmProviderRegistry
 import com.example.agent.ProviderCredential
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -21,13 +23,27 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 
 class AgentViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AiAudioBookApp
     private val configStore = app.agentConfigStore
+    private val bookSourceStore = app.bookSourceStore
+    private val domainHealthStore = app.domainHealthStore
     private val harness = app.deepSeekAgentHarness
 
+    private val sourceImportClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
     val config: StateFlow<DeepSeekAgentConfig> = configStore.config
+    val bookSources: StateFlow<List<LegadoBookSource>> = bookSourceStore.sources
+    val blockedDomainCount: StateFlow<Int> = domainHealthStore.blockedCount
     val sessions: StateFlow<List<AgentChatSession>> = configStore.sessions
     val activeSessionId: StateFlow<String> = configStore.activeSessionId
 
@@ -43,6 +59,9 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val _isImportingSources = MutableStateFlow(false)
+    val isImportingSources: StateFlow<Boolean> = _isImportingSources.asStateFlow()
 
     private val _liveSnapshot = MutableStateFlow<AgentStepSnapshot?>(null)
     val liveSnapshot: StateFlow<AgentStepSnapshot?> = _liveSnapshot.asStateFlow()
@@ -237,5 +256,63 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             configStore.resetAllPromptsToDefault()
             _toastMessage.value = "已恢复默认找书猫娘提示词"
         }
+    }
+
+    fun importBookSources(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty() || _isImportingSources.value) return
+        viewModelScope.launch {
+            _isImportingSources.value = true
+            try {
+                val jsonText = if (trimmed.startsWith("http://", ignoreCase = true) ||
+                    trimmed.startsWith("https://", ignoreCase = true)
+                ) {
+                    withContext(Dispatchers.IO) {
+                        val req = Request.Builder()
+                            .url(trimmed)
+                            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36")
+                            .get()
+                            .build()
+                        sourceImportClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) error("拉取书源链接失败 (HTTP ${resp.code})")
+                            resp.body?.string().orEmpty()
+                        }
+                    }
+                } else {
+                    trimmed
+                }
+                val count = bookSourceStore.importSourcesJson(jsonText)
+                _toastMessage.value = "成功导入 $count 个自定义书源（AI 找书与按标签发现将自动优先使用）"
+            } catch (t: Throwable) {
+                _toastMessage.value = "导入书源失败：${t.message ?: "请检查 JSON 或链接格式"}"
+            } finally {
+                _isImportingSources.value = false
+            }
+        }
+    }
+
+    fun toggleBookSource(sourceUrl: String, enabled: Boolean) {
+        viewModelScope.launch {
+            bookSourceStore.setSourceEnabled(sourceUrl, enabled)
+        }
+    }
+
+    fun deleteBookSource(sourceUrl: String) {
+        viewModelScope.launch {
+            bookSourceStore.deleteSource(sourceUrl)
+            _toastMessage.value = "已移除该自定义书源"
+        }
+    }
+
+    fun clearAllBookSources() {
+        viewModelScope.launch {
+            bookSourceStore.clearAllSources()
+            _toastMessage.value = "已清空全部自定义书源"
+        }
+    }
+
+    fun clearBlockedDomains() {
+        domainHealthStore.clearAll()
+        _toastMessage.value = "已清空失效/反爬域名黑名单"
     }
 }
