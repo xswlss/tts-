@@ -149,8 +149,14 @@ fun AgentChatScreen(
                 title = {
                     Column {
                         Text("喵CP 找书猫娘", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val modelBadge = LlmProviderRegistry.formatModelBadge(cfg.providerId, cfg.model)
+                        val modeSuffix = if (activeProvider.supportsThinkingToggle) {
+                            if (cfg.thinkingEnabled) "(思考)" else "(极速)"
+                        } else {
+                            ""
+                        }
                         Text(
-                            text = "${activeProvider.shortName}/${cfg.model} · $activePresetName · ${if (prefs.isCloudApproved) "VPS在线" else "仅本地"}",
+                            text = "${activeProvider.shortName}/$modelBadge$modeSuffix · $activePresetName · ${if (prefs.isCloudApproved) "VPS在线" else "仅本地"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

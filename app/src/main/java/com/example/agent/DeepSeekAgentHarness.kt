@@ -164,16 +164,13 @@ class DeepSeekAgentHarness(
             serverConnected = prefs.isCloudApproved
         )
 
-        val apiMessages = JsonArray()
-        apiMessages.add(msgObj("system", systemPrompt))
-
-        // Keep recent 16 conversation messages to stay lean on tokens & memory
-        for (m in historyMessages.takeLast(16)) {
-            if (m.role == "user" || (m.role == "assistant" && m.content.isNotBlank() && !m.isError)) {
-                apiMessages.add(msgObj(m.role, m.content))
-            }
-        }
-        apiMessages.add(msgObj("user", userInput))
+        val includeReasoningContent = provider.supportsThinkingToggle && cfg.thinkingEnabled
+        val apiMessages = buildInitialMessages(
+            systemPrompt = systemPrompt,
+            historyMessages = historyMessages,
+            userInput = userInput,
+            includeReasoningContentOnHistory = includeReasoningContent
+        )
 
         val toolDefs = tools.buildToolDefinitionsJson()
         val traces = mutableListOf<AgentToolTrace>()
@@ -238,11 +235,13 @@ class DeepSeekAgentHarness(
                 )
             }
 
-            // Append assistant message with tool_calls (preserving reasoning_content for reasoning models)
+            // Append assistant message with tool_calls (preserving reasoning_content for thinking/reasoning models)
             val assistantMsg = JsonObject().apply {
                 addProperty("role", "assistant")
                 addProperty("content", content)
-                if (reasoning.isNotBlank()) addProperty("reasoning_content", reasoning)
+                if (reasoning.isNotBlank() || includeReasoningContent) {
+                    addProperty("reasoning_content", reasoning)
+                }
                 add("tool_calls", toolCalls)
             }
             apiMessages.add(assistantMsg)
@@ -349,19 +348,8 @@ class DeepSeekAgentHarness(
     ): LlmTurnResult {
         val provider = LlmProviderRegistry.findById(cfg.providerId)
         val endpoint = LlmProviderRegistry.resolveChatCompletionsUrl(cfg.baseUrl, cfg.providerId)
-        val modelId = cfg.model.trim().ifBlank { provider.defaultModel }
         val useStream = cfg.streamEnabled
-
-        val body = JsonObject().apply {
-            addProperty("model", modelId)
-            add("messages", messages)
-            add("tools", toolDefs)
-            addProperty("tool_choice", "auto")
-            addProperty("stream", useStream)
-            if (!LlmProviderRegistry.isReasoningModel(modelId)) {
-                addProperty("temperature", cfg.temperature.coerceIn(0f, 1.5f))
-            }
-        }
+        val body = buildChatCompletionRequestBody(cfg = cfg, messages = messages, toolDefs = toolDefs)
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
@@ -494,11 +482,6 @@ class DeepSeekAgentHarness(
         }
     }
 
-    private fun msgObj(role: String, content: String): JsonObject = JsonObject().apply {
-        addProperty("role", role)
-        addProperty("content", content)
-    }
-
     private fun summarizeArgs(rawArgs: String): String {
         return runCatching {
             val obj = JsonParser.parseString(rawArgs).asJsonObject
@@ -535,5 +518,92 @@ class DeepSeekAgentHarness(
             obj.get("matched")?.takeIf { !it.isJsonNull }?.let { parts.add("本地匹配 ${it.asInt} 本") }
             if (parts.isNotEmpty()) parts.joinToString(" · ") else "执行成功"
         }.getOrElse { "执行成功" }
+    }
+
+    companion object {
+        private fun msgObj(
+            role: String,
+            content: String,
+            reasoningContent: String? = null
+        ): JsonObject = JsonObject().apply {
+            addProperty("role", role)
+            addProperty("content", content)
+            if (reasoningContent != null) {
+                addProperty("reasoning_content", reasoningContent)
+            }
+        }
+
+        /**
+         * Builds the initial OpenAI-compatible message list.
+         * When DeepSeek V4.1 thinking mode is active alongside tools, every previous assistant
+         * turn must carry `reasoning_content` back to avoid HTTP 400 errors.
+         */
+        internal fun buildInitialMessages(
+            systemPrompt: String,
+            historyMessages: List<AgentUiMessage>,
+            userInput: String,
+            includeReasoningContentOnHistory: Boolean
+        ): JsonArray {
+            val apiMessages = JsonArray()
+            apiMessages.add(msgObj("system", systemPrompt))
+
+            // Keep recent 16 conversation messages to stay lean on tokens & memory
+            for (m in historyMessages.takeLast(16)) {
+                if (m.role == "user") {
+                    apiMessages.add(msgObj("user", m.content))
+                } else if (m.role == "assistant" && m.content.isNotBlank() && !m.isError) {
+                    apiMessages.add(
+                        msgObj(
+                            role = "assistant",
+                            content = m.content,
+                            reasoningContent = if (includeReasoningContentOnHistory) m.reasoning else null
+                        )
+                    )
+                }
+            }
+            apiMessages.add(msgObj("user", userInput))
+            return apiMessages
+        }
+
+        /**
+         * Builds the `/chat/completions` JSON payload.
+         * Enforces the locked latest model on DeepSeek official (`deepseek-flash` -> DeepSeek-V4.1-Flash-1214),
+         * attaches `thinking` & `reasoning_effort`, and omits `temperature` when thinking mode is active.
+         */
+        internal fun buildChatCompletionRequestBody(
+            cfg: DeepSeekAgentConfig,
+            messages: JsonArray,
+            toolDefs: JsonArray
+        ): JsonObject {
+            val provider = LlmProviderRegistry.findById(cfg.providerId)
+            val modelId = LlmProviderRegistry.resolveEffectiveModel(provider.id, cfg.model)
+            val supportsThinking = provider.supportsThinkingToggle
+            val thinkingActive = supportsThinking && cfg.thinkingEnabled
+
+            return JsonObject().apply {
+                addProperty("model", modelId)
+                add("messages", messages)
+                add("tools", toolDefs)
+                addProperty("tool_choice", "auto")
+                addProperty("stream", cfg.streamEnabled)
+                if (supportsThinking) {
+                    add(
+                        "thinking",
+                        JsonObject().apply {
+                            addProperty("type", if (cfg.thinkingEnabled) "enabled" else "disabled")
+                        }
+                    )
+                    if (cfg.thinkingEnabled) {
+                        addProperty(
+                            "reasoning_effort",
+                            LlmProviderRegistry.normalizeReasoningEffort(cfg.reasoningEffort)
+                        )
+                    }
+                }
+                if (!thinkingActive && !LlmProviderRegistry.isReasoningModel(modelId)) {
+                    addProperty("temperature", cfg.temperature.coerceIn(0f, 1.5f))
+                }
+            }
+        }
     }
 }

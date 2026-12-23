@@ -22,7 +22,9 @@ data class LlmProviderPreset(
     val defaultBaseUrl: String,
     val defaultModel: String,
     val suggestedModels: List<Pair<String, String>>,
-    val apiKeyPlaceholder: String
+    val apiKeyPlaceholder: String,
+    val lockToDefaultModel: Boolean = false,
+    val supportsThinkingToggle: Boolean = false
 )
 
 /**
@@ -35,18 +37,42 @@ data class ProviderCredential(
 )
 
 object LlmProviderRegistry {
+    const val DEEPSEEK_PROVIDER_ID = "deepseek"
+    const val DEEPSEEK_LATEST_MODEL_ID = "deepseek-flash"
+    const val DEEPSEEK_LATEST_MODEL_NAME = "DeepSeek-V4.1-Flash-1214"
+    const val OPENROUTER_DEEPSEEK_LATEST_MODEL_ID = "deepseek/deepseek-v4.1-flash-1214"
+    const val SILICONFLOW_DEEPSEEK_LATEST_MODEL_ID = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+
+    val THINKING_EFFORT_OPTIONS: List<Pair<String, String>> = listOf(
+        "low" to "低（快）",
+        "high" to "高（默认）",
+        "max" to "极深（Max）"
+    )
+
+    private val LEGACY_OPENROUTER_DEEPSEEK_MODELS = setOf(
+        "deepseek/deepseek-chat-v3-0324",
+        "deepseek/deepseek-chat",
+        "deepseek/deepseek-r1"
+    )
+
+    private val LEGACY_SILICONFLOW_DEEPSEEK_MODELS = setOf(
+        "deepseek-ai/DeepSeek-V3",
+        "deepseek-ai/DeepSeek-R1"
+    )
+
     val providers: List<LlmProviderPreset> = listOf(
         LlmProviderPreset(
-            id = "deepseek",
+            id = DEEPSEEK_PROVIDER_ID,
             name = "DeepSeek 官方",
             shortName = "DeepSeek",
             defaultBaseUrl = "https://api.deepseek.com",
-            defaultModel = "deepseek-chat",
+            defaultModel = DEEPSEEK_LATEST_MODEL_ID,
             suggestedModels = listOf(
-                "deepseek-chat" to "DeepSeek-V3（工具快）",
-                "deepseek-reasoner" to "DeepSeek-R1（深度思考）"
+                DEEPSEEK_LATEST_MODEL_ID to "$DEEPSEEK_LATEST_MODEL_NAME（仅限最新）"
             ),
-            apiKeyPlaceholder = "前往 platform.deepseek.com 创建 sk- 密钥"
+            apiKeyPlaceholder = "前往 platform.deepseek.com 创建 sk- 密钥",
+            lockToDefaultModel = true,
+            supportsThinkingToggle = true
         ),
         LlmProviderPreset(
             id = "openai",
@@ -67,10 +93,9 @@ object LlmProviderRegistry {
             name = "OpenRouter",
             shortName = "OpenRouter",
             defaultBaseUrl = "https://openrouter.ai/api/v1",
-            defaultModel = "deepseek/deepseek-chat-v3-0324",
+            defaultModel = OPENROUTER_DEEPSEEK_LATEST_MODEL_ID,
             suggestedModels = listOf(
-                "deepseek/deepseek-chat-v3-0324" to "DeepSeek V3",
-                "deepseek/deepseek-r1" to "DeepSeek R1",
+                OPENROUTER_DEEPSEEK_LATEST_MODEL_ID to "$DEEPSEEK_LATEST_MODEL_NAME（最新）",
                 "google/gemini-2.5-flash" to "Gemini 2.5 Flash",
                 "anthropic/claude-3.7-sonnet" to "Claude 3.7 Sonnet"
             ),
@@ -81,10 +106,9 @@ object LlmProviderRegistry {
             name = "硅基流动",
             shortName = "硅基流动",
             defaultBaseUrl = "https://api.siliconflow.cn/v1",
-            defaultModel = "deepseek-ai/DeepSeek-V3",
+            defaultModel = SILICONFLOW_DEEPSEEK_LATEST_MODEL_ID,
             suggestedModels = listOf(
-                "deepseek-ai/DeepSeek-V3" to "DeepSeek-V3",
-                "deepseek-ai/DeepSeek-R1" to "DeepSeek-R1",
+                SILICONFLOW_DEEPSEEK_LATEST_MODEL_ID to "$DEEPSEEK_LATEST_MODEL_NAME（最新）",
                 "Qwen/Qwen2.5-72B-Instruct" to "Qwen2.5-72B"
             ),
             apiKeyPlaceholder = "硅基流动 API Key (sk-...)"
@@ -155,10 +179,58 @@ object LlmProviderRegistry {
         providers.firstOrNull { it.id == id } ?: providers.first()
 
     /**
+     * Resolves the effective model ID for a provider.
+     * For locked providers (e.g. DeepSeek official), always forces the latest model ID.
+     */
+    fun resolveEffectiveModel(providerId: String?, requestedModel: String?): String {
+        val preset = findById(providerId)
+        if (preset.lockToDefaultModel) return preset.defaultModel
+        return requestedModel?.trim()?.ifBlank { preset.defaultModel } ?: preset.defaultModel
+    }
+
+    /**
+     * Upgrades legacy DeepSeek V3/R1 preset IDs on third-party providers during config migration.
+     */
+    internal fun migrateLegacyDeepSeekPresetModel(providerId: String, rawModel: String): String {
+        val trimmed = rawModel.trim()
+        return when (providerId) {
+            DEEPSEEK_PROVIDER_ID -> DEEPSEEK_LATEST_MODEL_ID
+            "openrouter" -> if (trimmed.lowercase() in LEGACY_OPENROUTER_DEEPSEEK_MODELS) {
+                OPENROUTER_DEEPSEEK_LATEST_MODEL_ID
+            } else {
+                trimmed.ifBlank { OPENROUTER_DEEPSEEK_LATEST_MODEL_ID }
+            }
+            "siliconflow" -> if (trimmed in LEGACY_SILICONFLOW_DEEPSEEK_MODELS) {
+                SILICONFLOW_DEEPSEEK_LATEST_MODEL_ID
+            } else {
+                trimmed.ifBlank { SILICONFLOW_DEEPSEEK_LATEST_MODEL_ID }
+            }
+            else -> resolveEffectiveModel(providerId, trimmed)
+        }
+    }
+
+    fun normalizeReasoningEffort(effort: String?): String {
+        return when (effort?.trim()?.lowercase()) {
+            "low", "minimal" -> "low"
+            "max", "ultra" -> "max"
+            else -> "high"
+        }
+    }
+
+    fun formatModelBadge(providerId: String, modelId: String): String {
+        val effective = resolveEffectiveModel(providerId, modelId)
+        return if (providerId == DEEPSEEK_PROVIDER_ID && effective == DEEPSEEK_LATEST_MODEL_ID) {
+            "V4.1-Flash-1214"
+        } else {
+            effective
+        }
+    }
+
+    /**
      * Resolves an OpenAI-compatible `/chat/completions` endpoint from any provider base URL.
      * Supports `/v1`, `/v4`, `/v1beta/openai`, `/compatible-mode/v1`, or full endpoint URLs.
      */
-    fun resolveChatCompletionsUrl(rawBaseUrl: String, providerId: String = "deepseek"): String {
+    fun resolveChatCompletionsUrl(rawBaseUrl: String, providerId: String = DEEPSEEK_PROVIDER_ID): String {
         val fallback = findById(providerId).defaultBaseUrl
         val base = rawBaseUrl.trim().trimEnd('/').ifBlank { fallback }
         if (base.endsWith("/chat/completions", ignoreCase = true)) return base
@@ -213,11 +285,13 @@ data class AgentPromptPreset(
 
 data class DeepSeekAgentConfig(
     val configVersion: Int = CURRENT_CONFIG_VERSION,
-    val providerId: String = "deepseek",
+    val providerId: String = LlmProviderRegistry.DEEPSEEK_PROVIDER_ID,
     val apiKey: String = "",
     val baseUrl: String = "https://api.deepseek.com",
-    val model: String = "deepseek-chat",
+    val model: String = LlmProviderRegistry.DEEPSEEK_LATEST_MODEL_ID,
     val streamEnabled: Boolean = true,
+    val thinkingEnabled: Boolean = true,
+    val reasoningEffort: String = "high",
     val temperature: Float = 0.7f,
     val maxToolSteps: Int = 12,
     val providerProfiles: Map<String, ProviderCredential> = emptyMap(),
@@ -228,7 +302,7 @@ data class DeepSeekAgentConfig(
         get() = apiKey.trim().isNotEmpty()
 
     companion object {
-        const val CURRENT_CONFIG_VERSION = 2
+        const val CURRENT_CONFIG_VERSION = 3
     }
 }
 
@@ -387,74 +461,11 @@ class AgentConfigStore(context: Context) {
             gson.fromJson(configFile.readText(Charsets.UTF_8), DeepSeekAgentConfig::class.java)
         }.getOrNull() ?: return DeepSeekAgentConfig()
 
-        val normalized = normalizeConfig(parsed)
+        val normalized = normalizeAgentConfig(parsed)
         if (normalized != parsed) {
             saveConfigSync(normalized)
         }
         return normalized
-    }
-
-    /**
-     * Safely migrates v1 configs (missing new fields in JSON) without losing user API keys
-     * or custom prompts, while auto-upgrading unmodified v1 default search prompts to v2.
-     */
-    @Suppress("SENSELESS_COMPARISON")
-    private fun normalizeConfig(raw: DeepSeekAgentConfig): DeepSeekAgentConfig {
-        val safeProviderId = raw.providerId.takeIf { !it.isNullOrBlank() } ?: "deepseek"
-        val preset = LlmProviderRegistry.findById(safeProviderId)
-        val safeApiKey = raw.apiKey ?: ""
-        val safeBaseUrl = raw.baseUrl.takeIf { !it.isNullOrBlank() } ?: preset.defaultBaseUrl
-        val safeModel = raw.model.takeIf { !it.isNullOrBlank() } ?: preset.defaultModel
-        val safeProfiles = (raw.providerProfiles ?: emptyMap()).toMutableMap()
-        if (safeProviderId !in safeProfiles && safeApiKey.isNotBlank()) {
-            safeProfiles[safeProviderId] = ProviderCredential(
-                apiKey = safeApiKey,
-                baseUrl = safeBaseUrl,
-                model = safeModel
-            )
-        }
-
-        val rawPrompts = raw.prompts ?: AgentPromptConfig()
-        val upgradedPrompts = if (raw.configVersion < DeepSeekAgentConfig.CURRENT_CONFIG_VERSION) {
-            val isLegacySearch = rawPrompts.bookSearchPrompt.trim() ==
-                AgentPromptDefaults.LEGACY_BOOK_SEARCH_STRATEGY_V1.trim()
-            rawPrompts.copy(
-                bookSearchPrompt = if (isLegacySearch) {
-                    AgentPromptDefaults.BOOK_SEARCH_STRATEGY
-                } else {
-                    rawPrompts.bookSearchPrompt.ifBlank { AgentPromptDefaults.BOOK_SEARCH_STRATEGY }
-                },
-                toolRulesPrompt = if (rawPrompts.toolRulesPrompt.contains("12 项") ||
-                    rawPrompts.toolRulesPrompt.contains("仅开放安全受限")
-                ) {
-                    AgentPromptDefaults.TOOL_AND_SERVER_RULES
-                } else {
-                    rawPrompts.toolRulesPrompt.ifBlank { AgentPromptDefaults.TOOL_AND_SERVER_RULES }
-                }
-            )
-        } else {
-            rawPrompts
-        }
-
-        val effectiveStream = if (raw.configVersion < DeepSeekAgentConfig.CURRENT_CONFIG_VERSION) {
-            true
-        } else {
-            raw.streamEnabled
-        }
-
-        return DeepSeekAgentConfig(
-            configVersion = DeepSeekAgentConfig.CURRENT_CONFIG_VERSION,
-            providerId = preset.id,
-            apiKey = safeApiKey,
-            baseUrl = safeBaseUrl,
-            model = safeModel,
-            streamEnabled = effectiveStream,
-            temperature = raw.temperature.takeIf { it in 0f..2f } ?: 0.7f,
-            maxToolSteps = raw.maxToolSteps.takeIf { it in 1..20 } ?: 12,
-            providerProfiles = safeProfiles,
-            prompts = upgradedPrompts,
-            customPresets = raw.customPresets ?: emptyList()
-        )
     }
 
     private fun saveConfigSync(cfg: DeepSeekAgentConfig) {
@@ -482,9 +493,112 @@ class AgentConfigStore(context: Context) {
     }
 
     suspend fun updateConfig(transform: (DeepSeekAgentConfig) -> DeepSeekAgentConfig) {
-        val updated = transform(_config.value).copy(configVersion = DeepSeekAgentConfig.CURRENT_CONFIG_VERSION)
+        val updated = normalizeAgentConfig(
+            transform(_config.value).copy(configVersion = DeepSeekAgentConfig.CURRENT_CONFIG_VERSION)
+        )
         _config.value = updated
         withContext(Dispatchers.IO) { saveConfigSync(updated) }
+    }
+
+    companion object {
+        /**
+         * Safely migrates v1/v2 configs (missing new fields in JSON) without losing user API keys
+         * or custom prompts, upgrades legacy DeepSeek V3/R1 presets to DeepSeek-V4.1-Flash-1214,
+         * and enforces the locked latest model on DeepSeek official provider.
+         */
+        @Suppress("SENSELESS_COMPARISON")
+        internal fun normalizeAgentConfig(raw: DeepSeekAgentConfig): DeepSeekAgentConfig {
+            val safeProviderId = raw.providerId.takeIf { !it.isNullOrBlank() } ?: LlmProviderRegistry.DEEPSEEK_PROVIDER_ID
+            val preset = LlmProviderRegistry.findById(safeProviderId)
+            val safeApiKey = raw.apiKey ?: ""
+            val safeBaseUrl = raw.baseUrl.takeIf { !it.isNullOrBlank() } ?: preset.defaultBaseUrl
+
+            val rawModel = raw.model.takeIf { !it.isNullOrBlank() } ?: preset.defaultModel
+            val safeModel = if (raw.configVersion < 3) {
+                LlmProviderRegistry.migrateLegacyDeepSeekPresetModel(preset.id, rawModel)
+            } else {
+                LlmProviderRegistry.resolveEffectiveModel(preset.id, rawModel)
+            }
+
+            val safeProfiles = (raw.providerProfiles ?: emptyMap()).mapValues { (pId, cred) ->
+                val pPreset = LlmProviderRegistry.findById(pId)
+                val credModelRaw = cred.model.takeIf { !it.isNullOrBlank() } ?: pPreset.defaultModel
+                val credModel = if (raw.configVersion < 3) {
+                    LlmProviderRegistry.migrateLegacyDeepSeekPresetModel(pPreset.id, credModelRaw)
+                } else {
+                    LlmProviderRegistry.resolveEffectiveModel(pPreset.id, credModelRaw)
+                }
+                ProviderCredential(
+                    apiKey = cred.apiKey ?: "",
+                    baseUrl = cred.baseUrl.takeIf { !it.isNullOrBlank() } ?: pPreset.defaultBaseUrl,
+                    model = credModel
+                )
+            }.toMutableMap()
+
+            if (preset.id !in safeProfiles && safeApiKey.isNotBlank()) {
+                safeProfiles[preset.id] = ProviderCredential(
+                    apiKey = safeApiKey,
+                    baseUrl = safeBaseUrl,
+                    model = safeModel
+                )
+            }
+
+            val rawPrompts = raw.prompts ?: AgentPromptConfig()
+            val upgradedPrompts = if (raw.configVersion < 2) {
+                val isLegacySearch = rawPrompts.bookSearchPrompt.trim() ==
+                    AgentPromptDefaults.LEGACY_BOOK_SEARCH_STRATEGY_V1.trim()
+                rawPrompts.copy(
+                    bookSearchPrompt = if (isLegacySearch) {
+                        AgentPromptDefaults.BOOK_SEARCH_STRATEGY
+                    } else {
+                        rawPrompts.bookSearchPrompt.ifBlank { AgentPromptDefaults.BOOK_SEARCH_STRATEGY }
+                    },
+                    toolRulesPrompt = if (rawPrompts.toolRulesPrompt.contains("12 项") ||
+                        rawPrompts.toolRulesPrompt.contains("仅开放安全受限")
+                    ) {
+                        AgentPromptDefaults.TOOL_AND_SERVER_RULES
+                    } else {
+                        rawPrompts.toolRulesPrompt.ifBlank { AgentPromptDefaults.TOOL_AND_SERVER_RULES }
+                    }
+                )
+            } else {
+                rawPrompts
+            }
+
+            val effectiveStream = if (raw.configVersion < 2) {
+                true
+            } else {
+                raw.streamEnabled
+            }
+
+            val effectiveThinking = if (raw.configVersion < 3) {
+                true
+            } else {
+                raw.thinkingEnabled
+            }
+
+            val effectiveEffort = if (raw.configVersion < 3) {
+                "high"
+            } else {
+                LlmProviderRegistry.normalizeReasoningEffort(raw.reasoningEffort)
+            }
+
+            return DeepSeekAgentConfig(
+                configVersion = DeepSeekAgentConfig.CURRENT_CONFIG_VERSION,
+                providerId = preset.id,
+                apiKey = safeApiKey,
+                baseUrl = safeBaseUrl,
+                model = safeModel,
+                streamEnabled = effectiveStream,
+                thinkingEnabled = effectiveThinking,
+                reasoningEffort = effectiveEffort,
+                temperature = raw.temperature.takeIf { it in 0f..2f } ?: 0.7f,
+                maxToolSteps = raw.maxToolSteps.takeIf { it in 1..20 } ?: 12,
+                providerProfiles = safeProfiles,
+                prompts = upgradedPrompts,
+                customPresets = raw.customPresets ?: emptyList()
+            )
+        }
     }
 
     suspend fun applyPreset(preset: AgentPromptPreset) {
