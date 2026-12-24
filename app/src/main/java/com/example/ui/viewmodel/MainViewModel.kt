@@ -935,13 +935,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val currentPrefs = repository.preferences.preferencesFlow.first()
             val result = playbackController.engineManager.previewEdgeVoice(
                 voiceId = voiceId,
-                speechRate = currentPrefs.ttsSpeechRate
+                speechRate = currentPrefs.ttsSpeechRate,
+                prefs = currentPrefs
             )
             _isTestingCustomTts.value = false
             result.onSuccess { latencyMs ->
                 val voiceName = com.example.data.local.TtsVoicePresets.neuralVoices
                     .firstOrNull { it.id == voiceId }?.name ?: voiceId
-                _snackbarMessage.value = "正在试听「$voiceName」（微软官方直连 ${latencyMs} ms）"
+                val route = playbackController.engineManager.lastEdgeRouteLabel
+                _snackbarMessage.value = "正在试听「$voiceName」（$route ${latencyMs} ms）"
             }.onFailure { err ->
                 _snackbarMessage.value = "微软官方语音试听失败：${err.message ?: "请检查网络连接"}"
             }

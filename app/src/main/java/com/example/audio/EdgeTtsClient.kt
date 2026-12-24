@@ -7,7 +7,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.io.ByteArrayOutputStream
-import java.security.MessageDigest
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -20,10 +21,9 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.floor
 
 /**
- * Built-in direct Microsoft Edge Read Aloud WebSocket TTS client.
- * Connects directly to Microsoft's official Edge speech synthesis endpoint with
- * Sec-MS-GEC token generation and automatic HTTP 403 clock-skew recovery —
- * zero external proxy servers or user API keys required.
+ * Built-in direct Microsoft Edge Read Aloud WebSocket TTS client using the
+ * current Sec-MS-GEC v2 DRM token (`2-143.0.3650.75`, CS64 + keyed SHA-256)
+ * with automatic HTTP 403 clock-skew recovery and fast-fail timeout.
  */
 class EdgeTtsClient(private val httpClient: OkHttpClient) {
 
@@ -68,18 +68,12 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
                 lastError = skew
             } catch (e: Throwable) {
                 lastError = e
-                if (attempt == 0) {
-                    try {
-                        Thread.sleep(250L)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        throw e
-                    }
-                }
+                // Do not waste time retrying twice on hard timeout/EOF so caller can fail over fast
+                break
             }
         }
         throw IllegalStateException(
-            lastError?.message ?: "微软 Edge 官方语音连接失败，请检查网络后重试",
+            lastError?.message ?: "微软 Edge 官方语音连接失败",
             lastError
         )
     }
@@ -91,7 +85,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
     ): ByteArray {
         val connectionId = uuidHex()
         val requestId = uuidHex()
-        val secMsGec = generateSecMsGec()
+        val secMsGec = generateSecMsGecV2((System.currentTimeMillis() / 1000.0) + clockSkewSeconds)
         val url = buildString {
             append(WSS_BASE_URL)
             append("?TrustedClientToken=").append(TRUSTED_CLIENT_TOKEN)
@@ -100,14 +94,14 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
             append("&ConnectionId=").append(connectionId)
         }
 
+        // Do NOT manually force Accept-Encoding on OkHttp WebSocket (OkHttp manages permessage-deflate)
         val request = Request.Builder()
             .url(url)
             .header("Pragma", "no-cache")
             .header("Cache-Control", "no-cache")
             .header("Origin", EDGE_ORIGIN)
             .header("User-Agent", EDGE_USER_AGENT)
-            .header("Accept-Encoding", "gzip, deflate, br")
-            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
             .header("Cookie", "muid=${generateMuid()};")
             .build()
 
@@ -125,7 +119,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
                     append("Content-Type:application/json; charset=utf-8\r\n")
                     append("Path:speech.config\r\n\r\n")
                     append(
-                        """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"$outputFormat"}}}}"""
+                        """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"false"},"outputFormat":"$outputFormat"}}}}"""
                     )
                     append("\r\n")
                 }
@@ -170,6 +164,11 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
                 }
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                latch.countDown()
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 latch.countDown()
             }
@@ -186,7 +185,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
                 }
                 val msg = when {
                     httpCode != null -> "微软 Edge 官方语音握手失败 (HTTP $httpCode)"
-                    !t.message.isNullOrBlank() -> "微软 Edge 官方语音连接异常：${t.message}"
+                    !t.message.isNullOrBlank() -> "微软 Edge 官方语音连接中断：${t.message}"
                     else -> "微软 Edge 官方语音连接失败"
                 }
                 errorRef.compareAndSet(null, IllegalStateException(msg, t))
@@ -204,7 +203,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
 
         if (!completed) {
             ws.cancel()
-            throw IllegalStateException("微软 Edge 官方语音合成超时，请检查网络连接")
+            throw IllegalStateException("微软 Edge 语音直连超时（${SYNTHESIS_TIMEOUT_SECONDS}s）")
         }
 
         val err = errorRef.get()
@@ -215,20 +214,9 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
 
         val result = synchronized(audioStream) { audioStream.toByteArray() }
         if (result.size <= 128) {
-            throw IllegalStateException("微软 Edge 官方语音未返回有效音频，请稍后重试")
+            throw IllegalStateException("微软 Edge 语音直连未返回音频流（可能被当前网络阻断）")
         }
         return result
-    }
-
-    private fun generateSecMsGec(): String {
-        val currentUnixSec = (System.currentTimeMillis() / 1000.0) + clockSkewSeconds
-        val winSec = currentUnixSec + WIN_EPOCH_SECONDS
-        val roundedWinSec = floor(winSec / 300.0).toLong() * 300L
-        val fileTimeTicks = roundedWinSec * SECONDS_TO_WIN_TICKS
-        val payload = "${fileTimeTicks}${TRUSTED_CLIENT_TOKEN}"
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(payload.toByteArray(Charsets.US_ASCII))
-        return digest.joinToString("") { "%02X".format(Locale.US, it) }
     }
 
     private fun adjustClockSkewFromServerDate(serverDateHeader: String?): Boolean {
@@ -241,7 +229,9 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
 
         val serverSec = parsedDate.time / 1000.0
         val localSec = System.currentTimeMillis() / 1000.0
-        clockSkewSeconds = serverSec - localSec
+        val delta = serverSec - localSec
+        if (kotlin.math.abs(delta - clockSkewSeconds) < 2.0) return false
+        clockSkewSeconds = delta
         return true
     }
 
@@ -331,7 +321,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
         private const val TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
         private const val CHROMIUM_FULL_VERSION = "143.0.3650.75"
         private const val CHROMIUM_MAJOR_VERSION = "143"
-        private const val SEC_MS_GEC_VERSION = "1-$CHROMIUM_FULL_VERSION"
+        private const val SEC_MS_GEC_VERSION = "2-$CHROMIUM_FULL_VERSION"
         private const val WSS_BASE_URL =
             "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
         private const val EDGE_ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
@@ -342,6 +332,233 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
         private const val WIN_EPOCH_SECONDS = 11644473600L
         private const val SECONDS_TO_WIN_TICKS = 10_000_000L
         private const val MAX_CHUNK_CHARS = 800
-        private const val SYNTHESIS_TIMEOUT_SECONDS = 22L
+        private const val SYNTHESIS_TIMEOUT_SECONDS = 9L
+
+        // ==================== Sec-MS-GEC v2 DRM Implementation (CS64 + Keyed SHA-256) ====================
+        private val SHA256_INITIAL = intArrayOf(
+            0x6A09E667, 0xBB67AE85.toInt(), 0x3C6EF372, 0xA54FF53A.toInt(),
+            0x510E527F, 0x9B05688C.toInt(), 0x1F83D9AB, 0x5BE0CD19
+        )
+        private val SHA256_STATE = intArrayOf(
+            0xFD9FBEA2.toInt(), 0x91243CE7.toInt(), 0xBE499094.toInt(), 0xCD2E1E0A.toInt(),
+            0x6C006F49, 0x04BD35AB, 0xFEB0A7E4.toInt(), 0x03EFFBD2
+        )
+        private val SHA256_SCHEDULE = intArrayOf(
+            0xEB24BF9E.toInt(), 0x1558691F, 0xA0C09EE2.toInt(), 0x0CFA32BA,
+            0xA622EE8C.toInt(), 0xD1DD9491.toInt(), 0xC0DD25A0.toInt(), 0xF9E70AB6.toInt(),
+            0xF0C31573.toInt(), 0x7058CE4E, 0x7188E606, 0x00E5AB33,
+            0xD258B060.toInt(), 0x72766564
+        )
+        private val SHA256_K = intArrayOf(
+            0x428A2F98, 0x71374491, 0xB5C0FBCF.toInt(), 0xE9B5DBA5.toInt(),
+            0x3956C25B, 0x59F111F1, 0x923F82A4.toInt(), 0xAB1C5ED5.toInt(),
+            0xD807AA98.toInt(), 0x12835B01, 0x243185BE, 0x550C7DC3,
+            0x72BE5D74, 0x80DEB1FE.toInt(), 0x9BDC06A7.toInt(), 0xC19BF174.toInt(),
+            0xE49B69C1.toInt(), 0xEFBE4786.toInt(), 0x0FC19DC6, 0x240CA1CC,
+            0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+            0x983E5152.toInt(), 0xA831C66D.toInt(), 0xB00327C8.toInt(), 0xBF597FC7.toInt(),
+            0xC6E00BF3.toInt(), 0xD5A79147.toInt(), 0x06CA6351, 0x14292967,
+            0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13,
+            0x650A7354, 0x766A0ABB, 0x81C2C92E.toInt(), 0x92722C85.toInt(),
+            0xA2BFE8A1.toInt(), 0xA81A664B.toInt(), 0xC24B8B70.toInt(), 0xC76C51A3.toInt(),
+            0xD192E819.toInt(), 0xD6990624.toInt(), 0xF40E3585.toInt(), 0x106AA070,
+            0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5,
+            0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+            0x748F82EE, 0x78A5636F, 0x84C87814.toInt(), 0x8CC70208.toInt(),
+            0x90BEFFFA.toInt(), 0xA4506CEB.toInt(), 0xBEF9A3F7.toInt(), 0xC67178F2.toInt()
+        )
+        private const val SHA256_ADJUSTMENT = 0xC9DC06A7.toInt()
+        private val SHA256_K_BLOCK = SHA256_K.copyOf().apply { this[14] = SHA256_ADJUSTMENT }
+        private const val SIGMA0_ADJUSTMENT = 0x059C0B80
+        private const val SIGMA1_ADJUSTMENT = 0x000B92C0
+
+        private val CS64_COEFFS = arrayOf(
+            intArrayOf(0xE82E91B1.toInt(), 0xB32700D0.toInt()),
+            intArrayOf(0x44DE24C6, 0x88DFF51D.toInt()),
+            intArrayOf(0x3BEB65BC, 0x29514038),
+            intArrayOf(0xC89C5933.toInt(), 0xB328CBDF.toInt()),
+            intArrayOf(0x8D1EC211.toInt(), 0xD405B4D5.toInt()),
+            intArrayOf(0x314EF5D5, 0x26E55F3C),
+            intArrayOf(0xE92491B1.toInt(), 0x607801C6),
+            intArrayOf(0xF0A5B9D5.toInt(), 0x82B2C1FB.toInt()),
+            intArrayOf(0x06064CF3, 0xFA51A3DA.toInt()),
+            intArrayOf(0xDA79FA60.toInt(), 0x207CC464),
+            intArrayOf(0xBED20560.toInt(), 0x3C3C74F3),
+            intArrayOf(0x89F9C9F8.toInt(), 0xD2D14B61.toInt()),
+            intArrayOf(0x35FA38C6, 0xBB04A2C1.toInt()),
+            intArrayOf(0xCB49E3C6.toInt(), 0xC5626167.toInt())
+        )
+        private const val CS64_FACTOR = 0x82893933.toInt()
+        private const val CS64_ADJ0 = 0xF2F90B1A.toInt()
+        private const val CS64_ADJ1 = 0x0B1A0000
+
+        private fun rotr(x: Int, n: Int): Int = (x ushr n) or (x shl (32 - n))
+        private fun rol16(x: Int): Int = (x shl 16) or (x ushr 16)
+        private fun sigma0(x: Int): Int = rotr(x, 7) xor rotr(x, 18) xor (x ushr 3)
+        private fun sigma1(x: Int): Int = rotr(x, 17) xor rotr(x, 19) xor (x ushr 10)
+
+        private fun sha256Rounds(state: IntArray, words: IntArray, firstRound: Int): IntArray {
+            var a = state[0]; var b = state[1]; var c = state[2]; var d = state[3]
+            var e = state[4]; var f = state[5]; var g = state[6]; var h = state[7]
+            val k = if (firstRound == 14) SHA256_K_BLOCK else SHA256_K
+            for (i in firstRound until 64) {
+                val s1 = rotr(e, 6) xor rotr(e, 11) xor rotr(e, 25)
+                val ch = g xor (e and (f xor g))
+                val t1 = h + s1 + ch + k[i] + words[i]
+                val s0 = rotr(a, 2) xor rotr(a, 13) xor rotr(a, 22)
+                val maj = (a and b) or (c and (a or b))
+                val t2 = s0 + maj
+                h = g; g = f; f = e; e = d + t1
+                d = c; c = b; b = a; a = t1 + t2
+            }
+            return intArrayOf(a, b, c, d, e, f, g, h)
+        }
+
+        private fun expandSchedule(words: IntArray, firstWord: Int) {
+            for (i in firstWord until 64) {
+                words[i] = sigma1(words[i - 2]) + words[i - 7] + sigma0(words[i - 15]) + words[i - 16]
+            }
+        }
+
+        private fun sha256Init(data: ByteArray): IntArray {
+            val words = IntArray(64)
+            words[14] = ((data[0].toInt() and 0xFF) shl 16) or
+                ((data[1].toInt() and 0xFF) shl 8) or
+                (data[2].toInt() and 0xFF)
+            words[15] = ((data[3].toInt() and 0xFF) shl 24) or
+                ((data[4].toInt() and 0xFF) shl 16) or
+                ((data[5].toInt() and 0xFF) shl 8) or
+                (data[6].toInt() and 0xFF)
+            for (i in 16 until 30) {
+                var value = SHA256_SCHEDULE[i - 16]
+                if (i - 2 >= 14) {
+                    val s1 = sigma1(words[i - 2])
+                    value += if (i == 16) (s1 xor SIGMA1_ADJUSTMENT) else s1
+                }
+                if (i - 7 >= 14) value += words[i - 7]
+                if (i - 15 >= 14) {
+                    val s0 = sigma0(words[i - 15])
+                    value += if (i == 29) (s0 xor SIGMA0_ADJUSTMENT) else s0
+                }
+                words[i] = value
+            }
+            words[30] = sigma1(words[28]) + words[23] + sigma0(words[15]) + words[14] +
+                SHA256_ADJUSTMENT - SHA256_K[14]
+            expandSchedule(words, 31)
+            val working = sha256Rounds(SHA256_STATE, words, 14)
+            return IntArray(8) { idx -> SHA256_INITIAL[idx] + working[idx] }
+        }
+
+        private fun sha256DigestV2(data: ByteArray): ByteArray {
+            val totalLen = 57L + data.size
+            val tailLen = data.size - 7
+            val zeroPadLen = (((55L - totalLen) % 64L + 64L) % 64L).toInt()
+            val padded = ByteArray(tailLen + 1 + zeroPadLen + 8)
+            System.arraycopy(data, 7, padded, 0, tailLen)
+            padded[tailLen] = 0x80.toByte()
+            val bitLen = totalLen * 8L
+            for (b in 0 until 8) {
+                padded[padded.size - 1 - b] = ((bitLen ushr (b * 8)) and 0xFF).toByte()
+            }
+
+            var state = sha256Init(data)
+            val bb = ByteBuffer.wrap(padded).order(ByteOrder.BIG_ENDIAN)
+            val words = IntArray(64)
+            var off = 0
+            while (off < padded.size) {
+                for (i in 0 until 16) words[i] = bb.getInt(off + i * 4)
+                expandSchedule(words, 16)
+                val working = sha256Rounds(state, words, 0)
+                for (i in 0 until 8) state[i] += working[i]
+                off += 64
+            }
+            val out = ByteBuffer.allocate(32).order(ByteOrder.BIG_ENDIAN)
+            for (s in state) out.putInt(s)
+            return out.array()
+        }
+
+        private fun cs64Digest(data: ByteArray, digest: ByteArray): ByteArray {
+            val dgBuf = ByteBuffer.wrap(digest).order(ByteOrder.LITTLE_ENDIAN)
+            val keyA = dgBuf.getInt(0) or 1
+            val keyB = dgBuf.getInt(4) or 1
+            val factorA = keyA * CS64_FACTOR
+            val factorB = keyB * CS64_FACTOR
+
+            val prefixed = ByteArray(1 + data.size)
+            System.arraycopy(data, 0, prefixed, 1, data.size)
+            val pad4 = (4 - (prefixed.size % 4)) % 4
+            val padded = prefixed.copyOf(prefixed.size + pad4)
+            val wordCountRaw = padded.size / 4
+            val wordCount = if (wordCountRaw % 2 == 1) wordCountRaw + 1 else wordCountRaw
+            val pBuf = ByteBuffer.wrap(padded).order(ByteOrder.LITTLE_ENDIAN)
+
+            val totalPairs = CS64_COEFFS.size + wordCount
+            val terms = IntArray(totalPairs)
+            val offsets = IntArray(totalPairs)
+            for (i in CS64_COEFFS.indices) {
+                terms[i] = CS64_COEFFS[i][0] * (if (i % 2 == 0) factorA else factorB)
+                offsets[i] = CS64_COEFFS[i][1]
+            }
+            for (i in 0 until wordCount) {
+                val w = if (i < wordCountRaw) pBuf.getInt(i * 4) else 0
+                var term = w * (if (i % 2 == 0) keyA else keyB)
+                var off = rol16(w) * (if (i % 2 == 0) 0xEF0569FB.toInt() else 0xC31713DB.toInt())
+                if (i == 0) {
+                    term += CS64_ADJ0 * factorA
+                    off += CS64_ADJ1
+                }
+                terms[CS64_COEFFS.size + i] = term
+                offsets[CS64_COEFFS.size + i] = off
+            }
+
+            var swapAcc = 0
+            var swapLast = 0
+            var state = 0
+            var acc = 0
+            var i = 0
+            while (i < totalPairs) {
+                val x = terms[i]
+                val y = terms[i + 1]
+                var t = rol16(offsets[i] + x)
+                var q = t * 0x76F50F34
+                swapAcc += rol16(q) * 0xC3EFEA97.toInt() + q
+
+                t = rol16(offsets[i + 1] + y)
+                q = t * 0x1881CE3C
+                swapLast = rol16(q) * 0x35BD1EC9 + q
+                swapAcc += swapLast
+
+                state = state * keyA + x
+                state = rol16(state) * 0xCF98B111.toInt()
+                state = rol16(state) * 0x87085B9F.toInt()
+                state = rol16(state) * 0x12CEB96D
+                state = rol16(state) * 0x257E1D83
+                acc += state
+
+                t = state * keyB + y
+                t = rol16(t) * 0xA27416F5.toInt()
+                t = rol16(t) * 0xD38396FF.toInt()
+                state = rol16(rol16(t) * 0x7C932B89) * 0xBFA49F69.toInt()
+                acc += state
+                i += 2
+            }
+
+            val out = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            out.putInt(swapLast xor state)
+            out.putInt(swapAcc xor acc)
+            return out.array()
+        }
+
+        internal fun generateSecMsGecV2(unixSec: Double): String {
+            val winSec = unixSec + WIN_EPOCH_SECONDS
+            val roundedWinSec = floor(winSec / 300.0).toLong() * 300L
+            val fileTimeTicks = roundedWinSec * SECONDS_TO_WIN_TICKS
+            val data = "${fileTimeTicks}${TRUSTED_CLIENT_TOKEN}".toByteArray(Charsets.US_ASCII)
+            val digest = sha256DigestV2(data)
+            val cs64 = cs64Digest(data, digest)
+            val csHex = cs64.joinToString("") { "%02X".format(Locale.US, it) }
+            val dgHex = digest.joinToString("") { "%02X".format(Locale.US, it) }
+            return "$csHex-$dgHex"
+        }
     }
 }

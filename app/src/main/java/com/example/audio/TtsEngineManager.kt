@@ -50,7 +50,16 @@ class TtsEngineManager(private val context: Context) {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
-    private val edgeTtsClient = EdgeTtsClient(httpClient)
+    private val edgeDirectClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+    private val edgeTtsClient = EdgeTtsClient(edgeDirectClient)
+    @Volatile
+    private var preferVpsEdgeRelay: Boolean = false
+    @Volatile
+    var lastEdgeRouteLabel: String = "微软官方直连"
+        private set
 
     private val audioCacheDir: File by lazy {
         File(context.cacheDir, "tts_audio").apply { mkdirs() }
@@ -344,13 +353,7 @@ class TtsEngineManager(private val context: Context) {
         }
     }
 
-    private fun speakWithOnlineTts(
-        text: String,
-        lookaheadParagraphs: List<String>,
-        prefs: AppPreferences,
-        onBufferingChanged: (Boolean) -> Unit,
-        onError: (String) -> Unit
-    ) {
+    private fun scheduleLookaheadPrefetch(lookaheadParagraphs: List<String>, prefs: AppPreferences) {
         lookaheadParagraphs.take(3).forEach { nextText ->
             val trimmed = nextText.trim()
             if (trimmed.isNotEmpty()) {
@@ -363,13 +366,29 @@ class TtsEngineManager(private val context: Context) {
                 }
             }
         }
+    }
+
+    private fun speakWithOnlineTts(
+        text: String,
+        lookaheadParagraphs: List<String>,
+        prefs: AppPreferences,
+        onBufferingChanged: (Boolean) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val currentCached = File(audioCacheDir, "${cacheKey(prefs, text)}.audio")
+        val hasCurrentCache = currentCached.exists() && currentCached.length() > 128L
+        if (hasCurrentCache) {
+            scheduleLookaheadPrefetch(lookaheadParagraphs, prefs)
+        }
 
         currentPlaybackJob = scope.launch {
-            val cached = File(audioCacheDir, "${cacheKey(prefs, text)}.audio")
-            if (!cached.exists()) {
+            if (!hasCurrentCache) {
                 withContext(Dispatchers.Main) { onBufferingChanged(true) }
             }
             val result = runCatching { fetchOrGetCachedAudioFile(text, prefs) }
+            if (result.isSuccess && !hasCurrentCache) {
+                scheduleLookaheadPrefetch(lookaheadParagraphs, prefs)
+            }
             withContext(Dispatchers.Main) {
                 onBufferingChanged(false)
                 result.onSuccess { audioFile ->
@@ -419,11 +438,18 @@ class TtsEngineManager(private val context: Context) {
     suspend fun previewEdgeVoice(
         voiceId: String,
         speechRate: Float = 1.0f,
+        prefs: AppPreferences? = null,
         sampleText: String = "你好，这是内置的微软官方语音试听，无需配置外部接口，开箱即可流畅听书。"
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val started = System.currentTimeMillis()
-            val bytes = edgeTtsClient.synthesize(sampleText, voiceId.ifBlank { "zh-CN-XiaoxiaoNeural" })
+            val resolvedVoice = voiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
+            val bytes = if (prefs != null) {
+                requestEdgeTtsProxy(sampleText, prefs.copy(neuralVoiceId = resolvedVoice))
+            } else {
+                lastEdgeRouteLabel = "微软官方直连"
+                edgeTtsClient.synthesize(sampleText, resolvedVoice)
+            }
             require(bytes.size > 128) { "微软官方语音返回音频数据为空" }
             val latency = System.currentTimeMillis() - started
             val previewFile = File(audioCacheDir, "edge_voice_preview.audio")
@@ -499,9 +525,75 @@ class TtsEngineManager(private val context: Context) {
         }
     }
 
+    private fun requestEdgeTtsViaVps(text: String, voice: String, prefs: AppPreferences): ByteArray {
+        val baseUrl = prefs.mcpServerUrl.trim().trimEnd('/')
+        require(prefs.isCloudApproved && baseUrl.isNotEmpty()) {
+            "当前设备未绑定已审批服务器，无法启用云端中转"
+        }
+        val payload = gson.toJson(mapOf("text" to text, "voice" to voice))
+        val req = Request.Builder()
+            .url("$baseUrl/api/tts/edge")
+            .header("Accept", "audio/mpeg")
+            .header("X-Device-Id", prefs.deviceId.trim())
+            .header("Authorization", "Bearer ${prefs.deviceToken.trim()}")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = runCatching { resp.body?.string()?.take(180) }.getOrNull().orEmpty()
+                error("服务器 Edge-TTS 中转失败 (HTTP ${resp.code})${if (errBody.isNotBlank()) ": $errBody" else ""}")
+            }
+            val bytes = resp.body?.bytes() ?: error("服务器 Edge-TTS 中转返回空音频")
+            require(bytes.size > 128) { "服务器 Edge-TTS 中转返回音频数据过小" }
+            return bytes
+        }
+    }
+
     private fun requestEdgeTtsProxy(text: String, prefs: AppPreferences): ByteArray {
         val voice = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
-        return edgeTtsClient.synthesize(text, voice)
+        val canUseVps = prefs.isCloudApproved
+
+        if (preferVpsEdgeRelay && canUseVps) {
+            val vpsResult = runCatching { requestEdgeTtsViaVps(text, voice, prefs) }
+            if (vpsResult.isSuccess) {
+                lastEdgeRouteLabel = "服务器极速中转"
+                return vpsResult.getOrThrow()
+            }
+            // VPS relay failed transiently; fall back to direct once
+            val directResult = runCatching { edgeTtsClient.synthesize(text, voice) }
+            if (directResult.isSuccess) {
+                preferVpsEdgeRelay = false
+                lastEdgeRouteLabel = "微软官方直连"
+                return directResult.getOrThrow()
+            }
+            throw IllegalStateException(
+                vpsResult.exceptionOrNull()?.message
+                    ?: directResult.exceptionOrNull()?.message
+                    ?: "微软 Edge 语音连接失败"
+            )
+        }
+
+        val directResult = runCatching { edgeTtsClient.synthesize(text, voice) }
+        if (directResult.isSuccess) {
+            lastEdgeRouteLabel = "微软官方直连"
+            return directResult.getOrThrow()
+        }
+
+        if (canUseVps) {
+            val vpsResult = runCatching { requestEdgeTtsViaVps(text, voice, prefs) }
+            if (vpsResult.isSuccess) {
+                preferVpsEdgeRelay = true
+                lastEdgeRouteLabel = "服务器极速中转"
+                return vpsResult.getOrThrow()
+            }
+            throw IllegalStateException(
+                "微软直连与服务器中转均失败：${vpsResult.exceptionOrNull()?.message ?: directResult.exceptionOrNull()?.message}"
+            )
+        }
+
+        val errMsg = directResult.exceptionOrNull()?.message ?: "微软 Edge 语音直连失败"
+        throw IllegalStateException("$errMsg（建议开启代理、绑定服务器中转，或切换为本地系统语音）")
     }
 
     private fun requestCustomHttpTts(text: String, prefs: AppPreferences): ByteArray {

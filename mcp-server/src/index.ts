@@ -18,6 +18,7 @@ import {
   fetchFanqieChaptersMobile,
 } from "./bookSearchEngine.js";
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
+import { synthesizeEdgeTts } from "./edgeTts.js";
 import { resolveHostedCoverFile, setBookCover } from "./bookCover.js";
 import { AudioJobManager } from "./audioJobs.js";
 import { ColabHeadlessDispatcher, normalizeEnginePreference } from "./colabDispatcher.js";
@@ -1430,6 +1431,27 @@ adminApp.post("/audio/colab-stop", async (_req: Request, res: Response) => {
 setInterval(() => {
   colabDispatcher.runWatchdogCheck().catch(() => {});
 }, 5 * 60 * 1000).unref();
+
+app.post("/api/tts/edge", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const text = typeof req.body?.text === "string" ? req.body.text : "";
+    const voice =
+      typeof req.body?.voice === "string" && req.body.voice.trim()
+        ? req.body.voice.trim()
+        : "zh-CN-XiaoxiaoNeural";
+    if (!text.trim()) {
+      res.status(400).json({ ok: false, error: "朗读文本不能为空" });
+      return;
+    }
+    const audioBuf = await synthesizeEdgeTts(text, voice);
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Content-Length", String(audioBuf.length));
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.send(audioBuf);
+  } catch (err: any) {
+    res.status(502).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
 
 // Colab worker heartbeat callback (updates progress & triggers instant Drive audio sync)
 app.post("/api/audio/jobs/:jobId/heartbeat", mcpAuthMiddleware, async (req: Request, res: Response) => {
