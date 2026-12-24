@@ -779,6 +779,165 @@ class BookRepository(
     private fun sanitizeCacheName(raw: String): String =
         raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "book" }
 
+    data class BookAudioStatusSnapshot(
+        val bookId: String,
+        val cloudAudioIndices: Set<Int> = emptySet(),
+        val localCachedIndices: Set<Int> = emptySet(),
+        val chapterTitles: Map<Int, String> = emptyMap(),
+        val syncedFromServer: Boolean = false
+    ) {
+        val allDownloadedOrSynthesized: Set<Int>
+            get() = cloudAudioIndices + localCachedIndices
+    }
+
+    suspend fun loadBookAudioStatus(
+        bookId: String,
+        refreshRemote: Boolean = true
+    ): BookAudioStatusSnapshot = withContext(Dispatchers.IO) {
+        val chapterDao = database.chapterDao()
+        val bookDao = database.bookDao()
+        var chapters = chapterDao.getChapterSummariesOnce(bookId)
+        val cloudSet = LinkedHashSet<Int>()
+        val localSet = LinkedHashSet<Int>()
+        val titleMap = LinkedHashMap<Int, String>()
+
+        for (ch in chapters) {
+            titleMap[ch.chapterIndex] = ch.title
+            if (ch.hasCloudAudio) cloudSet.add(ch.chapterIndex)
+            val localFile = ch.audioLocalPath?.let { File(it) }
+            if (localFile != null && localFile.exists() && localFile.length() > 256L) {
+                localSet.add(ch.chapterIndex)
+            }
+        }
+
+        // Also scan book's local audio cache directory in case files exist before Room chapter rows
+        val safeBookDir = File(chapterAudioCacheDir, sanitizeCacheName(bookId))
+        if (safeBookDir.exists() && safeBookDir.isDirectory) {
+            safeBookDir.listFiles()?.forEach { f ->
+                if (f.isFile && !f.name.endsWith(".tmp") && f.length() > 256L) {
+                    val m = Regex("^ch_(\\d+)\\.").find(f.name)
+                    m?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { idx ->
+                        localSet.add(idx)
+                    }
+                }
+            }
+        }
+
+        var syncedFromServer = false
+        val prefs = preferences.preferencesFlow.first()
+        if (refreshRemote && prefs.isCloudApproved && prefs.mcpServerUrl.isNotBlank() && prefs.deviceToken.isNotBlank()) {
+            val remoteRes = handleAuthFailure(
+                mcpClient.fetchBookAudioList(
+                    baseUrl = prefs.mcpServerUrl,
+                    deviceId = prefs.deviceId,
+                    deviceToken = prefs.deviceToken,
+                    bookId = bookId
+                )
+            )
+            val remote = remoteRes.getOrNull()
+            if (remote != null && remote.ok) {
+                syncedFromServer = true
+                val remoteIndices = remote.audios.map { it.chapterIndex }.toSet()
+                val remoteByIdx = remote.audios.associateBy { it.chapterIndex }
+
+                // Sync Room chapter rows with authoritative server audio inventory
+                val removedOnServer = cloudSet.filter { it !in remoteIndices }
+                if (removedOnServer.isNotEmpty()) {
+                    chapterDao.clearChaptersAudio(bookId, removedOnServer)
+                }
+                for (audio in remote.audios) {
+                    if (audio.chapterTitle.isNotBlank() && !titleMap.containsKey(audio.chapterIndex)) {
+                        titleMap[audio.chapterIndex] = audio.chapterTitle
+                    }
+                    chapterDao.updateChapterAudio(
+                        bookId = bookId,
+                        chapterIndex = audio.chapterIndex,
+                        hasCloudAudio = true,
+                        durationMs = audio.durationMs,
+                        voiceLabel = audio.voiceLabel.ifBlank { "云端精制音轨" },
+                        alignmentMode = audio.alignmentMode.ifBlank { null }
+                    )
+                }
+                cloudSet.clear()
+                cloudSet.addAll(remoteIndices)
+                bookDao.updateAudioChaptersCount(bookId, remoteIndices.size)
+                // Re-read if any titles updated
+                if (chapters.isEmpty() && remoteByIdx.isNotEmpty()) {
+                    chapters = chapterDao.getChapterSummariesOnce(bookId)
+                    chapters.forEach { titleMap[it.chapterIndex] = it.title }
+                }
+            }
+        }
+
+        BookAudioStatusSnapshot(
+            bookId = bookId,
+            cloudAudioIndices = cloudSet,
+            localCachedIndices = localSet,
+            chapterTitles = titleMap,
+            syncedFromServer = syncedFromServer
+        )
+    }
+
+    suspend fun deleteChapterAudios(
+        bookId: String,
+        chapterIndices: List<Int>,
+        deleteCloudToo: Boolean
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val cleaned = chapterIndices.filter { it >= 0 }.distinct().sorted()
+        if (cleaned.isEmpty()) return@withContext Result.success(0)
+
+        runCatching {
+            val chapterDao = database.chapterDao()
+            val bookDao = database.bookDao()
+
+            // 1. Delete local cached audio files for each target chapter
+            val safeBookDir = File(chapterAudioCacheDir, sanitizeCacheName(bookId))
+            for (idx in cleaned) {
+                val ch = chapterDao.getChapter(bookId, idx)
+                ch?.audioLocalPath?.let { path ->
+                    runCatching { File(path).delete() }
+                }
+                if (safeBookDir.exists() && safeBookDir.isDirectory) {
+                    safeBookDir.listFiles()?.forEach { f ->
+                        if (f.isFile && f.name.startsWith("ch_${idx}.")) {
+                            runCatching { f.delete() }
+                        }
+                    }
+                }
+            }
+
+            if (deleteCloudToo) {
+                val prefs = preferences.preferencesFlow.first()
+                if (prefs.isCloudApproved && prefs.mcpServerUrl.isNotBlank() && prefs.deviceToken.isNotBlank()) {
+                    val remoteDel = handleAuthFailure(
+                        mcpClient.deleteBookChapterAudio(
+                            baseUrl = prefs.mcpServerUrl,
+                            deviceId = prefs.deviceId,
+                            deviceToken = prefs.deviceToken,
+                            bookId = bookId,
+                            chapterIndices = cleaned,
+                            clearAll = false
+                        )
+                    )
+                    if (remoteDel.isFailure) {
+                        throw remoteDel.exceptionOrNull() ?: IllegalStateException("云端音频删除失败")
+                    }
+                    chapterDao.clearChaptersAudio(bookId, cleaned)
+                    val remaining = remoteDel.getOrNull()?.remainingAudioCount
+                        ?: chapterDao.countCloudAudioChapters(bookId)
+                    bookDao.updateAudioChaptersCount(bookId, remaining)
+                } else {
+                    chapterDao.clearChaptersAudio(bookId, cleaned)
+                    bookDao.updateAudioChaptersCount(bookId, chapterDao.countCloudAudioChapters(bookId))
+                }
+            } else {
+                // Local cache only
+                chapterDao.clearChaptersAudioLocalPaths(bookId, cleaned)
+            }
+            cleaned.size
+        }
+    }
+
     private fun trimChapterAudioCacheIfNeeded(keepFile: File) {
         val allFiles = chapterAudioCacheDir.walkTopDown().filter { it.isFile && !it.name.endsWith(".tmp") }.toList()
         val total = allFiles.sumOf { it.length() }

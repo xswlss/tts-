@@ -935,10 +935,39 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
       await cloudStorage.uploadBookFiles(book, store);
     }
     const latestBook = store.getBook(bookId) ?? book;
-    const chapterStart = Number(req.body?.chapterStart ?? 0);
     const maxIdx = Math.max(0, (latestBook.totalChapters || 1) - 1);
-    const defaultEnd = Math.min(maxIdx, chapterStart + 9);
-    const chapterEnd = Math.min(maxIdx, Number(req.body?.chapterEnd ?? defaultEnd));
+    const rawTargets = Array.isArray(req.body?.targetChapterIndices)
+      ? (req.body.targetChapterIndices as unknown[])
+          .map((v) => Math.floor(Number(v)))
+          .filter((n) => Number.isFinite(n) && n >= 0 && n <= maxIdx)
+      : null;
+
+    const requestedIndices: number[] =
+      rawTargets && rawTargets.length > 0
+        ? Array.from(new Set(rawTargets)).sort((a, b) => a - b)
+        : (() => {
+            const chapterStart = Math.max(0, Math.min(maxIdx, Math.floor(Number(req.body?.chapterStart ?? 0))));
+            const defaultEnd = Math.min(maxIdx, chapterStart + 9);
+            const chapterEnd = Math.max(chapterStart, Math.min(maxIdx, Math.floor(Number(req.body?.chapterEnd ?? defaultEnd))));
+            return Array.from({ length: chapterEnd - chapterStart + 1 }, (_, i) => chapterStart + i);
+          })();
+
+    // Anti-duplicate routing layer 2: skip chapters that already have audio OR are actively queued
+    const existingSet = new Set(store.listChapterAudioForBook(latestBook.id).map((a) => a.chapterIndex));
+    const activeQueuedSet = audioJobs.getActiveQueuedChapters(latestBook.id);
+    const filteredIndices = requestedIndices.filter((idx) => !existingSet.has(idx) && !activeQueuedSet.has(idx));
+    const skippedExistingCount = requestedIndices.length - filteredIndices.length;
+
+    if (filteredIndices.length === 0) {
+      res.json({
+        ok: true,
+        skippedAll: true,
+        skippedExistingCount,
+        autoDispatched: false,
+        message: "所选章节均已压制或正在队列中，已自动拦截避免重复消耗算力喵~",
+      });
+      return;
+    }
 
     const enginePreference = normalizeEnginePreference(
       typeof req.body?.enginePreference === "string" ? req.body.enginePreference : "auto"
@@ -949,17 +978,101 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
       bookTitle: latestBook.title,
       cloudFilePath: latestBook.cloudFilePath,
       cloudChaptersJsonPath: latestBook.cloudChaptersJsonPath,
-      chapterStart,
-      chapterEnd,
+      chapterStart: filteredIndices[0],
+      chapterEnd: filteredIndices[filteredIndices.length - 1],
+      targetChapterIndices: filteredIndices,
+      skippedExistingCount,
       voiceId: typeof req.body?.voiceId === "string" ? req.body.voiceId : undefined,
       voiceLabel: typeof req.body?.voiceLabel === "string" ? req.body.voiceLabel : undefined,
       enginePreference,
     });
-    // Automatically boot Colab T4 headlessly in background on VPS!
+    // Automatically boot Colab GPU headlessly in background on VPS!
     colabDispatcher.triggerQueueProcessing();
-    res.json({ ok: true, autoDispatched: true, ...result });
+    res.json({
+      ok: true,
+      autoDispatched: true,
+      skippedAll: false,
+      skippedExistingCount,
+      ...result,
+    });
   } catch (err: any) {
     res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+// Delete a single non-running audio synthesis order record
+app.delete("/api/audio/jobs/:jobId", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const jobId = String(req.params.jobId ?? "").trim();
+  const result = audioJobs.deleteJob(jobId);
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json({ ok: true, deletedJobId: jobId });
+});
+
+// Bulk-clear audio synthesis order records by status (e.g. completed / failed / stalled)
+app.post("/api/audio/jobs/clear", deviceAuthMiddleware, (req: Request, res: Response) => {
+  const rawStatuses = Array.isArray(req.body?.statuses)
+    ? (req.body.statuses as unknown[]).map((s) => String(s))
+    : ["completed", "failed", "stalled"];
+  const valid = rawStatuses.filter(
+    (s): s is "pending" | "completed" | "failed" | "stalled" =>
+      s === "pending" || s === "completed" || s === "failed" || s === "stalled"
+  );
+  const removedCount = audioJobs.clearJobsByStatus(valid);
+  res.json({ ok: true, removedCount });
+});
+
+// Delete selected (or all) synthesized cloud chapter audios for a book so users can manage storage or re-synthesize
+app.delete("/api/books/:id/audio", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = String(req.params.id ?? "").trim();
+    const book = store.getBook(bookId);
+    if (!book) {
+      res.status(404).json({ ok: false, error: `未找到书籍 ${bookId}` });
+      return;
+    }
+    const clearAll = Boolean(req.body?.clearAll) || String(req.query.clearAll ?? "") === "1";
+    const bodyIndices = Array.isArray(req.body?.chapterIndices)
+      ? (req.body.chapterIndices as unknown[])
+          .map((n) => Math.floor(Number(n)))
+          .filter((n) => Number.isFinite(n) && n >= 0)
+      : [];
+    const queryIdxRaw = req.query.chapterIndex;
+    const queryIdx =
+      typeof queryIdxRaw === "string" && queryIdxRaw.trim() !== ""
+        ? Math.floor(Number(queryIdxRaw))
+        : null;
+
+    const removedRecords: ReturnType<typeof store.deleteChapterAudio> = [];
+    if (clearAll) {
+      removedRecords.push(...store.deleteChapterAudio(bookId));
+    } else if (bodyIndices.length > 0) {
+      for (const idx of Array.from(new Set(bodyIndices))) {
+        removedRecords.push(...store.deleteChapterAudio(bookId, idx));
+      }
+    } else if (queryIdx !== null && Number.isFinite(queryIdx) && queryIdx >= 0) {
+      removedRecords.push(...store.deleteChapterAudio(bookId, queryIdx));
+    } else {
+      res.status(400).json({ ok: false, error: "请指定要删除的 chapterIndices 或设置 clearAll=true" });
+      return;
+    }
+
+    for (const rec of removedRecords) {
+      if (rec.cloudAudioPath) {
+        await cloudStorage.deleteRelativeFile(rec.cloudAudioPath).catch(() => {});
+      }
+    }
+
+    res.json({
+      ok: true,
+      bookId,
+      deletedCount: removedRecords.length,
+      remainingAudioCount: store.getChapterAudioCount(bookId),
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message ?? String(err) });
   }
 });
 

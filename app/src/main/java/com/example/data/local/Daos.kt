@@ -143,6 +143,40 @@ interface ChapterDao {
     @Query("UPDATE chapters SET audioLocalPath = NULL WHERE bookId = :bookId AND chapterIndex = :chapterIndex")
     suspend fun clearChapterAudioLocalPath(bookId: String, chapterIndex: Int)
 
+    @Query("UPDATE chapters SET audioLocalPath = NULL WHERE bookId = :bookId AND chapterIndex IN (:chapterIndices)")
+    suspend fun clearChaptersAudioLocalPaths(bookId: String, chapterIndices: List<Int>)
+
+    @Query(
+        """
+        UPDATE chapters
+        SET hasCloudAudio = 0,
+            audioDurationMs = 0,
+            audioVoiceLabel = NULL,
+            audioLocalPath = NULL,
+            audioAlignmentJson = NULL,
+            audioAlignmentMode = NULL
+        WHERE bookId = :bookId AND chapterIndex IN (:chapterIndices)
+        """
+    )
+    suspend fun clearChaptersAudio(bookId: String, chapterIndices: List<Int>)
+
+    @Query(
+        """
+        UPDATE chapters
+        SET hasCloudAudio = 0,
+            audioDurationMs = 0,
+            audioVoiceLabel = NULL,
+            audioLocalPath = NULL,
+            audioAlignmentJson = NULL,
+            audioAlignmentMode = NULL
+        WHERE bookId = :bookId
+        """
+    )
+    suspend fun clearAllChaptersAudioForBook(bookId: String)
+
+    @Query("SELECT COUNT(*) FROM chapters WHERE bookId = :bookId AND hasCloudAudio = 1")
+    suspend fun countCloudAudioChapters(bookId: String): Int
+
     @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
     suspend fun getAllChaptersOnce(bookId: String): List<ChapterEntity>
 

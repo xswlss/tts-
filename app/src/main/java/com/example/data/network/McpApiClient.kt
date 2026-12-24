@@ -3,6 +3,7 @@ package com.example.data.network
 import com.example.data.local.BookEntity
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -39,6 +40,8 @@ data class AudioSynthJobDto(
     val bookTitle: String = "",
     val chapterStart: Int = 0,
     val chapterEnd: Int = 0,
+    val targetChapterIndices: List<Int>? = null,
+    val skippedExistingCount: Int = 0,
     val voiceId: String = "sweet_girl_v1",
     val voiceLabel: String = "甜美少女音(CosyVoice2)",
     val enginePreference: String? = "auto",
@@ -66,9 +69,44 @@ data class AudioJobsListResponse(
 data class CreateAudioJobResponse(
     val ok: Boolean = false,
     val autoDispatched: Boolean = false,
+    val skippedAll: Boolean = false,
+    val skippedExistingCount: Int = 0,
+    val message: String? = null,
     val job: AudioSynthJobDto? = null,
     val uploadedToDrive: Boolean = false,
     val colabNotebookUrl: String = ""
+)
+
+data class ClearAudioJobsResponse(
+    val ok: Boolean = false,
+    val removedCount: Int = 0
+)
+
+data class DeleteBookAudioResponse(
+    val ok: Boolean = false,
+    val bookId: String = "",
+    val deletedCount: Int = 0,
+    val remainingAudioCount: Int = 0
+)
+
+data class BookAudioItemDto(
+    val chapterIndex: Int = 0,
+    val chapterTitle: String = "",
+    val durationMs: Long = 0L,
+    val voiceLabel: String = "",
+    val alignmentMode: String = "",
+    val cuesCount: Int = 0,
+    val mimeType: String = "",
+    val fileSizeBytes: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
+data class BookAudioListResponse(
+    val ok: Boolean = false,
+    val bookId: String = "",
+    val audioChaptersCount: Int = 0,
+    @SerializedName(value = "chapters", alternate = ["audios"])
+    val audios: List<BookAudioItemDto> = emptyList()
 )
 
 data class ColabUsageStatusDto(
@@ -284,7 +322,7 @@ class McpApiClient {
             "POST" -> builder.post((jsonBody ?: "{}").toRequestBody(jsonMediaType))
             "PUT" -> builder.put((jsonBody ?: "{}").toRequestBody(jsonMediaType))
             "PATCH" -> builder.patch((jsonBody ?: "{}").toRequestBody(jsonMediaType))
-            "DELETE" -> builder.delete()
+            "DELETE" -> if (jsonBody != null) builder.delete(jsonBody.toRequestBody(jsonMediaType)) else builder.delete()
             else -> builder.get()
         }
         return builder.build()
@@ -853,19 +891,23 @@ class McpApiClient {
         chapterStart: Int,
         chapterEnd: Int,
         voiceLabel: String = "甜美少女音(CosyVoice2)",
-        enginePreference: String = "auto"
+        enginePreference: String = "auto",
+        targetChapterIndices: List<Int>? = null
     ): Result<CreateAudioJobResponse> = withContext(Dispatchers.IO) {
         if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
             return@withContext Result.failure(IllegalStateException("请先在「云端连接」绑定服务端"))
         }
         runCatching {
-            val payload = mapOf(
+            val payload = linkedMapOf<String, Any>(
                 "bookId" to bookId,
                 "chapterStart" to chapterStart,
                 "chapterEnd" to chapterEnd,
                 "voiceLabel" to voiceLabel,
                 "enginePreference" to enginePreference
             )
+            if (!targetChapterIndices.isNullOrEmpty()) {
+                payload["targetChapterIndices"] = targetChapterIndices
+            }
             val req = buildRequest(
                 baseUrl,
                 "/api/audio/jobs",
@@ -878,6 +920,117 @@ class McpApiClient {
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "提交音频制作任务失败")
                 gson.fromJson(bodyStr, CreateAudioJobResponse::class.java) ?: CreateAudioJobResponse()
+            }
+        }
+    }
+
+    suspend fun deleteAudioJob(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        jobId: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先绑定服务端"))
+        }
+        runCatching {
+            val encodedId = URLEncoder.encode(jobId.trim(), "UTF-8")
+            val req = buildRequest(
+                baseUrl,
+                "/api/audio/jobs/$encodedId",
+                deviceId,
+                deviceToken,
+                method = "DELETE"
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "删除压制任务记录失败")
+                true
+            }
+        }
+    }
+
+    suspend fun clearAudioJobs(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        statuses: List<String>
+    ): Result<ClearAudioJobsResponse> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先绑定服务端"))
+        }
+        runCatching {
+            val req = buildRequest(
+                baseUrl,
+                "/api/audio/jobs/clear",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(mapOf("statuses" to statuses))
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "批量清理压制记录失败")
+                gson.fromJson(bodyStr, ClearAudioJobsResponse::class.java) ?: ClearAudioJobsResponse()
+            }
+        }
+    }
+
+    suspend fun fetchBookAudioList(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String
+    ): Result<BookAudioListResponse> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先绑定服务端"))
+        }
+        runCatching {
+            val encodedId = URLEncoder.encode(bookId.trim(), "UTF-8")
+            val req = buildRequest(
+                baseUrl,
+                "/api/books/$encodedId/audio",
+                deviceId,
+                deviceToken,
+                method = "GET"
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "获取书籍云端音频清单失败")
+                gson.fromJson(bodyStr, BookAudioListResponse::class.java) ?: BookAudioListResponse()
+            }
+        }
+    }
+
+    suspend fun deleteBookChapterAudio(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String,
+        chapterIndices: List<Int>,
+        clearAll: Boolean = false
+    ): Result<DeleteBookAudioResponse> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("请先绑定服务端"))
+        }
+        runCatching {
+            val encodedId = URLEncoder.encode(bookId.trim(), "UTF-8")
+            val payload = mapOf(
+                "chapterIndices" to chapterIndices,
+                "clearAll" to clearAll
+            )
+            val req = buildRequest(
+                baseUrl,
+                "/api/books/$encodedId/audio",
+                deviceId,
+                deviceToken,
+                method = "DELETE",
+                jsonBody = gson.toJson(payload)
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "删除云端章节音频失败")
+                gson.fromJson(bodyStr, DeleteBookAudioResponse::class.java) ?: DeleteBookAudioResponse()
             }
         }
     }

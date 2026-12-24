@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -428,6 +430,7 @@ fun BookDetailAiSheet(
     onReadNow: () -> Unit,
     onListenNow: () -> Unit,
     onDownloadOffline: (() -> Unit)? = null,
+    onQuickSynthAudio: (() -> Unit)? = null,
     onSaveAiReview: (tags: List<String>, summary: String, warnings: String, rating: Float) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -668,18 +671,47 @@ fun BookDetailAiSheet(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Spacer(Modifier.height(14.dp))
 
-            if (!book.isLocal && onDownloadOffline != null) {
-                OutlinedButton(
-                    onClick = onDownloadOffline,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .testTag("sheet_download_offline_button"),
-                    shape = RoundedCornerShape(22.dp)
+            val showOffline = !book.isLocal && onDownloadOffline != null
+            val showQuickSynth = !book.isLocal && onQuickSynthAudio != null
+            if (showOffline || showQuickSynth) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("一键整本离线下载到手机")
+                    if (showOffline) {
+                        OutlinedButton(
+                            onClick = onDownloadOffline!!,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("sheet_download_offline_button"),
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp)
+                        ) {
+                            Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("整本离线", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (showQuickSynth) {
+                        OutlinedButton(
+                            onClick = onQuickSynthAudio!!,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("sheet_quick_synth_button"),
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp)
+                        ) {
+                            Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (book.audioChaptersCount > 0) "压制语音 (${book.audioChaptersCount})" else "压制语音",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
                 Spacer(Modifier.height(10.dp))
             }

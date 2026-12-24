@@ -24,6 +24,19 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+enum class ChapterCraftAudioState {
+    READY_LOCAL,
+    CLOUD_ONLY,
+    NOT_CRAFTED
+}
+
+data class ChapterCraftInfo(
+    val state: ChapterCraftAudioState = ChapterCraftAudioState.NOT_CRAFTED,
+    val voiceLabel: String = "喵音精制 · CosyVoice 2",
+    val isCloudApproved: Boolean = false,
+    val isLocalOnlyBook: Boolean = false
+)
+
 class TtsPlaybackController(
     private val context: Context,
     private val repository: BookRepository
@@ -54,12 +67,19 @@ class TtsPlaybackController(
         }
         scope.launch {
             repository.preferences.preferencesFlow.collect { prefs ->
+                val availableEngines = buildList {
+                    add(TtsEngineType.SYSTEM_TTS)
+                    if (prefs.edgeProxyUrl.isNotBlank()) add(TtsEngineType.EDGE_TTS_PROXY)
+                    if (prefs.azureApiKey.isNotBlank()) add(TtsEngineType.AZURE_SPEECH)
+                    if (prefs.customTtsUrl.isNotBlank()) add(TtsEngineType.CUSTOM_HTTP)
+                }
                 _state.update { current ->
                     current.copy(
                         engineType = prefs.ttsEngineType,
                         voiceId = if (prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP) prefs.customTtsVoice else prefs.neuralVoiceId,
                         speechRate = prefs.ttsSpeechRate,
-                        voiceDisplayName = resolveVoiceDisplayName(prefs, current.availableSystemVoices)
+                        voiceDisplayName = resolveVoiceDisplayName(prefs, current.availableSystemVoices),
+                        availableEngines = availableEngines
                     )
                 }
                 engineManager.updateSpeechRate(prefs.ttsSpeechRate)
@@ -562,6 +582,87 @@ class TtsPlaybackController(
             }
             if (_state.value.isPlaying) {
                 playCurrentParagraph()
+            }
+        }
+    }
+
+    suspend fun inspectCurrentChapterCraftInfo(refreshRemote: Boolean = true): ChapterCraftInfo {
+        val s = _state.value
+        val prefs = repository.preferences.preferencesFlow.first()
+        if (s.bookId.isBlank()) {
+            return ChapterCraftInfo(
+                state = ChapterCraftAudioState.NOT_CRAFTED,
+                isCloudApproved = prefs.isCloudApproved,
+                isLocalOnlyBook = true
+            )
+        }
+        val book = repository.getBookById(s.bookId)
+        val isLocalOnly = book == null || book.isLocal || book.id.startsWith("builtin_")
+        val snap = repository.loadBookAudioStatus(
+            bookId = s.bookId,
+            refreshRemote = refreshRemote && prefs.isCloudApproved && !isLocalOnly
+        )
+        val chapter = getCurrentBookChapters().firstOrNull { it.chapterIndex == s.chapterIndex }
+        val voiceLabel = chapter?.audioVoiceLabel?.takeIf { it.isNotBlank() } ?: "喵音精制 · CosyVoice 2"
+        val craftState = when {
+            s.chapterIndex in snap.localCachedIndices -> ChapterCraftAudioState.READY_LOCAL
+            s.chapterIndex in snap.cloudAudioIndices -> ChapterCraftAudioState.CLOUD_ONLY
+            else -> ChapterCraftAudioState.NOT_CRAFTED
+        }
+        return ChapterCraftInfo(
+            state = craftState,
+            voiceLabel = voiceLabel,
+            isCloudApproved = prefs.isCloudApproved,
+            isLocalOnlyBook = isLocalOnly
+        )
+    }
+
+    suspend fun downloadCurrentChapterCraftAudio(): Result<ChapterCraftInfo> {
+        val s = _state.value
+        if (s.bookId.isBlank()) {
+            return Result.failure(IllegalStateException("当前未加载书籍"))
+        }
+        val resolved = repository.resolveChapterAudio(
+            bookId = s.bookId,
+            chapterIndex = s.chapterIndex,
+            forceCheckRemote = true
+        )
+        return if (resolved != null) {
+            Result.success(inspectCurrentChapterCraftInfo(refreshRemote = false))
+        } else {
+            Result.failure(IllegalStateException("未能从云端缓存本章臻音，请检查网络连接后重试喵~"))
+        }
+    }
+
+    fun switchToChapterCraftAudio(onComplete: (Boolean) -> Unit = {}) {
+        val s = _state.value
+        if (s.bookId.isBlank()) {
+            onComplete(false)
+            return
+        }
+        scope.launch {
+            repository.preferences.updateTtsSettings(preferCloudChapterAudio = true)
+            val prefs = repository.preferences.preferencesFlow.first()
+            val resolved = repository.resolveChapterAudio(
+                bookId = s.bookId,
+                chapterIndex = s.chapterIndex,
+                forceCheckRemote = false
+            )
+            if (resolved != null) {
+                engineManager.stopCurrent()
+                startChapterAudioPlayback(
+                    bookId = s.bookId,
+                    chapterIndex = s.chapterIndex,
+                    chapterTitle = s.chapterTitle,
+                    totalChapters = s.totalChapters,
+                    paragraphs = s.paragraphs,
+                    startParagraph = s.currentParagraphIndex,
+                    resolvedAudio = resolved,
+                    prefs = prefs
+                )
+                onComplete(true)
+            } else {
+                onComplete(false)
             }
         }
     }

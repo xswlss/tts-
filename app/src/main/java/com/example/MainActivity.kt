@@ -77,6 +77,7 @@ import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.BookTransitionOverlay
 import com.example.ui.components.ExpandableReadingAnalyticsOverlay
 import com.example.ui.components.FloatingAudioOrbOverlay
+import com.example.ui.components.QuickAudioSynthBottomSheet
 import com.example.ui.components.rememberBookTransitionController
 import com.example.ui.screens.AgentChatScreen
 import com.example.ui.screens.AgentSettingsScreen
@@ -151,6 +152,7 @@ private fun AiFreeAudioBookRoot(
     var showAnalyticsOverlay by remember { mutableStateOf(false) }
     var analyticsOriginBounds by remember { mutableStateOf<Rect?>(null) }
     var analyticsInitialBookId by remember { mutableStateOf<String?>(null) }
+    var quickSynthTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
 
     // 3D Hardcover Flip Shared-Element Transition state (keeps Bookshelf mounted & stationary underneath)
     val bookTransitionController = rememberBookTransitionController()
@@ -331,6 +333,9 @@ private fun AiFreeAudioBookRoot(
                                     )
                                 },
                                 onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
+                                onQuickSynthAudio = { bookId, chapterIdx ->
+                                    quickSynthTarget = bookId to chapterIdx
+                                },
                                 onNavigateToMcp = { selectedTab = 1 },
                                 onOpenAgentChat = {
                                     navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
@@ -441,6 +446,9 @@ private fun AiFreeAudioBookRoot(
             AudioPlayerScreen(
                 controller = mainViewModel.playbackController,
                 onCollapse = { navController.popBackStack() },
+                onQuickSynthAudio = { bookId, chapterIdx ->
+                    quickSynthTarget = bookId to chapterIdx
+                },
                 onViewOriginalText = { id, chIdx, paraIdx ->
                     val targetBook = allBooks.firstOrNull { it.id == id }
                     selectedTab = 0
@@ -497,6 +505,24 @@ private fun AiFreeAudioBookRoot(
                 viewModel = agentViewModel,
                 onBack = { navController.popBackStack() }
             )
+        }
+    }
+
+    quickSynthTarget?.let { (targetBookId, targetChapterIdx) ->
+        val targetBook = allBooks.firstOrNull { it.id == targetBookId }
+        if (targetBook != null) {
+            QuickAudioSynthBottomSheet(
+                book = targetBook,
+                viewModel = mainViewModel,
+                initialChapterIndex = targetChapterIdx,
+                onDismiss = { quickSynthTarget = null },
+                onOpenFullStudio = {
+                    quickSynthTarget = null
+                    navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
+                }
+            )
+        } else {
+            quickSynthTarget = null
         }
     }
 

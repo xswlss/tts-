@@ -106,6 +106,7 @@ fun BookshelfScreen(
     viewModel: MainViewModel,
     onOpenReader: (book: BookEntity, originBoundsInRoot: Rect?, showCoverBadges: Boolean) -> Unit,
     onStartListening: (String) -> Unit,
+    onQuickSynthAudio: ((bookId: String, chapterIndex: Int) -> Unit)? = null,
     onNavigateToMcp: () -> Unit,
     onOpenAgentChat: () -> Unit = {},
     hiddenBookId: String? = null,
@@ -615,6 +616,14 @@ fun BookshelfScreen(
                 detailBook = null
                 viewModel.recordBookSwitch(latestBook.id)
                 onStartListening(latestBook.id)
+            },
+            onQuickSynthAudio = if (!latestBook.isLocal && !latestBook.id.startsWith("builtin_") && onQuickSynthAudio != null) {
+                {
+                    detailBook = null
+                    onQuickSynthAudio(latestBook.id, latestBook.currentChapterIndex)
+                }
+            } else {
+                null
             },
             onDownloadOffline = if (!latestBook.isLocal && prefs.isCloudApproved) {
                 {

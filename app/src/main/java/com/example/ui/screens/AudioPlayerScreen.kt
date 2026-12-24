@@ -36,15 +36,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
@@ -77,6 +82,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,6 +103,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.AudioPlaybackMode
 import com.example.audio.AudioPlaybackState
+import com.example.audio.ChapterCraftAudioState
+import com.example.audio.ChapterCraftInfo
 import com.example.audio.TtsPlaybackController
 import com.example.data.local.ChapterEntity
 import com.example.data.local.SleepTimerMode
@@ -108,7 +116,10 @@ import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.rememberCoverAdaptiveTheme
 import com.example.ui.components.rememberSecondaryEntranceDriver
 import com.example.ui.components.staggeredMenuEntrance
+import com.example.ui.theme.MewcpBellGold
+import com.example.ui.theme.MewcpWarmWood
 import com.example.ui.theme.TomatoRed
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -116,11 +127,13 @@ import java.util.Locale
 fun AudioPlayerScreen(
     controller: TtsPlaybackController,
     onCollapse: () -> Unit,
+    onQuickSynthAudio: ((bookId: String, chapterIndex: Int) -> Unit)? = null,
     onViewOriginalText: (bookId: String, chapterIndex: Int, paragraphIndex: Int) -> Unit
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val adaptiveTheme = rememberCoverAdaptiveTheme(state.coverUrl, state.coverColorSeed)
     val entrance = rememberSecondaryEntranceDriver()
+    val coroutineScope = rememberCoroutineScope()
 
     var showFollowAlongLyrics by remember { mutableStateOf(false) }
     var showVoiceSheet by remember { mutableStateOf(false) }
@@ -128,10 +141,25 @@ fun AudioPlayerScreen(
     var showTimerSheet by remember { mutableStateOf(false) }
     var showChapterSheet by remember { mutableStateOf(false) }
     var bookChapters by remember { mutableStateOf<List<ChapterEntity>>(emptyList()) }
+    var chapterCraftInfo by remember { mutableStateOf(ChapterCraftInfo()) }
+    var isCheckingCraftInfo by remember { mutableStateOf(false) }
+    var isDownloadingCraftAudio by remember { mutableStateOf(false) }
+    var craftActionError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(showChapterSheet, state.bookId) {
         if (showChapterSheet && state.bookId.isNotBlank()) {
             bookChapters = controller.getCurrentBookChapters()
+        }
+    }
+
+    LaunchedEffect(showVoiceSheet, state.bookId, state.chapterIndex) {
+        if (showVoiceSheet && state.bookId.isNotBlank()) {
+            isCheckingCraftInfo = true
+            craftActionError = null
+            chapterCraftInfo = runCatching {
+                controller.inspectCurrentChapterCraftInfo(refreshRemote = true)
+            }.getOrDefault(ChapterCraftInfo())
+            isCheckingCraftInfo = false
         }
     }
 
@@ -205,13 +233,29 @@ fun AudioPlayerScreen(
                 }
             }
 
+            if (onQuickSynthAudio != null && state.bookId.isNotBlank() && !state.bookId.startsWith("builtin_")) {
+                IconButton(
+                    onClick = { onQuickSynthAudio(state.bookId, state.chapterIndex) },
+                    modifier = Modifier
+                        .menuButtonMotion(entrance, index = 3, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                        .testTag("player_quick_synth_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = "压制本章喵音",
+                        tint = MewcpBellGold,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
             IconButton(
                 onClick = {
                     controller.stopAndDismiss()
                     onCollapse()
                 },
                 modifier = Modifier
-                    .menuButtonMotion(entrance, index = 3, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                    .menuButtonMotion(entrance, index = 4, slideOffsetDp = 8.dp, pressedScale = 0.88f)
                     .testTag("player_stop_dismiss_button")
             ) {
                 Icon(
@@ -554,6 +598,51 @@ fun AudioPlayerScreen(
         ) {
             VoiceAndEnginePickerSheet(
                 state = state,
+                craftInfo = chapterCraftInfo,
+                isCheckingCraftInfo = isCheckingCraftInfo,
+                isDownloadingCraftAudio = isDownloadingCraftAudio,
+                craftActionError = craftActionError,
+                onRefreshCraftInfo = {
+                    coroutineScope.launch {
+                        isCheckingCraftInfo = true
+                        craftActionError = null
+                        chapterCraftInfo = runCatching {
+                            controller.inspectCurrentChapterCraftInfo(refreshRemote = true)
+                        }.getOrDefault(chapterCraftInfo)
+                        isCheckingCraftInfo = false
+                    }
+                },
+                onSwitchToCraftAudio = {
+                    controller.switchToChapterCraftAudio { ok ->
+                        if (ok) {
+                            showVoiceSheet = false
+                        } else {
+                            craftActionError = "切换本章臻音失败，请尝试重新缓存喵~"
+                        }
+                    }
+                },
+                onDownloadCraftAudio = {
+                    if (!isDownloadingCraftAudio) {
+                        coroutineScope.launch {
+                            isDownloadingCraftAudio = true
+                            craftActionError = null
+                            controller.downloadCurrentChapterCraftAudio()
+                                .onSuccess { updated ->
+                                    chapterCraftInfo = updated
+                                }
+                                .onFailure { err ->
+                                    craftActionError = err.message ?: "缓存本章臻音失败喵~"
+                                }
+                            isDownloadingCraftAudio = false
+                        }
+                    }
+                },
+                onOpenCraftSynth = if (onQuickSynthAudio != null && state.bookId.isNotBlank()) {
+                    {
+                        showVoiceSheet = false
+                        onQuickSynthAudio(state.bookId, state.chapterIndex)
+                    }
+                } else null,
                 onSelectEngine = { controller.switchEngineAndReplay(it) },
                 onSelectNeuralVoice = { voiceId ->
                     val targetEngine = if (state.engineType == TtsEngineType.SYSTEM_TTS) {
@@ -1236,10 +1325,25 @@ private fun SpeedAdjustSheet(
 @Composable
 private fun VoiceAndEnginePickerSheet(
     state: AudioPlaybackState,
+    craftInfo: ChapterCraftInfo,
+    isCheckingCraftInfo: Boolean,
+    isDownloadingCraftAudio: Boolean,
+    craftActionError: String?,
+    onRefreshCraftInfo: () -> Unit,
+    onSwitchToCraftAudio: () -> Unit,
+    onDownloadCraftAudio: () -> Unit,
+    onOpenCraftSynth: (() -> Unit)?,
     onSelectEngine: (TtsEngineType) -> Unit,
     onSelectNeuralVoice: (String) -> Unit,
     onSelectSystemVoice: (String) -> Unit
 ) {
+    val isCurrentlyPlayingCraft = state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO
+    var showCraftPanel by remember(state.bookId, state.chapterIndex, isCurrentlyPlayingCraft) {
+        mutableStateOf(isCurrentlyPlayingCraft)
+    }
+    val visibleEngines = state.availableEngines.ifEmpty { listOf(TtsEngineType.SYSTEM_TTS) }
+    val displayedEngine = if (state.engineType in visibleEngines) state.engineType else TtsEngineType.SYSTEM_TTS
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1254,11 +1358,39 @@ private fun VoiceAndEnginePickerSheet(
             verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            TtsEngineType.entries.forEach { engine ->
-                val selected = state.engineType == engine
+            // Featured MewCP Pre-synthesized Studio Voice Chip
+            FilterChip(
+                selected = showCraftPanel,
+                onClick = { showCraftPanel = true },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = "喵音精制",
+                        fontWeight = if (showCraftPanel) FontWeight.Bold else FontWeight.Medium
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MewcpWarmWood,
+                    selectedLabelColor = Color.White,
+                    selectedLeadingIconColor = MewcpBellGold
+                ),
+                modifier = Modifier.testTag("voice_engine_craft_audio_chip")
+            )
+
+            visibleEngines.forEach { engine ->
+                val selected = !showCraftPanel && displayedEngine == engine
                 FilterChip(
                     selected = selected,
-                    onClick = { onSelectEngine(engine) },
+                    onClick = {
+                        showCraftPanel = false
+                        onSelectEngine(engine)
+                    },
                     label = {
                         Text(
                             when (engine) {
@@ -1272,14 +1404,29 @@ private fun VoiceAndEnginePickerSheet(
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = TomatoRed,
                         selectedLabelColor = Color.White
-                    )
+                    ),
+                    modifier = Modifier.testTag("voice_engine_${engine.name.lowercase()}_chip")
                 )
             }
         }
 
         Spacer(Modifier.height(12.dp))
 
-        if (state.engineType == TtsEngineType.SYSTEM_TTS) {
+        if (showCraftPanel) {
+            CraftAudioChapterPanel(
+                state = state,
+                craftInfo = craftInfo,
+                isChecking = isCheckingCraftInfo,
+                isDownloading = isDownloadingCraftAudio,
+                errorText = craftActionError,
+                isCurrentlyPlayingCraft = isCurrentlyPlayingCraft,
+                onRefresh = onRefreshCraftInfo,
+                onSwitchToCraft = onSwitchToCraftAudio,
+                onDownloadCraft = onDownloadCraftAudio,
+                onOpenCraftSynth = onOpenCraftSynth
+            )
+            Spacer(Modifier.height(14.dp))
+        } else if (displayedEngine == TtsEngineType.SYSTEM_TTS) {
             Text(
                 text = "已检测本机系统中文语音（若安装了第三方离线语音插件也会自动显示）：",
                 style = MaterialTheme.typography.bodySmall,
@@ -1319,7 +1466,7 @@ private fun VoiceAndEnginePickerSheet(
                     }
                 }
             }
-        } else if (state.engineType == TtsEngineType.CUSTOM_HTTP) {
+        } else if (displayedEngine == TtsEngineType.CUSTOM_HTTP) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -1400,6 +1547,283 @@ private fun VoiceAndEnginePickerSheet(
             }
         }
         Spacer(Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun CraftAudioChapterPanel(
+    state: AudioPlaybackState,
+    craftInfo: ChapterCraftInfo,
+    isChecking: Boolean,
+    isDownloading: Boolean,
+    errorText: String?,
+    isCurrentlyPlayingCraft: Boolean,
+    onRefresh: () -> Unit,
+    onSwitchToCraft: () -> Unit,
+    onDownloadCraft: () -> Unit,
+    onOpenCraftSynth: (() -> Unit)?
+) {
+    val chapterLabel = state.chapterTitle.ifBlank { "第 ${state.chapterIndex + 1} 章" }
+    val statusBadgeText = when {
+        isChecking -> "正在探查本章臻音..."
+        craftInfo.state == ChapterCraftAudioState.READY_LOCAL -> "本机臻音已就绪"
+        craftInfo.state == ChapterCraftAudioState.CLOUD_ONLY -> "云端已备 · 待缓存"
+        else -> "本章尚未炼制"
+    }
+    val statusBadgeColor = when {
+        isChecking -> MaterialTheme.colorScheme.onSurfaceVariant
+        craftInfo.state == ChapterCraftAudioState.READY_LOCAL -> Color(0xFF2E7D32)
+        craftInfo.state == ChapterCraftAudioState.CLOUD_ONLY -> MewcpBellGold
+        else -> MewcpWarmWood
+    }
+    val statusIcon = when (craftInfo.state) {
+        ChapterCraftAudioState.READY_LOCAL -> Icons.Filled.DownloadDone
+        ChapterCraftAudioState.CLOUD_ONLY -> Icons.Filled.CloudDone
+        ChapterCraftAudioState.NOT_CRAFTED -> Icons.Filled.AutoAwesome
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("craft_audio_chapter_panel")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MewcpWarmWood.copy(alpha = 0.14f),
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = null,
+                            tint = statusBadgeColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = craftInfo.voiceLabel,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = statusBadgeColor.copy(alpha = 0.15f)
+                        ) {
+                            Text(
+                                text = statusBadgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = statusBadgeColor,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "当前章节：$chapterLabel",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isChecking && !isDownloading,
+                    modifier = Modifier.testTag("craft_audio_refresh_button")
+                ) {
+                    if (isChecking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MewcpWarmWood
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "刷新本章臻音状态",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = when {
+                    isChecking -> "正在核对本机与云端书阁的本章音轨状态，请稍候喵~"
+                    craftInfo.state == ChapterCraftAudioState.READY_LOCAL && isCurrentlyPlayingCraft ->
+                        "当前正以「喵音精制」母带音质伴读，拥有更自然的停顿、气口与逐句时间轴同步。"
+                    craftInfo.state == ChapterCraftAudioState.READY_LOCAL ->
+                        "本章「喵音精制」音轨已缓存在本机，随时可从当前段落无缝切换聆听。"
+                    craftInfo.state == ChapterCraftAudioState.CLOUD_ONLY ->
+                        "云端书阁已备好本章「喵音精制」母带音轨，缓存至本机后即可一键切换为精制音色。"
+                    craftInfo.isLocalOnlyBook ->
+                        "当前为本机导入或内置指南书籍，暂仅支持云端书架书籍发起云端喵音炼制。"
+                    !craftInfo.isCloudApproved ->
+                        "请先前往「云端连接」绑定并审批服务端后，即可为本章开启喵音精制。"
+                    else ->
+                        "本章尚未在云端炼制「喵音精制」母带音轨，点击下方即可一键加入炼制队列。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            if (!errorText.isNullOrBlank()) {
+                Text(
+                    text = errorText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            if (!isChecking) {
+                when (craftInfo.state) {
+                    ChapterCraftAudioState.READY_LOCAL -> {
+                        if (isCurrentlyPlayingCraft) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF2E7D32).copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("craft_audio_active_badge")
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = null,
+                                        tint = Color(0xFF2E7D32),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "正在聆听喵音精制",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF2E7D32)
+                                    )
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = onSwitchToCraft,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = MewcpWarmWood),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("craft_audio_switch_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.GraphicEq,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "切换至喵音精制",
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    ChapterCraftAudioState.CLOUD_ONLY -> {
+                        Button(
+                            onClick = onDownloadCraft,
+                            enabled = !isDownloading,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MewcpBellGold,
+                                contentColor = Color(0xFF1E2A3A)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("craft_audio_download_button")
+                        ) {
+                            if (isDownloading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color(0xFF1E2A3A)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "正在缓存本章臻音...",
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.CloudDownload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "缓存本章臻音",
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    ChapterCraftAudioState.NOT_CRAFTED -> {
+                        val canLaunchCraft = !craftInfo.isLocalOnlyBook &&
+                            craftInfo.isCloudApproved &&
+                            onOpenCraftSynth != null
+                        Button(
+                            onClick = { onOpenCraftSynth?.invoke() },
+                            enabled = canLaunchCraft,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = MewcpWarmWood),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("craft_audio_open_synth_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = when {
+                                    craftInfo.isLocalOnlyBook -> "仅支持云端书架炼制"
+                                    !craftInfo.isCloudApproved -> "请先完成云端审批"
+                                    else -> "前往炼制本章"
+                                },
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

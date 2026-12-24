@@ -18,6 +18,7 @@ import com.example.data.network.ColabUsageStatusDto
 import com.example.data.network.CreateAudioJobResponse
 import com.example.data.network.McpHealthResponse
 import com.example.data.parser.ImportProgress
+import com.example.data.repository.BookRepository
 import com.example.data.update.AppReleaseInfo
 import com.example.data.update.AppUpdateManager
 import kotlinx.coroutines.Dispatchers
@@ -139,6 +140,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isStoppingColab = MutableStateFlow(false)
     val isStoppingColab: StateFlow<Boolean> = _isStoppingColab.asStateFlow()
+
+    private val _bookAudioStatusMap = MutableStateFlow<Map<String, BookRepository.BookAudioStatusSnapshot>>(emptyMap())
+    val bookAudioStatusMap: StateFlow<Map<String, BookRepository.BookAudioStatusSnapshot>> = _bookAudioStatusMap.asStateFlow()
+
+    private val _isLoadingBookAudioStatus = MutableStateFlow(false)
+    val isLoadingBookAudioStatus: StateFlow<Boolean> = _isLoadingBookAudioStatus.asStateFlow()
+
+    private val _isDeletingAudio = MutableStateFlow(false)
+    val isDeletingAudio: StateFlow<Boolean> = _isDeletingAudio.asStateFlow()
 
     private val _updateState = MutableStateFlow(AppUpdateUiState())
     val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
@@ -1052,7 +1062,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         chapterStart: Int,
         chapterEnd: Int,
         enginePreference: String = "auto",
-        onResult: (Result<CreateAudioJobResponse>) -> Unit
+        targetChapterIndices: List<Int>? = null,
+        onResult: (Result<CreateAudioJobResponse>) -> Unit = {}
     ) {
         viewModelScope.launch {
             val p = repository.preferences.preferencesFlow.first()
@@ -1064,27 +1075,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 bookId = bookId,
                 chapterStart = chapterStart,
                 chapterEnd = chapterEnd,
-                enginePreference = enginePreference
+                enginePreference = enginePreference,
+                targetChapterIndices = targetChapterIndices
             )
             res.onSuccess { created ->
                 if (created.colabNotebookUrl.isNotBlank()) {
                     _colabNotebookUrl.value = created.colabNotebookUrl
                 }
-                created.job?.let { newJob ->
-                    _audioJobs.value = listOf(newJob) + _audioJobs.value.filterNot { it.jobId == newJob.jobId }
-                }
-                _snackbarMessage.value = if (created.autoDispatched) {
-                    "VPS 已在后台按动态最优费率调度 Colab 显卡，可随时锁屏，压完自动关机同步"
-                } else if (created.uploadedToDrive) {
-                    "已入队并推送至 Google Drive"
+                if (created.skippedAll) {
+                    _snackbarMessage.value = created.message?.takeIf { it.isNotBlank() }
+                        ?: "所选章节均已压制或正在队列中，已自动跳过免耗算力喵~"
                 } else {
-                    "已创建任务"
+                    created.job?.let { newJob ->
+                        _audioJobs.value = listOf(newJob) + _audioJobs.value.filterNot { it.jobId == newJob.jobId }
+                    }
+                    val skipHint = if (created.skippedExistingCount > 0) {
+                        "（已自动跳过 ${created.skippedExistingCount} 章已压内容）"
+                    } else ""
+                    _snackbarMessage.value = when {
+                        created.autoDispatched -> "VPS 已按四档动态最优费率调度 Colab 显卡$skipHint，可随时锁屏喵~"
+                        created.uploadedToDrive -> "已入队并推送至 Google Drive$skipHint"
+                        else -> "已创建压制任务$skipHint"
+                    }
                 }
             }.onFailure { err ->
                 _snackbarMessage.value = err.message ?: "创建音频制作任务失败"
             }
             _isCreatingAudioJob.value = false
             onResult(res)
+        }
+    }
+
+    fun refreshBookAudioStatus(bookId: String, refreshRemote: Boolean = true) {
+        if (bookId.isBlank()) return
+        viewModelScope.launch {
+            _isLoadingBookAudioStatus.value = true
+            runCatching {
+                repository.loadBookAudioStatus(bookId, refreshRemote = refreshRemote)
+            }.onSuccess { snap ->
+                _bookAudioStatusMap.update { it + (bookId to snap) }
+            }
+            _isLoadingBookAudioStatus.value = false
+        }
+    }
+
+    fun deleteChapterAudios(
+        bookId: String,
+        chapterIndices: List<Int>,
+        deleteCloudToo: Boolean,
+        onDone: (Boolean) -> Unit = {}
+    ) {
+        if (bookId.isBlank() || chapterIndices.isEmpty()) return
+        viewModelScope.launch {
+            _isDeletingAudio.value = true
+            val res = repository.deleteChapterAudios(bookId, chapterIndices, deleteCloudToo)
+            res.onSuccess { count ->
+                val scopeLabel = if (deleteCloudToo) "云端与本地缓存" else "本地缓存"
+                _snackbarMessage.value = "已删除 $count 章音频（$scopeLabel），空间清爽啦喵~"
+                refreshBookAudioStatus(bookId, refreshRemote = deleteCloudToo)
+                onDone(true)
+            }.onFailure { err ->
+                _snackbarMessage.value = err.message ?: "删除章节音频失败"
+                onDone(false)
+            }
+            _isDeletingAudio.value = false
+        }
+    }
+
+    fun deleteAudioJob(jobId: String) {
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            repository.mcpClient
+                .deleteAudioJob(p.mcpServerUrl, p.deviceId, p.deviceToken, jobId)
+                .onSuccess {
+                    _audioJobs.update { list -> list.filterNot { it.jobId == jobId } }
+                    _snackbarMessage.value = "已删除该条任务记录喵~"
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "删除任务记录失败"
+                }
+        }
+    }
+
+    fun clearAudioJobs(statuses: List<String>) {
+        if (statuses.isEmpty()) return
+        viewModelScope.launch {
+            val p = repository.preferences.preferencesFlow.first()
+            repository.mcpClient
+                .clearAudioJobs(p.mcpServerUrl, p.deviceId, p.deviceToken, statuses)
+                .onSuccess { resp ->
+                    val statusSet = statuses.toSet()
+                    _audioJobs.update { list -> list.filterNot { it.status in statusSet } }
+                    _snackbarMessage.value = if (resp.removedCount > 0) {
+                        "已清理 ${resp.removedCount} 条历史记录喵~"
+                    } else {
+                        "当前没有可清理的历史记录"
+                    }
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "清理任务记录失败"
+                }
         }
     }
 }

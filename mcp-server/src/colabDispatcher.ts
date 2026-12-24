@@ -873,10 +873,19 @@ export class ColabHeadlessDispatcher {
           if (!book) throw new Error(`未找到书籍 ${job.bookId}`);
           await this.cloudStorage.ensureBookLocal(book, this.store);
 
+          // Build exact chapter list (honoring server-deduped targetChapterIndices when provided)
+          const targetIndices: number[] =
+            Array.isArray(job.targetChapterIndices) && job.targetChapterIndices.length > 0
+              ? job.targetChapterIndices
+              : Array.from(
+                  { length: Math.max(0, job.chapterEnd - job.chapterStart + 1) },
+                  (_, k) => job.chapterStart + k
+                );
+
           // Compute exact character count & chunk count for dynamic CU routing
           let totalChars = 0;
           const chapterTexts: string[] = [];
-          for (let i = job.chapterStart; i <= job.chapterEnd; i++) {
+          for (const i of targetIndices) {
             const ch = this.scanner.getLocalChapterContent(book, i);
             if (ch?.content) {
               totalChars += ch.content.length;
@@ -910,7 +919,7 @@ export class ColabHeadlessDispatcher {
           });
 
           let completed = 0;
-          for (let chIdx = job.chapterStart; chIdx <= job.chapterEnd; chIdx++) {
+          for (const chIdx of targetIndices) {
             if (this.stopRequested || Date.now() - startTs > MAX_JOB_MS) {
               throw new Error(this.stopRequested ? "用户已手动停止" : "达到单次最大时长上限，安全停止");
             }

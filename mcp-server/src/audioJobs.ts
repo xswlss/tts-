@@ -27,6 +27,8 @@ export interface AudioSynthJob {
   cloudChaptersJsonPath?: string;
   chapterStart: number;
   chapterEnd: number;
+  targetChapterIndices?: number[];
+  skippedExistingCount?: number;
   voiceId: string;
   voiceLabel: string;
   enginePreference?: AudioEnginePreference;
@@ -147,6 +149,54 @@ export class AudioJobManager {
     }
   }
 
+  getActiveQueuedChapters(bookId: string): Set<number> {
+    const result = new Set<number>();
+    for (const rawJob of Object.values(this.state.jobs)) {
+      const job = this.withStalledCheck(rawJob);
+      if (job.bookId !== bookId) continue;
+      if (job.status !== "pending" && job.status !== "running") continue;
+      if (Array.isArray(job.targetChapterIndices) && job.targetChapterIndices.length > 0) {
+        for (const idx of job.targetChapterIndices) {
+          result.add(idx);
+        }
+      } else {
+        for (let i = job.chapterStart; i <= job.chapterEnd; i++) {
+          result.add(i);
+        }
+      }
+    }
+    return result;
+  }
+
+  deleteJob(jobId: string): { ok: boolean; error?: string } {
+    const existing = this.state.jobs[jobId];
+    if (!existing) {
+      return { ok: false, error: `未找到任务 ${jobId}` };
+    }
+    const checked = this.withStalledCheck(existing);
+    if (checked.status === "running") {
+      return { ok: false, error: "任务正在运行中，请先停止释放显卡后再删除记录" };
+    }
+    delete this.state.jobs[jobId];
+    this.save();
+    return { ok: true };
+  }
+
+  clearJobsByStatus(statuses: AudioJobStatus[]): number {
+    const allowed = new Set<AudioJobStatus>(statuses.filter((s) => s !== "running"));
+    if (allowed.size === 0) return 0;
+    let removed = 0;
+    for (const [id, rawJob] of Object.entries(this.state.jobs)) {
+      const checked = this.withStalledCheck(rawJob);
+      if (allowed.has(checked.status)) {
+        delete this.state.jobs[id];
+        removed++;
+      }
+    }
+    if (removed > 0) this.save();
+    return removed;
+  }
+
   async createJob(input: {
     bookId: string;
     bookTitle: string;
@@ -154,12 +204,32 @@ export class AudioJobManager {
     cloudChaptersJsonPath?: string;
     chapterStart: number;
     chapterEnd: number;
+    targetChapterIndices?: number[];
+    skippedExistingCount?: number;
     voiceId?: string;
     voiceLabel?: string;
     enginePreference?: AudioEnginePreference;
   }): Promise<{ job: AudioSynthJob; uploadedToDrive: boolean; colabNotebookUrl: string }> {
-    const start = Math.max(0, Math.floor(input.chapterStart));
-    const end = Math.max(start, Math.floor(input.chapterEnd));
+    const cleanedTargets = Array.isArray(input.targetChapterIndices)
+      ? Array.from(
+          new Set(
+            input.targetChapterIndices
+              .map((n) => Math.floor(Number(n)))
+              .filter((n) => Number.isFinite(n) && n >= 0)
+          )
+        ).sort((a, b) => a - b)
+      : undefined;
+
+    const start =
+      cleanedTargets && cleanedTargets.length > 0
+        ? cleanedTargets[0]
+        : Math.max(0, Math.floor(input.chapterStart));
+    const end =
+      cleanedTargets && cleanedTargets.length > 0
+        ? cleanedTargets[cleanedTargets.length - 1]
+        : Math.max(start, Math.floor(input.chapterEnd));
+    const totalChapters =
+      cleanedTargets && cleanedTargets.length > 0 ? cleanedTargets.length : end - start + 1;
     const now = Date.now();
     const jobId = `job_${now}_${crypto.randomBytes(3).toString("hex")}`;
 
@@ -171,11 +241,13 @@ export class AudioJobManager {
       cloudChaptersJsonPath: input.cloudChaptersJsonPath,
       chapterStart: start,
       chapterEnd: end,
+      targetChapterIndices: cleanedTargets && cleanedTargets.length > 0 ? cleanedTargets : undefined,
+      skippedExistingCount: Math.max(0, Math.floor(input.skippedExistingCount ?? 0)),
       voiceId: (input.voiceId ?? "sweet_girl_v1").trim() || "sweet_girl_v1",
       voiceLabel: (input.voiceLabel ?? "甜美少女音(CosyVoice2)").trim() || "甜美少女音(CosyVoice2)",
       enginePreference: input.enginePreference ?? "auto",
       status: "pending",
-      totalChapters: end - start + 1,
+      totalChapters,
       completedChapters: 0,
       createdAt: now,
       updatedAt: now,

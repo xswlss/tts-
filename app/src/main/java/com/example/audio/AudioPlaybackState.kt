@@ -42,5 +42,6 @@ data class AudioPlaybackState(
     val sleepTimerMode: SleepTimerMode = SleepTimerMode.OFF,
     val sleepRemainingSeconds: Int = 0,
     val errorMessage: String? = null,
-    val availableSystemVoices: List<SystemVoiceInfo> = emptyList()
+    val availableSystemVoices: List<SystemVoiceInfo> = emptyList(),
+    val availableEngines: List<TtsEngineType> = listOf(TtsEngineType.SYSTEM_TTS)
 )
