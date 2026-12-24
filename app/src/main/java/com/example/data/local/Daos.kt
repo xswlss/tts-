@@ -89,7 +89,7 @@ interface ChapterDao {
     @Query(
         """
         SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached,
-               hasCloudAudio, audioDurationMs, audioVoiceLabel, audioLocalPath,
+               hasCloudAudio, audioDurationMs, audioVoiceLabel, audioTtsModel, audioTtsModelLabel, audioLocalPath,
                NULL as audioAlignmentJson, audioAlignmentMode,
                lastAudioPositionMs, lastAudioParagraphIndex, lastAudioUpdatedAt
         FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
@@ -100,7 +100,7 @@ interface ChapterDao {
     @Query(
         """
         SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached,
-               hasCloudAudio, audioDurationMs, audioVoiceLabel, audioLocalPath,
+               hasCloudAudio, audioDurationMs, audioVoiceLabel, audioTtsModel, audioTtsModelLabel, audioLocalPath,
                NULL as audioAlignmentJson, audioAlignmentMode,
                lastAudioPositionMs, lastAudioParagraphIndex, lastAudioUpdatedAt
         FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
@@ -128,6 +128,8 @@ interface ChapterDao {
         SET hasCloudAudio = :hasCloudAudio,
             audioDurationMs = :durationMs,
             audioVoiceLabel = :voiceLabel,
+            audioTtsModel = COALESCE(:ttsModel, audioTtsModel),
+            audioTtsModelLabel = COALESCE(:ttsModelLabel, audioTtsModelLabel),
             audioLocalPath = COALESCE(:localPath, audioLocalPath),
             audioAlignmentJson = COALESCE(:alignmentJson, audioAlignmentJson),
             audioAlignmentMode = COALESCE(:alignmentMode, audioAlignmentMode)
@@ -140,6 +142,8 @@ interface ChapterDao {
         hasCloudAudio: Boolean,
         durationMs: Long,
         voiceLabel: String?,
+        ttsModel: String? = null,
+        ttsModelLabel: String? = null,
         localPath: String? = null,
         alignmentJson: String? = null,
         alignmentMode: String? = null
@@ -174,6 +178,8 @@ interface ChapterDao {
         SET hasCloudAudio = 0,
             audioDurationMs = 0,
             audioVoiceLabel = NULL,
+            audioTtsModel = NULL,
+            audioTtsModelLabel = NULL,
             audioLocalPath = NULL,
             audioAlignmentJson = NULL,
             audioAlignmentMode = NULL
@@ -188,6 +194,8 @@ interface ChapterDao {
         SET hasCloudAudio = 0,
             audioDurationMs = 0,
             audioVoiceLabel = NULL,
+            audioTtsModel = NULL,
+            audioTtsModelLabel = NULL,
             audioLocalPath = NULL,
             audioAlignmentJson = NULL,
             audioAlignmentMode = NULL

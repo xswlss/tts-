@@ -103,6 +103,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.AudioPlaybackMode
 import com.example.audio.AudioPlaybackState
+import com.example.data.local.CloudTtsModels
 import com.example.audio.ChapterCraftAudioState
 import com.example.audio.ChapterCraftInfo
 import com.example.audio.TtsPlaybackController
@@ -1240,14 +1241,26 @@ private fun PlayerChapterListSheet(
                         }
                         if (chapter.hasCloudAudio) {
                             Spacer(Modifier.width(8.dp))
+                            val isQwen3Ch = CloudTtsModels.isQwen3(
+                                chapter.audioTtsModel,
+                                chapter.audioTtsModelLabel,
+                                chapter.audioVoiceLabel
+                            )
+                            val modelShort = CloudTtsModels.shortBadge(
+                                chapter.audioTtsModel,
+                                chapter.audioTtsModelLabel,
+                                chapter.audioVoiceLabel
+                            )
+                            val isLocalAudio = !chapter.audioLocalPath.isNullOrBlank()
+                            val badgeColor = if (isQwen3Ch) Color(0xFF2E7D32) else TomatoRed
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
-                                color = TomatoRed.copy(alpha = 0.12f)
+                                color = badgeColor.copy(alpha = 0.12f)
                             ) {
                                 Text(
-                                    text = "精制音轨",
+                                    text = if (isLocalAudio) "$modelShort · 已下" else modelShort,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = TomatoRed,
+                                    color = badgeColor,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
@@ -1898,6 +1911,31 @@ private fun CraftAudioChapterPanel(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val resolvedModelLabel = craftInfo.ttsModelLabel.ifBlank {
+                        CloudTtsModels.fullLabel(craftInfo.ttsModelId, null, craftInfo.voiceLabel)
+                    }
+                    val isQwen3Craft = CloudTtsModels.isQwen3(craftInfo.ttsModelId, resolvedModelLabel, craftInfo.voiceLabel)
+                    val modelTint = if (isQwen3Craft) Color(0xFF2E7D32) else Color(0xFF3949AB)
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (craftInfo.state == ChapterCraftAudioState.NOT_CRAFTED) "默认压制模型：" else "本章下载模型：",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = modelTint.copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = resolvedModelLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = modelTint,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
                 IconButton(
                     onClick = onRefresh,

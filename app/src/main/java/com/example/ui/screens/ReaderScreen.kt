@@ -114,6 +114,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.CloudTtsModels
 import com.example.data.local.PageTurnMode
 import com.example.data.repository.BookKeywordSearchResult
 import com.example.ui.components.AppMotionSpec
@@ -1444,7 +1445,35 @@ private fun ReaderTocDrawer(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
+                                if (chapter.hasCloudAudio) {
+                                    val isQwen3Ch = CloudTtsModels.isQwen3(
+                                        chapter.audioTtsModel,
+                                        chapter.audioTtsModelLabel,
+                                        chapter.audioVoiceLabel
+                                    )
+                                    val modelShort = CloudTtsModels.shortBadge(
+                                        chapter.audioTtsModel,
+                                        chapter.audioTtsModelLabel,
+                                        chapter.audioVoiceLabel
+                                    )
+                                    val isLocalAudio = !chapter.audioLocalPath.isNullOrBlank()
+                                    val badgeColor = if (isQwen3Ch) Color(0xFF2E7D32) else TomatoRed
+                                    Spacer(Modifier.width(6.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = badgeColor.copy(alpha = 0.12f)
+                                    ) {
+                                        Text(
+                                            text = if (isLocalAudio) "$modelShort · 已下" else modelShort,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = badgeColor,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
                                 if (chapter.isCached) {
+                                    Spacer(Modifier.width(6.dp))
                                     Text(
                                         text = "已缓存",
                                         style = MaterialTheme.typography.labelSmall,

@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -74,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.ChapterBatchPlan
+import com.example.data.local.CloudTtsModels
 import com.example.data.network.AudioSynthJobDto
 import com.example.data.network.ColabUsageStatusDto
 import com.example.ui.components.AudioOrderTab
@@ -127,6 +129,7 @@ fun AudioSynthStudioScreen(
     var desiredCount by remember { mutableIntStateOf(10) }
     var initializedRecBookId by remember { mutableStateOf("") }
     var latestPlan by remember { mutableStateOf<ChapterBatchPlan?>(null) }
+    var selectedTtsModel by remember(prefs.cloudTtsModel) { mutableStateOf(prefs.cloudTtsModel) }
     var enginePreference by remember { mutableStateOf("auto") }
     var selectedOrderTab by remember { mutableStateOf(AudioOrderTab.RUNNING) }
     var showClearDialog by remember { mutableStateOf(false) }
@@ -209,7 +212,7 @@ fun AudioSynthStudioScreen(
                     Column {
                         Text("语音压制合成台", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "Colab 四档动态算力调度 · CosyVoice 2",
+                            text = "Colab 极速压制 · 支持 Qwen3-TTS 1.7B / CosyVoice2 切换",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -471,57 +474,152 @@ fun AudioSynthStudioScreen(
 
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
+                            // 2.5 Cloud TTS Model Selector (Qwen3-TTS 1.7B vs CosyVoice2-0.5B)
                             Text(
-                                text = "3. 推理加速策略（四档动态算力调度）",
+                                text = "2. 选择云端语音模型（可随时切换）",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold
                             )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                listOf(
-                                    "auto" to "动态最优（推荐）",
-                                    "t4_1x" to "T4 单进程",
-                                    "t4_2x" to "T4 双进程",
-                                    "t4_vllm" to "T4 vLLM",
-                                    "l4_4x" to "L4 四进程"
-                                ).forEachIndexed { idx, (key, label) ->
-                                    FilterChip(
-                                        selected = enginePreference == key,
-                                        onClick = { enginePreference = key },
-                                        label = { Text(label) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MewcpMidnightBlue.copy(alpha = 0.14f),
-                                            selectedLabelColor = MewcpMidnightBlue
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CloudTtsModels.all.forEach { modelOpt ->
+                                    val isSelected = selectedTtsModel == modelOpt.id
+                                    val accent = if (modelOpt.id == CloudTtsModels.QWEN3_TTS) EmeraldOnline else MewcpMidnightBlue
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (isSelected) accent.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                        border = BorderStroke(
+                                            width = if (isSelected) 1.5.dp else 1.dp,
+                                            color = if (isSelected) accent else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                                         ),
-                                        modifier = Modifier.menuButtonMotion(entrance, index = 6 + idx, slideOffsetDp = 8.dp)
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .clickable {
+                                                selectedTtsModel = modelOpt.id
+                                                viewModel.setCloudTtsModel(modelOpt.id)
+                                            }
+                                            .testTag("studio_model_${modelOpt.id}")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = modelOpt.label,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isSelected) accent else MaterialTheme.colorScheme.onSurface
+                                                )
+                                                Spacer(Modifier.width(6.dp))
+                                                if (modelOpt.recommended) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = EmeraldOnline.copy(alpha = 0.18f)
+                                                    ) {
+                                                        Text(
+                                                            text = "主力推荐",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = Color(0xFF1B5E20),
+                                                            fontWeight = FontWeight.Bold,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Spacer(Modifier.weight(1f))
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                                                ) {
+                                                    Text(
+                                                        text = modelOpt.speedHighlight,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = accent,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = modelOpt.subtitle,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (selectedTtsModel == CloudTtsModels.QWEN3_TTS) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = EmeraldOnline.copy(alpha = 0.08f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "Qwen3-TTS 1.7B 专属极速通道：固定使用常年有货的标准 T4（1.32 CU/hr，不抢 L4），复用系统 PyTorch 44s 极速冷启 + 预烘焙甜美桃子 2.0 音色 + Length-Bucketed Batch=16（实测 RTF≈0.20，约 0.26 CU/音频小时）。连续压制时 3 分钟热机 0 秒复开。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "3. CosyVoice2 推理加速策略（四档动态算力调度）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(
+                                        "auto" to "动态最优（推荐）",
+                                        "t4_1x" to "T4 单进程",
+                                        "t4_2x" to "T4 双进程",
+                                        "t4_vllm" to "T4 vLLM",
+                                        "l4_4x" to "L4 四进程"
+                                    ).forEachIndexed { idx, (key, label) ->
+                                        FilterChip(
+                                            selected = enginePreference == key,
+                                            onClick = { enginePreference = key },
+                                            label = { Text(label) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = MewcpMidnightBlue.copy(alpha = 0.14f),
+                                                selectedLabelColor = MewcpMidnightBlue
+                                            ),
+                                            modifier = Modifier.menuButtonMotion(entrance, index = 6 + idx, slideOffsetDp = 8.dp)
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    val vllmHint = if (colabStatus?.vllmCacheReady == true) "vLLM 快照已就绪" else "待建 vLLM 快照时自动回落双进程"
+                                    Text(
+                                        text = when (enginePreference) {
+                                            "auto" -> "动态最优：按实测费率与 RTF 计算预期 CU；极短单走 T4 单进程；长单优先对比 L4 与 T4 vLLM，L4 抢卡超时 60s 或开机 5s 高价即熔断切回 T4 最优档（$vllmHint）。3 分钟热机向下兼容复用。"
+                                            "t4_1x" -> "T4 单进程 FP16：仅加载 1 份模型，启动最快、空闲成本最低，适合 < 800 字或短试听。"
+                                            "t4_2x" -> "T4 双进程 FP16：双子进程并发压制（~6.5GB VRAM），零依赖风险的稳健主力。"
+                                            "t4_vllm" -> "T4 vLLM（py3.11 隔离快照）：长任务 T4 最优备胎，若快照未就绪或加载异常自动无感回落 T4 双进程。"
+                                            else -> "L4 四进程 BF16：四子进程并发（~13GB/22.5GB VRAM），有卡且划算时的长任务最高效率档；60s 抢不到自动切回 T4 最优档。"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(10.dp)
                                     )
                                 }
                             }
 
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                val vllmHint = if (colabStatus?.vllmCacheReady == true) "vLLM 快照已就绪" else "待建 vLLM 快照时自动回落双进程"
-                                Text(
-                                    text = when (enginePreference) {
-                                        "auto" -> "动态最优：按实测费率与 RTF 计算预期 CU；极短单走 T4 单进程；长单优先对比 L4 与 T4 vLLM，L4 抢卡超时 60s 或开机 5s 高价即熔断切回 T4 最优档（$vllmHint）。3 分钟热机向下兼容复用。"
-                                        "t4_1x" -> "T4 单进程 FP16：仅加载 1 份模型，启动最快、空闲成本最低，适合 < 800 字或短试听。"
-                                        "t4_2x" -> "T4 双进程 FP16：双子进程并发压制（~6.5GB VRAM），零依赖风险的稳健主力。"
-                                        "t4_vllm" -> "T4 vLLM（py3.11 隔离快照）：长任务 T4 最优备胎，若快照未就绪或加载异常自动无感回落 T4 双进程。"
-                                        else -> "L4 四进程 BF16：四子进程并发（~13GB/22.5GB VRAM），有卡且划算时的长任务最高效率档；60s 抢不到自动切回 T4 最优档。"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(10.dp)
-                                )
-                            }
-
                             val targetIndices = latestPlan?.targetIndices.orEmpty()
                             val canSubmit = selectedBook != null && targetIndices.isNotEmpty() && !isCreating
+                            val activeModelOpt = remember(selectedTtsModel) { CloudTtsModels.optionFor(selectedTtsModel) }
 
                             Button(
                                 onClick = {
@@ -532,7 +630,8 @@ fun AudioSynthStudioScreen(
                                         bookId = book.id,
                                         chapterStart = plan.targetIndices.first(),
                                         chapterEnd = plan.targetIndices.last(),
-                                        enginePreference = enginePreference,
+                                        ttsModel = activeModelOpt.id,
+                                        enginePreference = if (activeModelOpt.id == CloudTtsModels.QWEN3_TTS) "qwen3_t4" else enginePreference,
                                         targetChapterIndices = plan.targetIndices
                                     ) { res ->
                                         if (res.isSuccess) {
@@ -568,7 +667,7 @@ fun AudioSynthStudioScreen(
                                         text = if (targetIndices.isEmpty()) {
                                             "所选区间均已压制完成"
                                         } else {
-                                            "启动无人值守压制（${targetIndices.size} 章未压）"
+                                            "用 ${activeModelOpt.shortBadge} 压制（${targetIndices.size} 章未压）"
                                         },
                                         fontWeight = FontWeight.SemiBold
                                     )
@@ -748,7 +847,7 @@ private fun DashboardTelemetryHeroCard(
         "l4_4x" -> "L4"
         else -> "T4"
     }
-    val estT4FastHours = status?.estimatedHoursT4Fast ?: status?.estimatedHoursFast ?: balance?.let { it / 1.08 }
+    val estQwen3Hours = status?.estimatedHoursQwen3T4 ?: balance?.let { it / 0.277 }
     val estT4VllmHours = status?.estimatedHoursT4Vllm ?: status?.estimatedHoursVllm ?: balance?.let { it / 0.56 }
     val estL4Hours = status?.estimatedHoursL4 ?: balance?.let { it / 1.35 }
     val lastT4Rate = status?.lastT4Rate ?: 1.32
@@ -811,6 +910,7 @@ private fun DashboardTelemetryHeroCard(
                     ) {
                         Text(
                             text = when (mode) {
+                                "qwen3_t4" -> "Qwen3 1.7B · T4"
                                 "l4_4x" -> "L4 四进程"
                                 "t4_vllm", "vllm" -> "T4 vLLM"
                                 "t4_2x", "fast_2x" -> "T4 双进程"
@@ -874,20 +974,20 @@ private fun DashboardTelemetryHeroCard(
                         verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Timer, contentDescription = null, tint = EmeraldOnline, modifier = Modifier.size(13.dp))
+                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = EmeraldOnline, modifier = Modifier.size(13.dp))
                             Spacer(Modifier.width(3.dp))
-                            Text("T4 双进程", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f), maxLines = 1)
+                            Text("Qwen3 1.7B", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.85f), maxLines = 1)
                         }
                         Text(
-                            text = estT4FastHours?.let { String.format(Locale.US, "≈%.0fh", it) } ?: "--",
+                            text = estQwen3Hours?.let { String.format(Locale.US, "≈%.0fh", it) } ?: "--",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White
+                            color = EmeraldOnline
                         )
                         Text(
-                            text = String.format(Locale.US, "%.2f/hr", lastT4Rate),
+                            text = "T4 必有货",
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.6f)
+                            color = Color.White.copy(alpha = 0.65f)
                         )
                     }
                 }

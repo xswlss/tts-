@@ -43,9 +43,11 @@ data class AudioSynthJobDto(
     val chapterEnd: Int = 0,
     val targetChapterIndices: List<Int>? = null,
     val skippedExistingCount: Int = 0,
-    val voiceId: String = "sweet_girl_v1",
-    val voiceLabel: String = "甜美少女音(CosyVoice2)",
-    val enginePreference: String? = "auto",
+    val ttsModel: String? = null,
+    val ttsModelLabel: String? = null,
+    val voiceId: String = "volc_tianmeitaozi_2.0",
+    val voiceLabel: String = "甜美桃子 2.0 (Qwen3-TTS 1.7B)",
+    val enginePreference: String? = "qwen3_t4",
     val resolvedEngine: String? = null,
     val fallbackReason: String? = null,
     val estimatedChars: Int? = null,
@@ -95,6 +97,9 @@ data class BookAudioItemDto(
     val chapterTitle: String = "",
     val durationMs: Long = 0L,
     val voiceLabel: String = "",
+    val ttsModel: String? = null,
+    val ttsModelLabel: String? = null,
+    val ttsEngine: String? = null,
     val alignmentMode: String = "",
     val cuesCount: Int = 0,
     val mimeType: String = "",
@@ -122,6 +127,8 @@ data class ColabUsageStatusDto(
     val warmSessionActive: Boolean = false,
     val idleShutdownAt: Long? = null,
     val activeEngineMode: String? = null,
+    val activeTtsModel: String? = null,
+    val defaultTtsModel: String? = null,
     val activeGpuType: String? = null,
     val fast2xCharThreshold: Int = 800,
     val vllmCharThreshold: Int = 8000,
@@ -130,6 +137,7 @@ data class ColabUsageStatusDto(
     val l4CooldownUntil: Long? = null,
     val l4CooldownReason: String? = null,
     val vllmCacheReady: Boolean = false,
+    val estimatedHoursQwen3T4: Double? = null,
     val estimatedHoursT4Fast: Double? = null,
     val estimatedHoursT4Vllm: Double? = null,
     val estimatedHoursL4: Double? = null,
@@ -173,6 +181,8 @@ data class RemoteChapterSummary(
     val hasAudio: Boolean = false,
     val audioDurationMs: Long = 0L,
     val audioVoiceLabel: String? = null,
+    val audioTtsModel: String? = null,
+    val audioTtsModelLabel: String? = null,
     val alignmentMode: String? = null
 )
 
@@ -193,6 +203,9 @@ data class RemoteChapterAudioMeta(
     val durationMs: Long = 0L,
     val fileSizeBytes: Long = 0L,
     val voiceLabel: String = "云端精制音轨",
+    val ttsModel: String? = null,
+    val ttsModelLabel: String? = null,
+    val ttsEngine: String? = null,
     val alignmentMode: String = "auto_weighted",
     val bodyCoverageRatio: Float = 0f,
     val streamPath: String = "",
@@ -904,7 +917,8 @@ class McpApiClient {
         bookId: String,
         chapterStart: Int,
         chapterEnd: Int,
-        voiceLabel: String = "甜美少女音(CosyVoice2)",
+        ttsModel: String = "qwen3_tts",
+        voiceLabel: String? = null,
         enginePreference: String = "auto",
         targetChapterIndices: List<Int>? = null
     ): Result<CreateAudioJobResponse> = withContext(Dispatchers.IO) {
@@ -916,9 +930,12 @@ class McpApiClient {
                 "bookId" to bookId,
                 "chapterStart" to chapterStart,
                 "chapterEnd" to chapterEnd,
-                "voiceLabel" to voiceLabel,
-                "enginePreference" to enginePreference
+                "ttsModel" to ttsModel,
+                "enginePreference" to if (ttsModel == "qwen3_tts") "qwen3_t4" else enginePreference
             )
+            if (!voiceLabel.isNullOrBlank()) {
+                payload["voiceLabel"] = voiceLabel
+            }
             if (!targetChapterIndices.isNullOrEmpty()) {
                 payload["targetChapterIndices"] = targetChapterIndices
             }
@@ -934,6 +951,32 @@ class McpApiClient {
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "提交音频制作任务失败")
                 gson.fromJson(bodyStr, CreateAudioJobResponse::class.java) ?: CreateAudioJobResponse()
+            }
+        }
+    }
+
+    suspend fun saveDefaultTtsModel(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        defaultTtsModel: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("未绑定服务端"))
+        }
+        runCatching {
+            val req = buildRequest(
+                baseUrl,
+                "/api/audio/colab-config",
+                deviceId,
+                deviceToken,
+                method = "PUT",
+                jsonBody = gson.toJson(mapOf("defaultTtsModel" to defaultTtsModel))
+            )
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "保存默认模型失败")
+                defaultTtsModel
             }
         }
     }

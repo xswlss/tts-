@@ -52,6 +52,8 @@ export interface ChapterSummary {
   hasAudio?: boolean;
   audioDurationMs?: number;
   audioVoiceLabel?: string;
+  audioTtsModel?: string;
+  audioTtsModelLabel?: string;
   alignmentMode?: ChapterAudioAlignmentMode;
 }
 
@@ -82,6 +84,9 @@ export interface ChapterAudioRecord {
   fileSizeBytes?: number;
   durationMs?: number;
   voiceLabel?: string;
+  ttsModel?: string;
+  ttsModelLabel?: string;
+  ttsEngine?: string;
   spokenTextHash?: string;
   alignmentCues?: ChapterAudioCue[];
   alignmentMode: ChapterAudioAlignmentMode;

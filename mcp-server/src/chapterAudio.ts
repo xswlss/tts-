@@ -9,6 +9,7 @@ import {
 import { JsonStore } from "./store.js";
 import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
+import { inferChapterTtsModel } from "./audioJobs.js";
 
 const MAX_AUDIO_FILE_BYTES = 120 * 1024 * 1024; // 120 MB per chapter max
 
@@ -26,6 +27,9 @@ export interface AttachChapterAudioInput {
   mimeType?: string;
   durationMs?: number;
   voiceLabel?: string;
+  ttsModel?: string;
+  ttsModelLabel?: string;
+  ttsEngine?: string;
   cues?: Array<{ startMs: number; endMs: number; text: string }>;
   subtitleText?: string;
   subtitleFormat?: "srt" | "vtt" | "lrc";
@@ -391,6 +395,13 @@ export async function attachChapterAudio(
     ? crypto.createHash("sha256").update(normalizeForMatch(chapterBody)).digest("hex").slice(0, 16)
     : undefined;
 
+  const resolvedModelInfo = inferChapterTtsModel({
+    ttsModel: input.ttsModel,
+    ttsModelLabel: input.ttsModelLabel,
+    ttsEngine: input.ttsEngine,
+    voiceLabel: input.voiceLabel,
+  });
+
   const record: ChapterAudioRecord = {
     bookId: book.id,
     chapterIndex: input.chapterIndex,
@@ -403,6 +414,9 @@ export async function attachChapterAudio(
     fileSizeBytes,
     durationMs: inferredDurationMs,
     voiceLabel: input.voiceLabel?.trim() || "云端精制音轨",
+    ttsModel: resolvedModelInfo.ttsModel,
+    ttsModelLabel: resolvedModelInfo.ttsModelLabel,
+    ttsEngine: input.ttsEngine?.trim() || undefined,
     spokenTextHash,
     alignmentCues: alignedCues,
     alignmentMode,
@@ -501,6 +515,9 @@ export async function syncDriveAudioForBooks(
         durationMs: typeof cuesMeta?.durationMs === "number" ? cuesMeta.durationMs : undefined,
         fileSizeBytes: typeof cuesMeta?.fileSizeBytes === "number" ? cuesMeta.fileSizeBytes : undefined,
         voiceLabel: typeof cuesMeta?.voiceLabel === "string" ? cuesMeta.voiceLabel : "云端精制音轨(Colab)",
+        ttsModel: typeof cuesMeta?.ttsModel === "string" ? cuesMeta.ttsModel : undefined,
+        ttsModelLabel: typeof cuesMeta?.ttsModelLabel === "string" ? cuesMeta.ttsModelLabel : undefined,
+        ttsEngine: typeof cuesMeta?.engine === "string" ? cuesMeta.engine : undefined,
         cues: Array.isArray(cuesMeta?.cues) ? cuesMeta.cues : undefined,
       });
       boundChapters++;

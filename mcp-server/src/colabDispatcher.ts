@@ -6,7 +6,14 @@ import { JsonStore } from "./store.js";
 import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
 import { attachChapterAudio } from "./chapterAudio.js";
-import { AudioEnginePreference, AudioJobManager } from "./audioJobs.js";
+import {
+  AudioEnginePreference,
+  AudioJobManager,
+  TTS_MODEL_CATALOG,
+  TtsModelId,
+  TtsModelMeta,
+  normalizeTtsModel,
+} from "./audioJobs.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -28,10 +35,13 @@ const BASE_CACHE_REMOTE = "gdrive:ai-audiobook/cache/cosyvoice2_model_code.tar.z
 const VLLM_CACHE_REMOTE = "gdrive:ai-audiobook/cache/cosyvoice2_vllm_py311_bundle.tar.zst";
 const CACHE_CHECK_TTL_MS = 10 * 60_000;
 
-export type EngineTier = "t4_1x" | "t4_2x" | "t4_vllm" | "l4_4x";
+export type EngineTier = "qwen3_t4" | "t4_1x" | "t4_2x" | "t4_vllm" | "l4_4x";
 export type GpuType = "T4" | "L4";
 
+const ALL_TIERS: EngineTier[] = ["qwen3_t4", "t4_1x", "t4_2x", "t4_vllm", "l4_4x"];
+
 const TIER_RANK: Record<EngineTier, number> = {
+  qwen3_t4: 10,
   t4_1x: 1,
   t4_2x: 2,
   t4_vllm: 3,
@@ -39,13 +49,23 @@ const TIER_RANK: Record<EngineTier, number> = {
 };
 
 const TIER_GPU: Record<EngineTier, GpuType> = {
+  qwen3_t4: "T4",
   t4_1x: "T4",
   t4_2x: "T4",
   t4_vllm: "T4",
   l4_4x: "L4",
 };
 
+const TIER_MODEL: Record<EngineTier, TtsModelId> = {
+  qwen3_t4: "qwen3_tts",
+  t4_1x: "cosyvoice2",
+  t4_2x: "cosyvoice2",
+  t4_vllm: "cosyvoice2",
+  l4_4x: "cosyvoice2",
+};
+
 const TIER_LABEL: Record<EngineTier, string> = {
+  qwen3_t4: "Qwen3 1.7B · T4 Batch16",
   t4_1x: "T4 单进程 FP16",
   t4_2x: "T4 双进程 FP16",
   t4_vllm: "T4 vLLM(py3.11)",
@@ -59,6 +79,7 @@ interface TierPrior {
 }
 
 const DEFAULT_PRIORS: Record<EngineTier, TierPrior> = {
+  qwen3_t4: { ratePerHr: 1.32, rtf: 0.21, bootMin: 0.85 },
   t4_1x: { ratePerHr: 1.32, rtf: 1.35, bootMin: 0.6 },
   t4_2x: { ratePerHr: 1.32, rtf: 0.82, bootMin: 0.9 },
   t4_vllm: { ratePerHr: 1.32, rtf: 0.422, bootMin: 2.2 },
@@ -102,6 +123,8 @@ export interface ColabUsageStatus {
   warmSessionActive: boolean;
   idleShutdownAt: number | null;
   activeEngineMode: EngineTier | null;
+  activeTtsModel: TtsModelId | null;
+  defaultTtsModel: TtsModelId;
   activeGpuType: GpuType | null;
   fast2xCharThreshold: number;
   vllmCharThreshold: number;
@@ -110,12 +133,14 @@ export interface ColabUsageStatus {
   l4CooldownUntil: number | null;
   l4CooldownReason: string | null;
   vllmCacheReady: boolean;
+  estimatedHoursQwen3T4: number | null;
   estimatedHoursT4Fast: number | null;
   estimatedHoursT4Vllm: number | null;
   estimatedHoursL4: number | null;
   // Backward-compatible aliases for older App builds
   estimatedHoursFast: number | null;
   estimatedHoursVllm: number | null;
+  availableModels: TtsModelMeta[];
   telemetry: Record<EngineTier, { ratePerHr: number; rtf: number; bootMin: number; samples: number }>;
   rawOutput?: string;
   error?: string;
@@ -123,6 +148,7 @@ export interface ColabUsageStatus {
 
 export function normalizeEnginePreference(raw?: string | null): "auto" | EngineTier {
   const v = (raw ?? "auto").trim().toLowerCase();
+  if (v === "qwen3_t4" || v === "qwen3" || v === "qwen3_tts") return "qwen3_t4";
   if (v === "t4_1x" || v === "fast_1x") return "t4_1x";
   if (v === "t4_2x" || v === "fast_2x" || v === "fast") return "t4_2x";
   if (v === "t4_vllm" || v === "vllm") return "t4_vllm";
@@ -177,6 +203,7 @@ function createDefaultTelemetry(): TelemetryState {
     vllmCacheReady: false,
     vllmCacheCheckedAt: 0,
     tiers: {
+      qwen3_t4: { rtf: DEFAULT_PRIORS.qwen3_t4.rtf, bootMin: DEFAULT_PRIORS.qwen3_t4.bootMin, samples: 0, lastUpdatedAt: now },
       t4_1x: { rtf: DEFAULT_PRIORS.t4_1x.rtf, bootMin: DEFAULT_PRIORS.t4_1x.bootMin, samples: 0, lastUpdatedAt: now },
       t4_2x: { rtf: DEFAULT_PRIORS.t4_2x.rtf, bootMin: DEFAULT_PRIORS.t4_2x.bootMin, samples: 0, lastUpdatedAt: now },
       t4_vllm: { rtf: DEFAULT_PRIORS.t4_vllm.rtf, bootMin: DEFAULT_PRIORS.t4_vllm.bootMin, samples: 0, lastUpdatedAt: now },
@@ -267,7 +294,7 @@ export class ColabHeadlessDispatcher {
       const raw = JSON.parse(fs.readFileSync(this.telemetryPath, "utf8"));
       if (!raw || typeof raw !== "object") return def;
       const tiers = { ...def.tiers };
-      for (const k of ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"] as EngineTier[]) {
+      for (const k of ALL_TIERS) {
         const src = raw.tiers?.[k];
         if (src && typeof src === "object") {
           tiers[k] = {
@@ -422,9 +449,17 @@ export class ColabHeadlessDispatcher {
   private async chooseOptimalTier(
     prefRaw: AudioEnginePreference | undefined,
     totalChars: number,
-    chunkCount: number
+    chunkCount: number,
+    ttsModel?: TtsModelId
   ): Promise<{ tier: EngineTier; estCu: number; fallbackReason?: string }> {
+    const resolvedModel = normalizeTtsModel(ttsModel, prefRaw);
     const pref = normalizeEnginePreference(prefRaw);
+
+    // Qwen3-TTS 1.7B always runs on always-available standard T4 with Length-Bucketed Batch=16 (never grabs L4!)
+    if (resolvedModel === "qwen3_tts" || pref === "qwen3_t4") {
+      return { tier: "qwen3_t4", estCu: this.estimateCu("qwen3_t4", totalChars) };
+    }
+
     const vllmReady = await this.refreshVllmCacheAvailability(false);
     const t4Pool = this.getT4Pool(vllmReady);
 
@@ -463,6 +498,12 @@ export class ColabHeadlessDispatcher {
 
   private buildTelemetrySummary() {
     return {
+      qwen3_t4: {
+        ratePerHr: this.telemetry.lastT4Rate,
+        rtf: this.telemetry.tiers.qwen3_t4.rtf,
+        bootMin: this.telemetry.tiers.qwen3_t4.bootMin,
+        samples: this.telemetry.tiers.qwen3_t4.samples,
+      },
       t4_1x: {
         ratePerHr: this.telemetry.lastT4Rate,
         rtf: this.telemetry.tiers.t4_1x.rtf,
@@ -493,6 +534,7 @@ export class ColabHeadlessDispatcher {
   private computeEstimatedHours(balanceUnits: number | null) {
     if (balanceUnits === null) {
       return {
+        estimatedHoursQwen3T4: null,
         estimatedHoursT4Fast: null,
         estimatedHoursT4Vllm: null,
         estimatedHoursL4: null,
@@ -500,10 +542,12 @@ export class ColabHeadlessDispatcher {
     }
     const t4Rate = this.telemetry.lastT4Rate;
     const l4Rate = this.telemetry.lastL4Rate;
+    const cuPerHrQwen3 = Math.max(0.05, t4Rate * this.telemetry.tiers.qwen3_t4.rtf);
     const cuPerHrT4Fast = Math.max(0.05, t4Rate * this.telemetry.tiers.t4_2x.rtf);
     const cuPerHrT4Vllm = Math.max(0.05, t4Rate * this.telemetry.tiers.t4_vllm.rtf);
     const cuPerHrL4 = Math.max(0.05, l4Rate * this.telemetry.tiers.l4_4x.rtf);
     return {
+      estimatedHoursQwen3T4: Number((balanceUnits / cuPerHrQwen3).toFixed(1)),
       estimatedHoursT4Fast: Number((balanceUnits / cuPerHrT4Fast).toFixed(1)),
       estimatedHoursT4Vllm: Number((balanceUnits / cuPerHrT4Vllm).toFixed(1)),
       estimatedHoursL4: Number((balanceUnits / cuPerHrL4).toFixed(1)),
@@ -589,6 +633,8 @@ export class ColabHeadlessDispatcher {
         warmSessionActive: this.warmSessionActive,
         idleShutdownAt: this.idleShutdownAt,
         activeEngineMode: this.warmSessionEngine,
+        activeTtsModel: this.warmSessionEngine ? TIER_MODEL[this.warmSessionEngine] : null,
+        defaultTtsModel: this.audioJobs.getDefaultTtsModel(),
         activeGpuType: this.warmSessionEngine ? TIER_GPU[this.warmSessionEngine] : null,
         fast2xCharThreshold: FAST2X_CHAR_THRESHOLD,
         vllmCharThreshold: VLLM_CHAR_THRESHOLD,
@@ -597,11 +643,13 @@ export class ColabHeadlessDispatcher {
         l4CooldownUntil: cooldownActive ? this.telemetry.l4CooldownUntil : null,
         l4CooldownReason: cooldownActive ? this.telemetry.l4CooldownReason : null,
         vllmCacheReady: this.telemetry.vllmCacheReady,
+        estimatedHoursQwen3T4: hours.estimatedHoursQwen3T4,
         estimatedHoursT4Fast: hours.estimatedHoursT4Fast,
         estimatedHoursT4Vllm: hours.estimatedHoursT4Vllm,
         estimatedHoursL4: hours.estimatedHoursL4,
         estimatedHoursFast: hours.estimatedHoursT4Fast,
         estimatedHoursVllm: hours.estimatedHoursT4Vllm,
+        availableModels: Object.values(TTS_MODEL_CATALOG),
         telemetry: this.buildTelemetrySummary(),
         rawOutput: out,
       };
@@ -616,6 +664,8 @@ export class ColabHeadlessDispatcher {
         warmSessionActive: this.warmSessionActive,
         idleShutdownAt: this.idleShutdownAt,
         activeEngineMode: this.warmSessionEngine,
+        activeTtsModel: this.warmSessionEngine ? TIER_MODEL[this.warmSessionEngine] : null,
+        defaultTtsModel: this.audioJobs.getDefaultTtsModel(),
         activeGpuType: this.warmSessionEngine ? TIER_GPU[this.warmSessionEngine] : null,
         fast2xCharThreshold: FAST2X_CHAR_THRESHOLD,
         vllmCharThreshold: VLLM_CHAR_THRESHOLD,
@@ -624,11 +674,13 @@ export class ColabHeadlessDispatcher {
         l4CooldownUntil: cooldownActive ? this.telemetry.l4CooldownUntil : null,
         l4CooldownReason: cooldownActive ? this.telemetry.l4CooldownReason : null,
         vllmCacheReady: this.telemetry.vllmCacheReady,
+        estimatedHoursQwen3T4: null,
         estimatedHoursT4Fast: null,
         estimatedHoursT4Vllm: null,
         estimatedHoursL4: null,
         estimatedHoursFast: null,
         estimatedHoursVllm: null,
+        availableModels: Object.values(TTS_MODEL_CATALOG),
         telemetry: this.buildTelemetrySummary(),
         error: err?.message ?? String(err),
       };
@@ -690,41 +742,80 @@ export class ColabHeadlessDispatcher {
     });
   }
 
+  private resolveTaoziPromptPath(): string | null {
+    const candidates = [
+      path.join(WORKER_DIR, "assets", "taozi_prompt.pt"),
+      "/opt/ai-audiobook/tts-/colab-worker/assets/taozi_prompt.pt",
+      "/opt/ai-audiobook/data/bench_qwen3_coldstart/taozi_prompt.pt",
+    ];
+    for (const p of candidates) {
+      if (fs.existsSync(p)) return p;
+    }
+    return null;
+  }
+
+  private resolveWorkerScript(filename: string): string {
+    const primary = path.join(WORKER_DIR, filename);
+    if (fs.existsSync(primary)) return primary;
+    const alt = path.join("/opt/ai-audiobook/tts-/colab-worker", filename);
+    if (fs.existsSync(alt)) return alt;
+    return primary;
+  }
+
   private async ensureWarmSession(
     desiredEngine: EngineTier,
     totalChars: number,
     isAutoMode: boolean
   ): Promise<{ engine: EngineTier; fallbackReason?: string }> {
-    // 1) Hot-reuse rule: if warm session rank >= desiredEngine rank, reuse with 0s cold boot!
-    if (
-      this.warmSessionActive &&
-      this.warmSessionEngine &&
-      TIER_RANK[this.warmSessionEngine] >= TIER_RANK[desiredEngine]
-    ) {
-      try {
-        const keyPath = await this.ensureSshKey();
-        await this.runColab(["ssh", "-s", SESSION_NAME, "-i", keyPath, "--", "echo OK"], 20_000);
-        console.log(
-          `[ColabDispatcher] Reusing warm Colab ${TIER_GPU[this.warmSessionEngine]} session (${this.warmSessionEngine} >= ${desiredEngine}) — 0s cold boot!`
-        );
-        return { engine: this.warmSessionEngine };
-      } catch {
-        console.log("[ColabDispatcher] Warm session unreachable, reprovisioning...");
-        this.warmSessionActive = false;
-        this.warmSessionEngine = null;
+    const desiredModel = TIER_MODEL[desiredEngine];
+    let canReuseSameVmAcrossModel = false;
+
+    // 1) Hot-reuse rule:
+    //    - Same model & rank >= desired: reuse immediately with 0s cold boot!
+    //    - Different model on same GPU type (T4 <-> T4): keep VM alive and hot-swap daemon without re-allocating!
+    if (this.warmSessionActive && this.warmSessionEngine) {
+      const sameModel = TIER_MODEL[this.warmSessionEngine] === desiredModel;
+      const sameGpu = TIER_GPU[this.warmSessionEngine] === TIER_GPU[desiredEngine];
+      if (sameModel && TIER_RANK[this.warmSessionEngine] >= TIER_RANK[desiredEngine]) {
+        try {
+          const keyPath = await this.ensureSshKey();
+          await this.runColab(["ssh", "-s", SESSION_NAME, "-i", keyPath, "--", "echo OK"], 20_000);
+          console.log(
+            `[ColabDispatcher] Reusing warm Colab ${TIER_GPU[this.warmSessionEngine]} session (${this.warmSessionEngine} >= ${desiredEngine}) — 0s cold boot!`
+          );
+          return { engine: this.warmSessionEngine };
+        } catch {
+          console.log("[ColabDispatcher] Warm session unreachable, reprovisioning...");
+          this.warmSessionActive = false;
+          this.warmSessionEngine = null;
+        }
+      } else if (!sameModel && sameGpu) {
+        try {
+          const keyPath = await this.ensureSshKey();
+          await this.runColab(["ssh", "-s", SESSION_NAME, "-i", keyPath, "--", "echo OK"], 20_000);
+          canReuseSameVmAcrossModel = true;
+          console.log(
+            `[ColabDispatcher] Switching model on live warm ${TIER_GPU[desiredEngine]} VM (${this.warmSessionEngine} -> ${desiredEngine}) without reallocating GPU!`
+          );
+        } catch {
+          this.warmSessionActive = false;
+          this.warmSessionEngine = null;
+        }
       }
     }
 
     if (this.stopRequested) throw new Error("用户已手动停止");
-    await this.runColab(["stop", "--all"], 30_000).catch(() => {});
+    if (!canReuseSameVmAcrossModel) {
+      await this.runColab(["stop", "--all"], 30_000).catch(() => {});
+    }
 
     let targetEngine: EngineTier = desiredEngine;
     let fallbackReason: string | undefined;
-    const vllmReady = await this.refreshVllmCacheAvailability(false);
+    const vllmReady = targetEngine === "qwen3_t4" ? false : await this.refreshVllmCacheAvailability(false);
     let bootT0 = Date.now();
 
     // 2) Provision GPU with L4 60s hard grab timeout + 5s high-rate circuit breaker
-    if (targetEngine === "l4_4x") {
+    if (!canReuseSameVmAcrossModel && targetEngine === "l4_4x") {
       console.log(
         `[ColabDispatcher] Requesting L4 session '${SESSION_NAME}' (hard timeout ${Math.round(
           L4_GRAB_TIMEOUT_MS / 1000
@@ -778,11 +869,13 @@ export class ColabHeadlessDispatcher {
 
     // 3) Boot T4 if selected directly or after L4 fallback
     if (this.stopRequested) throw new Error("用户已手动停止");
-    if (TIER_GPU[targetEngine] === "T4") {
+    if (!canReuseSameVmAcrossModel && TIER_GPU[targetEngine] === "T4") {
       bootT0 = Date.now();
       console.log(`[ColabDispatcher] Booting ephemeral Colab T4 session '${SESSION_NAME}' (engine=${targetEngine})...`);
       await this.runColab(["new", "--gpu", "T4", "-s", SESSION_NAME], 180_000);
-      await new Promise((r) => setTimeout(r, 5_000));
+      if (targetEngine !== "qwen3_t4") {
+        await new Promise((r) => setTimeout(r, 5_000));
+      }
       try {
         const usageOut = await this.runColab(["usage"], 20_000);
         const parsed = this.parseUsageOutput(usageOut);
@@ -794,46 +887,66 @@ export class ColabHeadlessDispatcher {
       }
     }
 
-    // 4) Upload rclone.conf ephemerally so Colab pulls Drive snapshots at Google internal speed (never drive.mount!)
     if (this.stopRequested) throw new Error("用户已手动停止");
-    const rcloneConf = path.join(process.env.HOME || "/root", ".config", "rclone", "rclone.conf");
-    if (fs.existsSync(rcloneConf)) {
-      await this.runColab(["upload", "-s", SESSION_NAME, rcloneConf, "/tmp/rclone.conf"], 30_000).catch(() => {});
-    }
 
-    console.log(`[ColabDispatcher] Bootstrapping CosyVoice 2 environment (mode=${targetEngine}) over colab ssh...`);
-    const setupOut = await this.runColabSsh(
-      path.join(WORKER_DIR, "setup_env.py"),
-      {
-        COLAB_ENGINE_MODE: targetEngine,
-        COLAB_BASE_CACHE: BASE_CACHE_REMOTE,
-        COLAB_VLLM_CACHE: VLLM_CACHE_REMOTE,
-      },
-      `setup_${Date.now()}`,
-      900_000
-    );
-
-    // Check if setup_env reported vLLM snapshot fallback
-    const modeMatch = setupOut.match(/\[ColabSetupMetric\]\s*(\{[^\n]+\})/);
-    if (modeMatch) {
-      try {
-        const meta = JSON.parse(modeMatch[1]);
-        if (meta.effectiveMode && ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"].includes(meta.effectiveMode)) {
-          if (meta.effectiveMode !== targetEngine) {
-            fallbackReason = fallbackReason
-              ? `${fallbackReason}; ${meta.fallbackReason || "vLLM 快照不可用已降级"}`
-              : meta.fallbackReason || "vLLM 快照不可用，已自动回落 T4 双进程";
-            targetEngine = meta.effectiveMode as EngineTier;
-          }
-        }
-      } catch {
-        // ignore parse failure
+    // 4) Bootstrap target TTS model runtime on Colab
+    if (targetEngine === "qwen3_t4") {
+      const promptPath = this.resolveTaoziPromptPath();
+      if (!promptPath) {
+        throw new Error("服务端缺少预烘焙甜美桃子音色文件 taozi_prompt.pt");
       }
-    }
+      const daemonPath = this.resolveWorkerScript("qwen3_daemon.py");
+      const setupPath = this.resolveWorkerScript("qwen3_setup_env.py");
+      console.log(`[ColabDispatcher] Bootstrapping Qwen3-TTS 1.7B (~44s ultra-fast cold boot) over colab ssh...`);
+      await this.runColab(["upload", "-s", SESSION_NAME, promptPath, "/content/taozi_prompt.pt"], 60_000);
+      await this.runColab(["upload", "-s", SESSION_NAME, daemonPath, "/content/_qwen3_daemon.py"], 60_000);
+      await this.runColabSsh(
+        setupPath,
+        { COLAB_ENGINE_MODE: "qwen3_t4", QWEN3_BATCH_SIZE: "16" },
+        `qwen3_setup_${Date.now()}`,
+        420_000
+      );
+    } else {
+      // Upload rclone.conf ephemerally so Colab pulls Drive snapshots at Google internal speed (never drive.mount!)
+      const rcloneConf = path.join(process.env.HOME || "/root", ".config", "rclone", "rclone.conf");
+      if (fs.existsSync(rcloneConf)) {
+        await this.runColab(["upload", "-s", SESSION_NAME, rcloneConf, "/tmp/rclone.conf"], 30_000).catch(() => {});
+      }
 
-    const localRef = path.join(this.booksDir, "voices", "sweet_girl_v1", "ref.wav");
-    if (fs.existsSync(localRef)) {
-      await this.runColab(["upload", "-s", SESSION_NAME, localRef, "/content/ref_16k.wav"], 60_000);
+      console.log(`[ColabDispatcher] Bootstrapping CosyVoice 2 environment (mode=${targetEngine}) over colab ssh...`);
+      const setupOut = await this.runColabSsh(
+        this.resolveWorkerScript("setup_env.py"),
+        {
+          COLAB_ENGINE_MODE: targetEngine,
+          COLAB_BASE_CACHE: BASE_CACHE_REMOTE,
+          COLAB_VLLM_CACHE: VLLM_CACHE_REMOTE,
+        },
+        `setup_${Date.now()}`,
+        900_000
+      );
+
+      // Check if setup_env reported vLLM snapshot fallback
+      const modeMatch = setupOut.match(/\[ColabSetupMetric\]\s*(\{[^\n]+\})/);
+      if (modeMatch) {
+        try {
+          const meta = JSON.parse(modeMatch[1]);
+          if (meta.effectiveMode && ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"].includes(meta.effectiveMode)) {
+            if (meta.effectiveMode !== targetEngine) {
+              fallbackReason = fallbackReason
+                ? `${fallbackReason}; ${meta.fallbackReason || "vLLM 快照不可用已降级"}`
+                : meta.fallbackReason || "vLLM 快照不可用，已自动回落 T4 双进程";
+              targetEngine = meta.effectiveMode as EngineTier;
+            }
+          }
+        } catch {
+          // ignore parse failure
+        }
+      }
+
+      const localRef = path.join(this.booksDir, "voices", "sweet_girl_v1", "ref.wav");
+      if (fs.existsSync(localRef)) {
+        await this.runColab(["upload", "-s", SESSION_NAME, localRef, "/content/ref_16k.wav"], 60_000);
+      }
     }
 
     const bootSec = (Date.now() - bootT0) / 1000;
@@ -894,11 +1007,13 @@ export class ColabHeadlessDispatcher {
           }
           const chunkCount = estimateChunkCount(chapterTexts);
           const pref = normalizeEnginePreference(job.enginePreference);
+          const jobTtsModel = normalizeTtsModel(job.ttsModel, job.enginePreference);
+          const modelMeta = TTS_MODEL_CATALOG[jobTtsModel];
           const isAutoMode = pref === "auto";
-          const route = await this.chooseOptimalTier(pref, totalChars, chunkCount);
+          const route = await this.chooseOptimalTier(pref, totalChars, chunkCount, jobTtsModel);
 
           console.log(
-            `[ColabDispatcher] Routing job ${job.jobId}: pref=${pref}, chars=${totalChars}, chunks=${chunkCount} -> ${route.tier} (estCU=${route.estCu.toFixed(
+            `[ColabDispatcher] Routing job ${job.jobId}: model=${jobTtsModel}, pref=${pref}, chars=${totalChars}, chunks=${chunkCount} -> ${route.tier} (estCU=${route.estCu.toFixed(
               3
             )})${route.fallbackReason ? ` [note: ${route.fallbackReason}]` : ""}`
           );
@@ -960,6 +1075,9 @@ export class ColabHeadlessDispatcher {
             const tmpCues = `/tmp/colab_out_${job.jobId}_${chIdx}.cues.json`;
 
             try {
+              const isQwen3 = resolvedEngine === "qwen3_t4";
+              const synthScript = this.resolveWorkerScript(isQwen3 ? "synth_qwen3_chapter.py" : "synth_one_chapter.py");
+
               fs.writeFileSync(
                 tmpIn,
                 JSON.stringify({
@@ -967,7 +1085,9 @@ export class ColabHeadlessDispatcher {
                   chapterIndex: chIdx,
                   chapterTitle: ch.title,
                   content: ch.content,
-                  voiceLabel: job.voiceLabel,
+                  voiceLabel: job.voiceLabel || modelMeta.defaultVoiceLabel,
+                  ttsModel: isQwen3 ? "qwen3_tts" : "cosyvoice2",
+                  ttsModelLabel: isQwen3 ? TTS_MODEL_CATALOG.qwen3_tts.label : TTS_MODEL_CATALOG.cosyvoice2.label,
                   engineMode: resolvedEngine,
                 }),
                 "utf8"
@@ -976,7 +1096,7 @@ export class ColabHeadlessDispatcher {
               const chStartTs = Date.now();
               await this.runColab(["upload", "-s", SESSION_NAME, tmpIn, "/content/ch_in.json"], 60_000);
               const execOut = await this.runColabSsh(
-                path.join(WORKER_DIR, "synth_one_chapter.py"),
+                synthScript,
                 { COLAB_ENGINE_MODE: resolvedEngine },
                 `synth_${chIdx}`,
                 1800_000
@@ -996,7 +1116,7 @@ export class ColabHeadlessDispatcher {
                   } else if (typeof m.elapsedSec === "number" && m.elapsedSec > 0) {
                     synthElapsedSec = m.elapsedSec;
                   }
-                  if (m.engine && ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"].includes(m.engine)) {
+                  if (m.engine && ALL_TIERS.includes(m.engine as EngineTier)) {
                     effectiveTier = m.engine as EngineTier;
                     if (effectiveTier !== resolvedEngine) {
                       runtimeFallbackReason = m.fallbackReason || `${resolvedEngine} 加载异常，已无感回落 ${effectiveTier}`;
@@ -1018,6 +1138,8 @@ export class ColabHeadlessDispatcher {
                 this.recordTierRtf(effectiveTier, synthElapsedSec, durationMs);
               }
 
+              const effectiveModel = TIER_MODEL[effectiveTier];
+              const effectiveModelMeta = TTS_MODEL_CATALOG[effectiveModel];
               await attachChapterAudio(this.store, this.scanner, this.cloudStorage, this.booksDir, {
                 bookId: book.id,
                 chapterIndex: chIdx,
@@ -1025,7 +1147,11 @@ export class ColabHeadlessDispatcher {
                 serverFilePath: tmpOgg,
                 mimeType: "audio/ogg",
                 durationMs,
-                voiceLabel: job.voiceLabel,
+                voiceLabel: job.voiceLabel || effectiveModelMeta.defaultVoiceLabel,
+                ttsModel: typeof cuesMeta?.ttsModel === "string" ? cuesMeta.ttsModel : effectiveModel,
+                ttsModelLabel:
+                  typeof cuesMeta?.ttsModelLabel === "string" ? cuesMeta.ttsModelLabel : effectiveModelMeta.label,
+                ttsEngine: effectiveTier,
                 cues: Array.isArray(cuesMeta?.cues) ? cuesMeta.cues : undefined,
               });
 

@@ -30,6 +30,14 @@ VLLM_VENV = "/content/vllm_py311"
 
 print(f"[ColabSetup] requested={engine_mode} | drive_token={'ON' if HAS_RCLONE_CONF else 'OFF'}", flush=True)
 
+# If switching from Qwen3-TTS on the same warm T4, stop Qwen3 daemon first to free VRAM
+subprocess.run(["pkill", "-f", "_qwen3_daemon.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if os.path.exists("/tmp/qwen3_tts_daemon.sock"):
+    try:
+        os.remove("/tmp/qwen3_tts_daemon.sock")
+    except OSError:
+        pass
+
 
 def run_hb(args, label="step", check=True, interval=15):
     ts = time.time()

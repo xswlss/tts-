@@ -400,6 +400,8 @@ meta = {
     "chapterIndex": inp.get("chapterIndex"),
     "chapterTitle": ch_title,
     "voiceLabel": voice_label,
+    "ttsModel": "cosyvoice2",
+    "ttsModelLabel": "CosyVoice2-0.5B",
     "engine": engine_mode,
     "mimeType": "audio/ogg",
     "durationMs": dur_ms,

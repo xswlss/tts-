@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.BookEntity
+import com.example.data.local.CloudTtsModels
 import com.example.data.network.AudioSynthJobDto
 import com.example.ui.theme.MewcpBellGold
 import java.text.SimpleDateFormat
@@ -331,7 +332,16 @@ fun OrderStyleJobCard(
         else -> Icons.Filled.ErrorOutline
     }
 
+    val modelBadge = CloudTtsModels.shortBadge(
+        ttsModel = job.ttsModel,
+        ttsModelLabel = job.ttsModelLabel,
+        voiceLabel = job.voiceLabel
+    )
+    val isQwen3Job = CloudTtsModels.isQwen3(job.ttsModel, job.ttsModelLabel, job.voiceLabel) ||
+        job.resolvedEngine == "qwen3_t4" || job.enginePreference == "qwen3_t4"
+
     val engineBadge = when (job.resolvedEngine ?: job.enginePreference) {
+        "qwen3_t4" -> "T4 Batch16"
         "l4_4x" -> "L4 四进程"
         "t4_vllm", "vllm" -> "T4 vLLM"
         "t4_2x", "fast_2x", "fast" -> "T4 双进程"
@@ -388,7 +398,22 @@ fun OrderStyleJobCard(
                     }
                 }
 
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isQwen3Job) Color(0xFF2E7D32).copy(alpha = 0.14f) else Color(0xFF3949AB).copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = modelBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isQwen3Job) Color(0xFF1B5E20) else Color(0xFF283593),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+
+                Spacer(Modifier.width(6.dp))
 
                 Surface(
                     shape = RoundedCornerShape(8.dp),

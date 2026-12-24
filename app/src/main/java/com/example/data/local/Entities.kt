@@ -332,6 +332,82 @@ data class BookEntity(
         }
 }
 
+data class CloudTtsModelOption(
+    val id: String,
+    val label: String,
+    val shortBadge: String,
+    val defaultVoiceLabel: String,
+    val subtitle: String,
+    val speedHighlight: String,
+    val recommended: Boolean = false
+)
+
+object CloudTtsModels {
+    const val QWEN3_TTS = "qwen3_tts"
+    const val COSYVOICE2 = "cosyvoice2"
+
+    val all: List<CloudTtsModelOption> = listOf(
+        CloudTtsModelOption(
+            id = QWEN3_TTS,
+            label = "Qwen3-TTS 1.7B",
+            shortBadge = "Qwen3 1.7B",
+            defaultVoiceLabel = "甜美桃子 2.0 (Qwen3-TTS 1.7B)",
+            subtitle = "甜美桃子 2.0 克隆音色 · 标准 T4 秒抢必有货 · 44s 极速冷启",
+            speedHighlight = "Batch=16 · 5x 速 · 0.26 CU/h",
+            recommended = true
+        ),
+        CloudTtsModelOption(
+            id = COSYVOICE2,
+            label = "CosyVoice2-0.5B",
+            shortBadge = "CosyVoice2",
+            defaultVoiceLabel = "甜美少女音 (CosyVoice2)",
+            subtitle = "经典甜美少女音 · 支持 T4/L4 四档动态调度",
+            speedHighlight = "vLLM 0.56 CU/h · 兼容多档",
+            recommended = false
+        )
+    )
+
+    fun optionFor(id: String?): CloudTtsModelOption {
+        val norm = normalizeModelId(id)
+        return all.firstOrNull { it.id == norm } ?: all.first()
+    }
+
+    fun normalizeModelId(raw: String?, engineHint: String? = null, voiceLabel: String? = null): String {
+        val m = raw.orEmpty().trim().lowercase()
+        val e = engineHint.orEmpty().trim().lowercase()
+        val v = voiceLabel.orEmpty().trim().lowercase()
+        return when {
+            m == QWEN3_TTS || m.contains("qwen3") || e == "qwen3_t4" || v.contains("qwen3") || v.contains("桃子") -> QWEN3_TTS
+            m == COSYVOICE2 || m.contains("cosy") || v.contains("cosy") ||
+                e in setOf("t4_1x", "t4_2x", "t4_vllm", "l4_4x", "fast_1x", "fast_2x", "vllm", "l4") -> COSYVOICE2
+            else -> COSYVOICE2
+        }
+    }
+
+    fun isQwen3(ttsModel: String?, ttsModelLabel: String? = null, voiceLabel: String? = null): Boolean {
+        val m = ttsModel.orEmpty().lowercase()
+        val l = ttsModelLabel.orEmpty().lowercase()
+        val v = voiceLabel.orEmpty().lowercase()
+        return m.contains("qwen3") || l.contains("qwen3") || v.contains("qwen3") || v.contains("桃子")
+    }
+
+    fun shortBadge(ttsModel: String?, ttsModelLabel: String? = null, voiceLabel: String? = null): String {
+        return when {
+            isQwen3(ttsModel, ttsModelLabel, voiceLabel) -> "Qwen3 1.7B"
+            !ttsModelLabel.isNullOrBlank() && !ttsModelLabel.contains("cosy", ignoreCase = true) -> ttsModelLabel.take(14)
+            else -> "CosyVoice2"
+        }
+    }
+
+    fun fullLabel(ttsModel: String?, ttsModelLabel: String? = null, voiceLabel: String? = null): String {
+        return when {
+            isQwen3(ttsModel, ttsModelLabel, voiceLabel) -> "Qwen3-TTS 1.7B"
+            !ttsModelLabel.isNullOrBlank() -> ttsModelLabel
+            else -> "CosyVoice2-0.5B"
+        }
+    }
+}
+
 @Entity(
     tableName = "chapters",
     foreignKeys = [
@@ -356,6 +432,8 @@ data class ChapterEntity(
     val hasCloudAudio: Boolean = false,
     val audioDurationMs: Long = 0L,
     val audioVoiceLabel: String? = null,
+    val audioTtsModel: String? = null,
+    val audioTtsModelLabel: String? = null,
     val audioLocalPath: String? = null,
     val audioAlignmentJson: String? = null,
     val audioAlignmentMode: String? = null,

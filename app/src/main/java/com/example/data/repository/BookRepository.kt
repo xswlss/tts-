@@ -10,6 +10,7 @@ import com.example.data.local.BookSourceType
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.BuiltinGuideSeeder
 import com.example.data.local.ChapterEntity
+import com.example.data.local.CloudTtsModels
 import com.example.data.local.ReadingActivitySessionEntity
 import com.example.data.local.ReadingStatsEntity
 import com.example.data.local.TotalStatsSummary
@@ -55,6 +56,8 @@ data class ResolvedChapterAudio(
     val audioFile: File,
     val durationMs: Long,
     val voiceLabel: String,
+    val ttsModel: String = CloudTtsModels.COSYVOICE2,
+    val ttsModelLabel: String = "CosyVoice2-0.5B",
     val alignmentMode: String,
     val cues: List<ChapterAudioCueDto>
 )
@@ -445,9 +448,14 @@ class BookRepository(
                                     hasCloudAudio = old?.hasCloudAudio ?: false,
                                     audioDurationMs = old?.audioDurationMs ?: 0L,
                                     audioVoiceLabel = old?.audioVoiceLabel,
+                                    audioTtsModel = old?.audioTtsModel,
+                                    audioTtsModelLabel = old?.audioTtsModelLabel,
                                     audioLocalPath = old?.audioLocalPath,
                                     audioAlignmentJson = old?.audioAlignmentJson,
-                                    audioAlignmentMode = old?.audioAlignmentMode
+                                    audioAlignmentMode = old?.audioAlignmentMode,
+                                    lastAudioPositionMs = old?.lastAudioPositionMs ?: 0L,
+                                    lastAudioParagraphIndex = old?.lastAudioParagraphIndex ?: 0,
+                                    lastAudioUpdatedAt = old?.lastAudioUpdatedAt ?: 0L
                                 )
                             }
                             database.chapterDao().insertChapters(entities)
@@ -614,6 +622,8 @@ class BookRepository(
                     hasCloudAudio = ch.hasAudio || old.hasCloudAudio,
                     audioDurationMs = ch.audioDurationMs.takeIf { it > 0L } ?: old.audioDurationMs,
                     audioVoiceLabel = ch.audioVoiceLabel?.takeIf { it.isNotBlank() } ?: old.audioVoiceLabel,
+                    audioTtsModel = ch.audioTtsModel?.takeIf { it.isNotBlank() } ?: old.audioTtsModel,
+                    audioTtsModelLabel = ch.audioTtsModelLabel?.takeIf { it.isNotBlank() } ?: old.audioTtsModelLabel,
                     audioAlignmentMode = ch.alignmentMode?.takeIf { it.isNotBlank() } ?: old.audioAlignmentMode
                 )
             } else {
@@ -627,6 +637,8 @@ class BookRepository(
                     hasCloudAudio = ch.hasAudio,
                     audioDurationMs = ch.audioDurationMs,
                     audioVoiceLabel = ch.audioVoiceLabel,
+                    audioTtsModel = ch.audioTtsModel,
+                    audioTtsModelLabel = ch.audioTtsModelLabel,
                     audioAlignmentMode = ch.alignmentMode
                 )
             }
@@ -675,10 +687,21 @@ class BookRepository(
             if (file.exists() && file.length() > 256L) {
                 file.setLastModified(System.currentTimeMillis())
                 val cues = parseAlignmentCues(chapter.audioAlignmentJson)
+                val resolvedModelId = CloudTtsModels.normalizeModelId(
+                    raw = chapter.audioTtsModel,
+                    voiceLabel = chapter.audioVoiceLabel
+                )
+                val resolvedModelLabel = CloudTtsModels.fullLabel(
+                    ttsModel = chapter.audioTtsModel,
+                    ttsModelLabel = chapter.audioTtsModelLabel,
+                    voiceLabel = chapter.audioVoiceLabel
+                )
                 return ResolvedChapterAudio(
                     audioFile = file,
                     durationMs = chapter.audioDurationMs,
                     voiceLabel = chapter.audioVoiceLabel.orEmpty().ifBlank { "云端精制音轨" },
+                    ttsModel = resolvedModelId,
+                    ttsModelLabel = resolvedModelLabel,
                     alignmentMode = chapter.audioAlignmentMode.orEmpty().ifBlank { if (cues.isNotEmpty()) "cues" else "auto_weighted" },
                     cues = cues
                 )
@@ -744,12 +767,24 @@ class BookRepository(
         }
 
         val cuesJson = if (meta.cues.isNotEmpty()) mcpClient.gson.toJson(meta.cues) else null
+        val resolvedModelId = CloudTtsModels.normalizeModelId(
+            raw = meta.ttsModel,
+            engineHint = meta.ttsEngine,
+            voiceLabel = meta.voiceLabel
+        )
+        val resolvedModelLabel = CloudTtsModels.fullLabel(
+            ttsModel = meta.ttsModel,
+            ttsModelLabel = meta.ttsModelLabel,
+            voiceLabel = meta.voiceLabel
+        )
         database.chapterDao().updateChapterAudio(
             bookId = bookId,
             chapterIndex = chapterIndex,
             hasCloudAudio = true,
             durationMs = meta.durationMs,
             voiceLabel = meta.voiceLabel.ifBlank { "云端精制音轨" },
+            ttsModel = resolvedModelId,
+            ttsModelLabel = resolvedModelLabel,
             localPath = destFile.absolutePath,
             alignmentJson = cuesJson,
             alignmentMode = meta.alignmentMode.ifBlank { if (meta.cues.isNotEmpty()) "cues" else "estimated" }
@@ -759,6 +794,8 @@ class BookRepository(
             audioFile = destFile,
             durationMs = meta.durationMs,
             voiceLabel = meta.voiceLabel.ifBlank { "云端精制音轨" },
+            ttsModel = resolvedModelId,
+            ttsModelLabel = resolvedModelLabel,
             alignmentMode = meta.alignmentMode.ifBlank { if (meta.cues.isNotEmpty()) "cues" else "estimated" },
             cues = meta.cues
         )
@@ -799,6 +836,10 @@ class BookRepository(
         val cloudAudioIndices: Set<Int> = emptySet(),
         val localCachedIndices: Set<Int> = emptySet(),
         val chapterTitles: Map<Int, String> = emptyMap(),
+        val chapterModelIds: Map<Int, String> = emptyMap(),
+        val chapterModelLabels: Map<Int, String> = emptyMap(),
+        val chapterVoiceLabels: Map<Int, String> = emptyMap(),
+        val chapterDurationsMs: Map<Int, Long> = emptyMap(),
         val syncedFromServer: Boolean = false,
         val cloudBackedOnServer: Boolean = false
     ) {
@@ -816,10 +857,24 @@ class BookRepository(
         val cloudSet = LinkedHashSet<Int>()
         val localSet = LinkedHashSet<Int>()
         val titleMap = LinkedHashMap<Int, String>()
+        val modelIdMap = LinkedHashMap<Int, String>()
+        val modelLabelMap = LinkedHashMap<Int, String>()
+        val voiceLabelMap = LinkedHashMap<Int, String>()
+        val durationMap = LinkedHashMap<Int, Long>()
 
         for (ch in chapters) {
             titleMap[ch.chapterIndex] = ch.title
-            if (ch.hasCloudAudio) cloudSet.add(ch.chapterIndex)
+            if (ch.hasCloudAudio) {
+                cloudSet.add(ch.chapterIndex)
+                modelIdMap[ch.chapterIndex] = CloudTtsModels.normalizeModelId(ch.audioTtsModel, voiceLabel = ch.audioVoiceLabel)
+                modelLabelMap[ch.chapterIndex] = CloudTtsModels.fullLabel(ch.audioTtsModel, ch.audioTtsModelLabel, ch.audioVoiceLabel)
+                if (!ch.audioVoiceLabel.isNullOrBlank()) {
+                    voiceLabelMap[ch.chapterIndex] = ch.audioVoiceLabel
+                }
+                if (ch.audioDurationMs > 0L) {
+                    durationMap[ch.chapterIndex] = ch.audioDurationMs
+                }
+            }
             val localFile = ch.audioLocalPath?.let { File(it) }
             if (localFile != null && localFile.exists() && localFile.length() > 256L) {
                 localSet.add(ch.chapterIndex)
@@ -874,12 +929,21 @@ class BookRepository(
                     if (audio.chapterTitle.isNotBlank() && !titleMap.containsKey(audio.chapterIndex)) {
                         titleMap[audio.chapterIndex] = audio.chapterTitle
                     }
+                    val mId = CloudTtsModels.normalizeModelId(audio.ttsModel, audio.ttsEngine, audio.voiceLabel)
+                    val mLabel = CloudTtsModels.fullLabel(audio.ttsModel, audio.ttsModelLabel, audio.voiceLabel)
+                    val vLabel = audio.voiceLabel.ifBlank { "云端精制音轨" }
+                    modelIdMap[audio.chapterIndex] = mId
+                    modelLabelMap[audio.chapterIndex] = mLabel
+                    voiceLabelMap[audio.chapterIndex] = vLabel
+                    if (audio.durationMs > 0L) durationMap[audio.chapterIndex] = audio.durationMs
                     chapterDao.updateChapterAudio(
                         bookId = bookId,
                         chapterIndex = audio.chapterIndex,
                         hasCloudAudio = true,
                         durationMs = audio.durationMs,
-                        voiceLabel = audio.voiceLabel.ifBlank { "云端精制音轨" },
+                        voiceLabel = vLabel,
+                        ttsModel = mId,
+                        ttsModelLabel = mLabel,
                         alignmentMode = audio.alignmentMode.ifBlank { null }
                     )
                 }
@@ -899,6 +963,10 @@ class BookRepository(
             cloudAudioIndices = cloudSet,
             localCachedIndices = localSet,
             chapterTitles = titleMap,
+            chapterModelIds = modelIdMap,
+            chapterModelLabels = modelLabelMap,
+            chapterVoiceLabels = voiceLabelMap,
+            chapterDurationsMs = durationMap,
             syncedFromServer = syncedFromServer,
             cloudBackedOnServer = cloudBackedOnServer
         )

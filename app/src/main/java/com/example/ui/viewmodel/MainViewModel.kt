@@ -1095,16 +1095,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setCloudTtsModel(modelId: String) {
+        viewModelScope.launch {
+            repository.preferences.updateCloudTtsModel(modelId)
+            val p = repository.preferences.preferencesFlow.first()
+            if (p.isCloudApproved) {
+                repository.mcpClient.saveDefaultTtsModel(
+                    baseUrl = p.mcpServerUrl,
+                    deviceId = p.deviceId,
+                    deviceToken = p.deviceToken,
+                    defaultTtsModel = modelId
+                )
+            }
+        }
+    }
+
     fun createAudioJob(
         bookId: String,
         chapterStart: Int,
         chapterEnd: Int,
+        ttsModel: String? = null,
         enginePreference: String = "auto",
         targetChapterIndices: List<Int>? = null,
         onResult: (Result<CreateAudioJobResponse>) -> Unit = {}
     ) {
         viewModelScope.launch {
             val p = repository.preferences.preferencesFlow.first()
+            val resolvedModel = ttsModel?.takeIf { it.isNotBlank() } ?: p.cloudTtsModel
+            val modelOpt = com.example.data.local.CloudTtsModels.optionFor(resolvedModel)
             _isCreatingAudioJob.value = true
             val res = repository.mcpClient.createAudioJob(
                 baseUrl = p.mcpServerUrl,
@@ -1113,7 +1131,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 bookId = bookId,
                 chapterStart = chapterStart,
                 chapterEnd = chapterEnd,
-                enginePreference = enginePreference,
+                ttsModel = modelOpt.id,
+                voiceLabel = modelOpt.defaultVoiceLabel,
+                enginePreference = if (modelOpt.id == com.example.data.local.CloudTtsModels.QWEN3_TTS) "qwen3_t4" else enginePreference,
                 targetChapterIndices = targetChapterIndices
             )
             res.onSuccess { created ->
@@ -1131,7 +1151,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "（已自动跳过 ${created.skippedExistingCount} 章已压内容）"
                     } else ""
                     _snackbarMessage.value = when {
-                        created.autoDispatched -> "VPS 已按四档动态最优费率调度 Colab 显卡$skipHint，可随时锁屏喵~"
+                        created.autoDispatched -> "VPS 已按 ${modelOpt.shortBadge} 调度 Colab 显卡$skipHint，可随时锁屏喵~"
                         created.uploadedToDrive -> "已入队并推送至 Google Drive$skipHint"
                         else -> "已创建压制任务$skipHint"
                     }

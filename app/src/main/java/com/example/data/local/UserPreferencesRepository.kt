@@ -68,6 +68,7 @@ data class AppPreferences(
     val preferCloudChapterAudio: Boolean = true,
     val autoFallbackToSystemTts: Boolean = true,
     val audioPrefetchChapterCount: Int = 2,
+    val cloudTtsModel: String = CloudTtsModels.QWEN3_TTS,
     // Cloud server & per-device approval credentials
     val mcpServerUrl: String = "",
     val mcpAuthToken: String = "",
@@ -143,6 +144,7 @@ class UserPreferencesRepository(private val context: Context) {
         val PREFER_CLOUD_AUDIO = booleanPreferencesKey("prefer_cloud_chapter_audio")
         val AUTO_FALLBACK_SYSTEM = booleanPreferencesKey("auto_fallback_system_tts")
         val AUDIO_PREFETCH_COUNT = intPreferencesKey("audio_prefetch_chapter_count")
+        val CLOUD_TTS_MODEL = stringPreferencesKey("cloud_tts_model")
 
         val MCP_URL = stringPreferencesKey("mcp_server_url")
         val MCP_TOKEN = stringPreferencesKey("mcp_auth_token")
@@ -209,6 +211,7 @@ class UserPreferencesRepository(private val context: Context) {
             preferCloudChapterAudio = prefs[Keys.PREFER_CLOUD_AUDIO] ?: true,
             autoFallbackToSystemTts = prefs[Keys.AUTO_FALLBACK_SYSTEM] ?: true,
             audioPrefetchChapterCount = (prefs[Keys.AUDIO_PREFETCH_COUNT] ?: 2).coerceIn(1, 5),
+            cloudTtsModel = prefs[Keys.CLOUD_TTS_MODEL]?.takeIf { it.isNotBlank() } ?: CloudTtsModels.QWEN3_TTS,
             mcpServerUrl = prefs[Keys.MCP_URL] ?: "",
             mcpAuthToken = prefs[Keys.MCP_TOKEN] ?: "",
             deviceId = prefs[Keys.DEVICE_ID] ?: "",
@@ -436,6 +439,13 @@ class UserPreferencesRepository(private val context: Context) {
             preferCloudChapterAudio?.let { prefs[Keys.PREFER_CLOUD_AUDIO] = it }
             autoFallbackToSystemTts?.let { prefs[Keys.AUTO_FALLBACK_SYSTEM] = it }
             audioPrefetchChapterCount?.let { prefs[Keys.AUDIO_PREFETCH_COUNT] = it.coerceIn(1, 5) }
+        }
+    }
+
+    suspend fun updateCloudTtsModel(modelId: String) {
+        val norm = CloudTtsModels.normalizeModelId(modelId)
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.CLOUD_TTS_MODEL] = norm
         }
     }
 

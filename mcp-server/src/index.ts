@@ -20,7 +20,12 @@ import {
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
 import { packTimedEdgeBinaryFrame, synthesizeEdgeTtsTimed } from "./edgeTts.js";
 import { resolveHostedCoverFile, setBookCover } from "./bookCover.js";
-import { AudioJobManager } from "./audioJobs.js";
+import {
+  AudioJobManager,
+  TTS_MODEL_CATALOG,
+  inferChapterTtsModel,
+  normalizeTtsModel,
+} from "./audioJobs.js";
 import { ColabHeadlessDispatcher, normalizeEnginePreference } from "./colabDispatcher.js";
 import { BookRecord, ClientDownloadTaskStatus, DeviceApprovalStatus } from "./types.js";
 
@@ -438,15 +443,22 @@ app.get("/api/books/:id/chapters", deviceAuthMiddleware, async (req: Request, re
     const audioByChapter = new Map(store.listChapterAudioForBook(bookId).map((a) => [a.chapterIndex, a]));
     const chapters = scanner.getLocalChapters(book).map((ch) => {
       const a = audioByChapter.get(ch.index);
-      return a
-        ? {
-            ...ch,
-            hasAudio: true,
-            audioDurationMs: a.durationMs ?? 0,
-            audioVoiceLabel: a.voiceLabel ?? "云端精制音轨",
-            alignmentMode: a.alignmentMode,
-          }
-        : ch;
+      if (!a) return ch;
+      const modelInfo = inferChapterTtsModel({
+        ttsModel: a.ttsModel,
+        ttsModelLabel: a.ttsModelLabel,
+        ttsEngine: a.ttsEngine,
+        voiceLabel: a.voiceLabel,
+      });
+      return {
+        ...ch,
+        hasAudio: true,
+        audioDurationMs: a.durationMs ?? 0,
+        audioVoiceLabel: a.voiceLabel ?? "云端精制音轨",
+        audioTtsModel: modelInfo.ttsModel,
+        audioTtsModelLabel: modelInfo.ttsModelLabel,
+        alignmentMode: a.alignmentMode,
+      };
     });
     res.json({ ok: true, chapters });
   } catch (err: any) {
@@ -525,17 +537,28 @@ app.get("/api/books/:id/audio", deviceAuthMiddleware, (req: Request, res: Respon
     res.status(404).json({ ok: false, error: "Book not found" });
     return;
   }
-  const list = store.listChapterAudioForBook(bookId).map((a) => ({
-    chapterIndex: a.chapterIndex,
-    chapterTitle: a.chapterTitle,
-    durationMs: a.durationMs ?? 0,
-    voiceLabel: a.voiceLabel ?? "云端精制音轨",
-    alignmentMode: a.alignmentMode,
-    cuesCount: a.alignmentCues?.length ?? 0,
-    mimeType: a.mimeType,
-    fileSizeBytes: a.fileSizeBytes ?? 0,
-    updatedAt: a.updatedAt,
-  }));
+  const list = store.listChapterAudioForBook(bookId).map((a) => {
+    const modelInfo = inferChapterTtsModel({
+      ttsModel: a.ttsModel,
+      ttsModelLabel: a.ttsModelLabel,
+      ttsEngine: a.ttsEngine,
+      voiceLabel: a.voiceLabel,
+    });
+    return {
+      chapterIndex: a.chapterIndex,
+      chapterTitle: a.chapterTitle,
+      durationMs: a.durationMs ?? 0,
+      voiceLabel: a.voiceLabel ?? "云端精制音轨",
+      ttsModel: modelInfo.ttsModel,
+      ttsModelLabel: modelInfo.ttsModelLabel,
+      ttsEngine: a.ttsEngine ?? null,
+      alignmentMode: a.alignmentMode,
+      cuesCount: a.alignmentCues?.length ?? 0,
+      mimeType: a.mimeType,
+      fileSizeBytes: a.fileSizeBytes ?? 0,
+      updatedAt: a.updatedAt,
+    };
+  });
   const cloudBacked = Boolean(book.cloudFilePath || book.cloudChaptersJsonPath || book.localFilePath);
   res.json({ ok: true, bookId, cloudBacked, audioChaptersCount: list.length, chapters: list });
 });
@@ -548,6 +571,12 @@ app.get("/api/books/:id/chapter/:index/audio/meta", deviceAuthMiddleware, (req: 
     res.status(404).json({ ok: false, hasAudio: false, error: "Chapter audio not available" });
     return;
   }
+  const modelInfo = inferChapterTtsModel({
+    ttsModel: rec.ttsModel,
+    ttsModelLabel: rec.ttsModelLabel,
+    ttsEngine: rec.ttsEngine,
+    voiceLabel: rec.voiceLabel,
+  });
   res.json({
     ok: true,
     hasAudio: true,
@@ -559,6 +588,9 @@ app.get("/api/books/:id/chapter/:index/audio/meta", deviceAuthMiddleware, (req: 
       durationMs: rec.durationMs ?? 0,
       fileSizeBytes: rec.fileSizeBytes ?? 0,
       voiceLabel: rec.voiceLabel ?? "云端精制音轨",
+      ttsModel: modelInfo.ttsModel,
+      ttsModelLabel: modelInfo.ttsModelLabel,
+      ttsEngine: rec.ttsEngine ?? null,
       alignmentMode: rec.alignmentMode,
       bodyCoverageRatio: rec.bodyCoverageRatio ?? 0,
       streamPath: `/api/books/${encodeURIComponent(bookId)}/chapter/${chapterIndex}/audio/stream`,
@@ -917,13 +949,29 @@ async function runDriveAudioSync(bookId?: string) {
 
 // ==================== Audio Synthesis Job Queue & Colab Launcher APIs ====================
 app.get("/api/audio/colab-config", deviceAuthMiddleware, (_req: Request, res: Response) => {
-  res.json({ ok: true, colabNotebookUrl: audioJobs.getColabNotebookUrl() });
+  res.json({
+    ok: true,
+    colabNotebookUrl: audioJobs.getColabNotebookUrl(),
+    defaultTtsModel: audioJobs.getDefaultTtsModel(),
+    availableModels: Object.values(TTS_MODEL_CATALOG),
+  });
 });
 
 app.put("/api/audio/colab-config", deviceAuthMiddleware, (req: Request, res: Response) => {
-  const url = typeof req.body?.colabNotebookUrl === "string" ? req.body.colabNotebookUrl.trim() : "";
-  const saved = audioJobs.setColabNotebookUrl(url);
-  res.json({ ok: true, colabNotebookUrl: saved });
+  const url =
+    typeof req.body?.colabNotebookUrl === "string"
+      ? audioJobs.setColabNotebookUrl(req.body.colabNotebookUrl.trim())
+      : audioJobs.getColabNotebookUrl();
+  const defaultTtsModel =
+    typeof req.body?.defaultTtsModel === "string" && req.body.defaultTtsModel.trim()
+      ? audioJobs.setDefaultTtsModel(req.body.defaultTtsModel)
+      : audioJobs.getDefaultTtsModel();
+  res.json({
+    ok: true,
+    colabNotebookUrl: url,
+    defaultTtsModel,
+    availableModels: Object.values(TTS_MODEL_CATALOG),
+  });
 });
 
 app.get("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Response) => {
@@ -988,9 +1036,16 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
       return;
     }
 
-    const enginePreference = normalizeEnginePreference(
-      typeof req.body?.enginePreference === "string" ? req.body.enginePreference : "auto"
-    );
+    const rawEngine = typeof req.body?.enginePreference === "string" ? req.body.enginePreference : undefined;
+    const rawTtsModel = typeof req.body?.ttsModel === "string" && req.body.ttsModel.trim() ? req.body.ttsModel : undefined;
+    const ttsModel = rawTtsModel
+      ? normalizeTtsModel(rawTtsModel, rawEngine)
+      : rawEngine && rawEngine !== "auto"
+        ? normalizeTtsModel(undefined, rawEngine)
+        : audioJobs.getDefaultTtsModel();
+    const modelMeta = TTS_MODEL_CATALOG[ttsModel];
+    const enginePreference =
+      ttsModel === "qwen3_tts" ? "qwen3_t4" : normalizeEnginePreference(rawEngine ?? "auto");
 
     const result = await audioJobs.createJob({
       bookId: latestBook.id,
@@ -1001,8 +1056,13 @@ app.post("/api/audio/jobs", deviceAuthMiddleware, async (req: Request, res: Resp
       chapterEnd: filteredIndices[filteredIndices.length - 1],
       targetChapterIndices: filteredIndices,
       skippedExistingCount,
-      voiceId: typeof req.body?.voiceId === "string" ? req.body.voiceId : undefined,
-      voiceLabel: typeof req.body?.voiceLabel === "string" ? req.body.voiceLabel : undefined,
+      ttsModel,
+      ttsModelLabel: modelMeta.label,
+      voiceId: typeof req.body?.voiceId === "string" && req.body.voiceId.trim() ? req.body.voiceId : modelMeta.defaultVoiceId,
+      voiceLabel:
+        typeof req.body?.voiceLabel === "string" && req.body.voiceLabel.trim()
+          ? req.body.voiceLabel
+          : modelMeta.defaultVoiceLabel,
       enginePreference,
     });
     // Automatically boot Colab GPU headlessly in background on VPS!
@@ -1398,9 +1458,16 @@ adminApp.post("/audio/jobs", async (req: Request, res: Response) => {
     const latestBook = store.getBook(bookId) ?? book;
     const chapterStart = Number(req.body?.chapterStart ?? 0);
     const chapterEnd = Number(req.body?.chapterEnd ?? chapterStart);
-    const enginePreference = normalizeEnginePreference(
-      typeof req.body?.enginePreference === "string" ? req.body.enginePreference : "auto"
-    );
+    const rawEngine = typeof req.body?.enginePreference === "string" ? req.body.enginePreference : undefined;
+    const rawTtsModel = typeof req.body?.ttsModel === "string" && req.body.ttsModel.trim() ? req.body.ttsModel : undefined;
+    const ttsModel = rawTtsModel
+      ? normalizeTtsModel(rawTtsModel, rawEngine)
+      : rawEngine && rawEngine !== "auto"
+        ? normalizeTtsModel(undefined, rawEngine)
+        : audioJobs.getDefaultTtsModel();
+    const modelMeta = TTS_MODEL_CATALOG[ttsModel];
+    const enginePreference =
+      ttsModel === "qwen3_tts" ? "qwen3_t4" : normalizeEnginePreference(rawEngine ?? "auto");
     const result = await audioJobs.createJob({
       bookId: latestBook.id,
       bookTitle: latestBook.title,
@@ -1408,6 +1475,10 @@ adminApp.post("/audio/jobs", async (req: Request, res: Response) => {
       cloudChaptersJsonPath: latestBook.cloudChaptersJsonPath,
       chapterStart,
       chapterEnd,
+      ttsModel,
+      ttsModelLabel: modelMeta.label,
+      voiceId: modelMeta.defaultVoiceId,
+      voiceLabel: modelMeta.defaultVoiceLabel,
       enginePreference,
     });
     colabDispatcher.triggerQueueProcessing();

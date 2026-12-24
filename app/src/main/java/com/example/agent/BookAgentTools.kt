@@ -2977,7 +2977,8 @@ class BookAgentTools(
 
         val start = args.int("chapter_start", 0).coerceAtLeast(0)
         val end = args.int("chapter_end", start + 4).coerceAtLeast(start)
-        val engine = args.str("engine_preference").ifBlank { "auto" }
+        val ttsModel = args.str("tts_model").ifBlank { prefs.cloudTtsModel }
+        val engine = args.str("engine_preference").ifBlank { if (ttsModel == "qwen3_tts") "qwen3_t4" else "auto" }
 
         val resp = repository.mcpClient.createAudioJob(
             baseUrl = prefs.mcpServerUrl,
@@ -2986,6 +2987,7 @@ class BookAgentTools(
             bookId = bookId,
             chapterStart = start,
             chapterEnd = end,
+            ttsModel = ttsModel,
             enginePreference = engine
         ).getOrThrow()
         return gson.toJson(resp)

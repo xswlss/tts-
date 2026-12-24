@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.example.data.local.ActivitySessionType
 import com.example.data.local.AppPreferences
+import com.example.data.local.CloudTtsModels
 import com.example.data.local.EdgeTtsStylePreset
 import com.example.data.local.SleepTimerMode
 import com.example.data.local.TtsEngineType
@@ -34,7 +35,9 @@ enum class ChapterCraftAudioState {
 
 data class ChapterCraftInfo(
     val state: ChapterCraftAudioState = ChapterCraftAudioState.NOT_CRAFTED,
-    val voiceLabel: String = "喵音精制 · CosyVoice 2",
+    val voiceLabel: String = "甜美桃子 2.0 (Qwen3-TTS 1.7B)",
+    val ttsModelId: String = "",
+    val ttsModelLabel: String = "",
     val isCloudApproved: Boolean = false,
     val isLocalOnlyBook: Boolean = false
 )
@@ -333,7 +336,8 @@ class TtsPlaybackController(
         lastSavedChapterSecond = startMs / 1000L
         val initSeg = initialTimeline.findSegmentAt(startMs)
         val alignBadge = if (initialTimeline.isExactAligned) "精准时间轴" else "智能语速对齐"
-        val badge = "${resolvedAudio.voiceLabel.ifBlank { "云端音轨" }} · $alignBadge"
+        val modelShort = CloudTtsModels.shortBadge(resolvedAudio.ttsModel, resolvedAudio.ttsModelLabel, resolvedAudio.voiceLabel)
+        val badge = "$modelShort · ${resolvedAudio.voiceLabel.ifBlank { "云端音轨" }} · $alignBadge"
 
         ensurePlaybackServiceStarted()
         startListeningTracker()
@@ -912,15 +916,33 @@ class TtsPlaybackController(
             latestBook.id.startsWith("builtin_") ||
             (latestBook.isLocal && !snap.cloudBackedOnServer && snap.cloudAudioIndices.isEmpty() && latestBook.audioChaptersCount <= 0)
         val chapter = getCurrentBookChapters().firstOrNull { it.chapterIndex == s.chapterIndex }
-        val voiceLabel = chapter?.audioVoiceLabel?.takeIf { it.isNotBlank() } ?: "喵音精制 · CosyVoice 2"
         val craftState = when {
             s.chapterIndex in snap.localCachedIndices -> ChapterCraftAudioState.READY_LOCAL
             s.chapterIndex in snap.cloudAudioIndices -> ChapterCraftAudioState.CLOUD_ONLY
             else -> ChapterCraftAudioState.NOT_CRAFTED
         }
+        val rawVoice = snap.chapterVoiceLabels[s.chapterIndex]
+            ?.takeIf { it.isNotBlank() }
+            ?: chapter?.audioVoiceLabel?.takeIf { it.isNotBlank() }
+        val defaultOpt = CloudTtsModels.optionFor(prefs.cloudTtsModel)
+        val voiceLabel = rawVoice ?: defaultOpt.defaultVoiceLabel
+        val resolvedModelId = if (craftState == ChapterCraftAudioState.NOT_CRAFTED) {
+            defaultOpt.id
+        } else {
+            snap.chapterModelIds[s.chapterIndex]
+                ?: CloudTtsModels.normalizeModelId(chapter?.audioTtsModel, voiceLabel = rawVoice)
+        }
+        val resolvedModelLabel = if (craftState == ChapterCraftAudioState.NOT_CRAFTED) {
+            defaultOpt.label
+        } else {
+            snap.chapterModelLabels[s.chapterIndex]
+                ?: CloudTtsModels.fullLabel(chapter?.audioTtsModel, chapter?.audioTtsModelLabel, rawVoice)
+        }
         return ChapterCraftInfo(
             state = craftState,
             voiceLabel = voiceLabel,
+            ttsModelId = resolvedModelId,
+            ttsModelLabel = resolvedModelLabel,
             isCloudApproved = prefs.isCloudApproved,
             isLocalOnlyBook = isLocalOnly
         )

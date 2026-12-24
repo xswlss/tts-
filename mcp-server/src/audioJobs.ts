@@ -8,8 +8,10 @@ import { CloudStorageManager } from "./cloudStorage.js";
 const execFileAsync = promisify(execFile);
 
 export type AudioJobStatus = "pending" | "running" | "completed" | "failed" | "stalled";
+export type TtsModelId = "qwen3_tts" | "cosyvoice2";
 export type AudioEnginePreference =
   | "auto"
+  | "qwen3_t4"
   | "t4_1x"
   | "t4_2x"
   | "t4_vllm"
@@ -17,7 +19,77 @@ export type AudioEnginePreference =
   | "fast_1x"
   | "fast_2x"
   | "vllm";
-export type ResolvedAudioEngine = "t4_1x" | "t4_2x" | "t4_vllm" | "l4_4x" | "fast_1x" | "fast_2x" | "vllm";
+export type ResolvedAudioEngine = "qwen3_t4" | "t4_1x" | "t4_2x" | "t4_vllm" | "l4_4x" | "fast_1x" | "fast_2x" | "vllm";
+
+export interface TtsModelMeta {
+  id: TtsModelId;
+  label: string;
+  shortLabel: string;
+  defaultVoiceId: string;
+  defaultVoiceLabel: string;
+  recommended: boolean;
+  description: string;
+  gpuTierSummary: string;
+}
+
+export const TTS_MODEL_CATALOG: Record<TtsModelId, TtsModelMeta> = {
+  qwen3_tts: {
+    id: "qwen3_tts",
+    label: "Qwen3-TTS 1.7B",
+    shortLabel: "Qwen3 1.7B",
+    defaultVoiceId: "volc_tianmeitaozi_2.0",
+    defaultVoiceLabel: "甜美桃子 2.0 (Qwen3-TTS 1.7B)",
+    recommended: true,
+    description: "阿里通义 Qwen3-TTS-12Hz-1.7B 零样本克隆「火山甜美桃子 2.0」，标准 T4 秒抢必有货，44s 冷启 + Batch=16 极速压制（RTF≈0.21，约 0.27 CU/音频小时）。",
+    gpuTierSummary: "标准 T4 · Batch=16（必有货）",
+  },
+  cosyvoice2: {
+    id: "cosyvoice2",
+    label: "CosyVoice2-0.5B",
+    shortLabel: "CosyVoice2",
+    defaultVoiceId: "sweet_girl_v1",
+    defaultVoiceLabel: "甜美少女音 (CosyVoice2)",
+    recommended: false,
+    description: "经典 CosyVoice2-0.5B 甜美少女音，支持 T4 单/双进程、T4 vLLM 与 L4 四进程动态算力调度。",
+    gpuTierSummary: "四档动态调度 (T4 / L4)",
+  },
+};
+
+export function normalizeTtsModel(raw?: string | null, engineHint?: string | null): TtsModelId {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "qwen3_tts" || v === "qwen3" || v === "qwen3-tts" || v === "qwen3_1.7b") return "qwen3_tts";
+  if (v === "cosyvoice2" || v === "cosyvoice" || v === "cosy") return "cosyvoice2";
+  const e = (engineHint ?? "").trim().toLowerCase();
+  if (e === "qwen3_t4" || e === "qwen3") return "qwen3_tts";
+  if (e === "t4_1x" || e === "t4_2x" || e === "t4_vllm" || e === "l4_4x" || e === "fast_1x" || e === "fast_2x" || e === "fast" || e === "vllm" || e === "l4") {
+    return "cosyvoice2";
+  }
+  return "qwen3_tts";
+}
+
+export function inferChapterTtsModel(input: {
+  ttsModel?: string | null;
+  ttsModelLabel?: string | null;
+  ttsEngine?: string | null;
+  voiceLabel?: string | null;
+}): { ttsModel: string; ttsModelLabel: string } {
+  const rawModel = (input.ttsModel ?? "").trim().toLowerCase();
+  const rawLabel = (input.ttsModelLabel ?? "").trim();
+  const rawEngine = (input.ttsEngine ?? "").trim().toLowerCase();
+  const rawVoice = (input.voiceLabel ?? "").trim().toLowerCase();
+
+  if (rawModel === "qwen3_tts" || rawModel.includes("qwen3") || rawEngine === "qwen3_t4" || rawVoice.includes("qwen3") || rawVoice.includes("桃子")) {
+    return { ttsModel: "qwen3_tts", ttsModelLabel: rawLabel || TTS_MODEL_CATALOG.qwen3_tts.label };
+  }
+  if (rawModel === "cosyvoice2" || rawModel.includes("cosy") || rawVoice.includes("cosy") || ["t4_1x", "t4_2x", "t4_vllm", "l4_4x"].includes(rawEngine)) {
+    return { ttsModel: "cosyvoice2", ttsModelLabel: rawLabel || TTS_MODEL_CATALOG.cosyvoice2.label };
+  }
+  if (rawModel) {
+    return { ttsModel: rawModel, ttsModelLabel: rawLabel || rawModel };
+  }
+  // Legacy cloud-synthesized chapters created before Qwen3 integration were all CosyVoice2-0.5B
+  return { ttsModel: "cosyvoice2", ttsModelLabel: rawLabel || TTS_MODEL_CATALOG.cosyvoice2.label };
+}
 
 export interface AudioSynthJob {
   jobId: string;
@@ -29,6 +101,8 @@ export interface AudioSynthJob {
   chapterEnd: number;
   targetChapterIndices?: number[];
   skippedExistingCount?: number;
+  ttsModel?: TtsModelId;
+  ttsModelLabel?: string;
   voiceId: string;
   voiceLabel: string;
   enginePreference?: AudioEnginePreference;
@@ -49,6 +123,7 @@ export interface AudioSynthJob {
 
 interface PersistedAudioJobsState {
   colabNotebookUrl: string;
+  defaultTtsModel?: TtsModelId;
   jobs: Record<string, AudioSynthJob>;
 }
 
@@ -76,6 +151,10 @@ export class AudioJobManager {
         if (raw && typeof raw === "object") {
           this.state = {
             colabNotebookUrl: typeof raw.colabNotebookUrl === "string" ? raw.colabNotebookUrl : this.state.colabNotebookUrl,
+            defaultTtsModel:
+              raw.defaultTtsModel === "cosyvoice2" || raw.defaultTtsModel === "qwen3_tts"
+                ? raw.defaultTtsModel
+                : "qwen3_tts",
             jobs: raw.jobs && typeof raw.jobs === "object" ? raw.jobs : {},
           };
         }
@@ -100,6 +179,17 @@ export class AudioJobManager {
     this.state.colabNotebookUrl = url.trim();
     this.save();
     return this.state.colabNotebookUrl;
+  }
+
+  getDefaultTtsModel(): TtsModelId {
+    return this.state.defaultTtsModel ?? "qwen3_tts";
+  }
+
+  setDefaultTtsModel(model: string): TtsModelId {
+    const normalized = normalizeTtsModel(model);
+    this.state.defaultTtsModel = normalized;
+    this.save();
+    return normalized;
   }
 
   private withStalledCheck(job: AudioSynthJob): AudioSynthJob {
@@ -206,6 +296,8 @@ export class AudioJobManager {
     chapterEnd: number;
     targetChapterIndices?: number[];
     skippedExistingCount?: number;
+    ttsModel?: TtsModelId;
+    ttsModelLabel?: string;
     voiceId?: string;
     voiceLabel?: string;
     enginePreference?: AudioEnginePreference;
@@ -233,6 +325,9 @@ export class AudioJobManager {
     const now = Date.now();
     const jobId = `job_${now}_${crypto.randomBytes(3).toString("hex")}`;
 
+    const resolvedModel: TtsModelId = input.ttsModel ?? normalizeTtsModel(undefined, input.enginePreference);
+    const modelMeta = TTS_MODEL_CATALOG[resolvedModel];
+
     const job: AudioSynthJob = {
       jobId,
       bookId: input.bookId,
@@ -243,9 +338,11 @@ export class AudioJobManager {
       chapterEnd: end,
       targetChapterIndices: cleanedTargets && cleanedTargets.length > 0 ? cleanedTargets : undefined,
       skippedExistingCount: Math.max(0, Math.floor(input.skippedExistingCount ?? 0)),
-      voiceId: (input.voiceId ?? "sweet_girl_v1").trim() || "sweet_girl_v1",
-      voiceLabel: (input.voiceLabel ?? "甜美少女音(CosyVoice2)").trim() || "甜美少女音(CosyVoice2)",
-      enginePreference: input.enginePreference ?? "auto",
+      ttsModel: resolvedModel,
+      ttsModelLabel: (input.ttsModelLabel ?? modelMeta.label).trim() || modelMeta.label,
+      voiceId: (input.voiceId ?? modelMeta.defaultVoiceId).trim() || modelMeta.defaultVoiceId,
+      voiceLabel: (input.voiceLabel ?? modelMeta.defaultVoiceLabel).trim() || modelMeta.defaultVoiceLabel,
+      enginePreference: input.enginePreference ?? (resolvedModel === "qwen3_tts" ? "qwen3_t4" : "auto"),
       status: "pending",
       totalChapters,
       completedChapters: 0,

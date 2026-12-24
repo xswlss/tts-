@@ -80,6 +80,7 @@ import com.example.audio.AudioSynthRecommender
 import com.example.audio.ChapterBatchPlan
 import com.example.audio.SynthRecommendation
 import com.example.data.local.BookEntity
+import com.example.data.local.CloudTtsModels
 import com.example.data.local.ReadingActivitySessionEntity
 import com.example.data.network.AudioSynthJobDto
 import com.example.data.repository.BookRepository
@@ -173,7 +174,19 @@ fun AudioSynthChapterSection(
     var chapterGridExpanded by rememberSaveable(book.id) { mutableStateOf(false) }
     var deleteManageMode by remember(book.id) { mutableStateOf(false) }
     var selectedToDelete by remember(book.id) { mutableStateOf<Set<Int>>(emptySet()) }
+    var inspectedChapterIdx by remember(book.id) { mutableStateOf<Int?>(null) }
     var showDeleteConfirmDialog by remember(book.id) { mutableStateOf(false) }
+    val modelCounts = remember(audioStatus, existingAudioIndices) {
+        var qwen3 = 0
+        var cosy = 0
+        for (idx in existingAudioIndices) {
+            val mId = audioStatus?.chapterModelIds?.get(idx)
+            val mLbl = audioStatus?.chapterModelLabels?.get(idx)
+            val vLbl = audioStatus?.chapterVoiceLabels?.get(idx)
+            if (CloudTtsModels.isQwen3(mId, mLbl, vLbl)) qwen3++ else cosy++
+        }
+        qwen3 to cosy
+    }
     var currentPage by remember(book.id) {
         mutableIntStateOf((startChapterIndex / CHAPTER_PAGE_SIZE).coerceAtLeast(0))
     }
@@ -473,21 +486,81 @@ fun AudioSynthChapterSection(
                             .padding(top = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Legend
-                        Row(
+                        // Legend & per-model inventory summary
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            ChapterLegendChip(color = Color(0xFF2E7D32), label = "已压/已下")
+                            ChapterLegendChip(color = Color(0xFF2E7D32), label = "Qwen3 1.7B (${modelCounts.first})")
+                            ChapterLegendChip(color = Color(0xFF3949AB), label = "CosyVoice2 (${modelCounts.second})")
                             ChapterLegendChip(color = MewcpBellGold, label = "本次将压")
                             ChapterLegendChip(color = Color(0xFF1976D2), label = "排队中")
-                            Spacer(Modifier.weight(1f))
-                            Text(
-                                text = if (deleteManageMode) "点击已下章勾选删除" else "点未压章可设起点",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text(
+                            text = if (deleteManageMode) "点击已下章节勾选删除" else "点已压章节可查看生成模型 · 点未压章可设起点",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        // Inspected downloaded chapter model detail bar
+                        val inspIdx = inspectedChapterIdx
+                        if (!deleteManageMode && inspIdx != null && inspIdx in existingAudioIndices) {
+                            val chTitle = audioStatus?.chapterTitles?.get(inspIdx)?.takeIf { it.isNotBlank() } ?: "第 ${inspIdx + 1} 章"
+                            val chModelId = audioStatus?.chapterModelIds?.get(inspIdx)
+                            val chModelLabel = CloudTtsModels.fullLabel(
+                                chModelId,
+                                audioStatus?.chapterModelLabels?.get(inspIdx),
+                                audioStatus?.chapterVoiceLabels?.get(inspIdx)
                             )
+                            val chVoice = audioStatus?.chapterVoiceLabels?.get(inspIdx)?.takeIf { it.isNotBlank() }
+                                ?: CloudTtsModels.optionFor(chModelId).defaultVoiceLabel
+                            val isLocalCached = inspIdx in localCachedIndices
+                            val isQwen3Tile = CloudTtsModels.isQwen3(chModelId, chModelLabel, chVoice)
+                            val accent = if (isQwen3Tile) Color(0xFF2E7D32) else Color(0xFF3949AB)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = accent.copy(alpha = 0.10f),
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("inspected_chapter_model_card")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "第 ${inspIdx + 1} 章 · $chTitle",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "下载模型：$chModelLabel · $chVoice · ${if (isLocalCached) "本机已缓存" else "云端已压制"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = accent,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { inspectedChapterIdx = null },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = "关闭详情",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         // Delete mode toolbar
@@ -641,18 +714,27 @@ fun AudioSynthChapterSection(
                                         val isQueued = chIdx in activeQueuedIndices
                                         val isPlanned = chIdx in targetSet
                                         val isCheckedDelete = chIdx in selectedToDelete
+                                        val isInspected = !deleteManageMode && inspectedChapterIdx == chIdx
+                                        val isQwen3Chapter = isDownloaded && CloudTtsModels.isQwen3(
+                                            audioStatus?.chapterModelIds?.get(chIdx),
+                                            audioStatus?.chapterModelLabels?.get(chIdx),
+                                            audioStatus?.chapterVoiceLabels?.get(chIdx)
+                                        )
+                                        val downloadedColor = if (isQwen3Chapter) Color(0xFF2E7D32) else Color(0xFF3949AB)
+                                        val downloadedTextColor = if (isQwen3Chapter) Color(0xFF1B5E20) else Color(0xFF283593)
 
                                         val bgColor = when {
                                             deleteManageMode && isCheckedDelete -> MaterialTheme.colorScheme.error.copy(alpha = 0.2f)
-                                            isDownloaded -> Color(0xFF2E7D32).copy(alpha = 0.14f)
+                                            isDownloaded -> downloadedColor.copy(alpha = if (isInspected) 0.24f else 0.14f)
                                             isQueued -> Color(0xFF1976D2).copy(alpha = 0.14f)
                                             isPlanned -> MewcpBellGold.copy(alpha = 0.22f)
                                             else -> MaterialTheme.colorScheme.surface
                                         }
                                         val borderColor = when {
                                             deleteManageMode && isCheckedDelete -> MaterialTheme.colorScheme.error
+                                            isInspected -> downloadedColor
                                             isPlanned -> MewcpBellGold
-                                            isDownloaded -> Color(0xFF2E7D32).copy(alpha = 0.45f)
+                                            isDownloaded -> downloadedColor.copy(alpha = 0.45f)
                                             isQueued -> Color(0xFF1976D2).copy(alpha = 0.45f)
                                             else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                                         }
@@ -661,12 +743,12 @@ fun AudioSynthChapterSection(
                                             shape = RoundedCornerShape(9.dp),
                                             color = bgColor,
                                             border = BorderStroke(
-                                                width = if (isPlanned || isCheckedDelete) 1.5.dp else 1.dp,
+                                                width = if (isPlanned || isCheckedDelete || isInspected) 1.5.dp else 1.dp,
                                                 color = borderColor
                                             ),
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .heightIn(min = 38.dp)
+                                                .heightIn(min = 42.dp)
                                                 .clickable {
                                                     if (deleteManageMode) {
                                                         if (isDownloaded) {
@@ -676,58 +758,75 @@ fun AudioSynthChapterSection(
                                                                 selectedToDelete + chIdx
                                                             }
                                                         }
-                                                    } else if (!isDownloaded && !isQueued) {
+                                                    } else if (isDownloaded) {
+                                                        inspectedChapterIdx = if (inspectedChapterIdx == chIdx) null else chIdx
+                                                    } else if (!isQueued) {
                                                         onStartChapterChange(chIdx)
                                                     }
                                                 }
                                                 .testTag("chapter_audio_tile_$chIdx")
                                         ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
-                                                horizontalArrangement = Arrangement.Center,
-                                                verticalAlignment = Alignment.CenterVertically
+                                            Column(
+                                                modifier = Modifier.padding(horizontal = 3.dp, vertical = 4.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.Center
                                             ) {
-                                                if (deleteManageMode && isCheckedDelete) {
-                                                    Icon(
-                                                        imageVector = Icons.Filled.DeleteOutline,
-                                                        contentDescription = "已选待删除",
-                                                        tint = MaterialTheme.colorScheme.error,
-                                                        modifier = Modifier.size(12.dp)
-                                                    )
-                                                    Spacer(Modifier.width(2.dp))
-                                                } else if (isDownloaded) {
-                                                    Icon(
-                                                        imageVector = if (chIdx in localCachedIndices) {
-                                                            Icons.Filled.DownloadDone
-                                                        } else {
-                                                            Icons.Filled.CloudDone
+                                                Row(
+                                                    horizontalArrangement = Arrangement.Center,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    if (deleteManageMode && isCheckedDelete) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.DeleteOutline,
+                                                            contentDescription = "已选待删除",
+                                                            tint = MaterialTheme.colorScheme.error,
+                                                            modifier = Modifier.size(11.dp)
+                                                        )
+                                                        Spacer(Modifier.width(2.dp))
+                                                    } else if (isDownloaded) {
+                                                        Icon(
+                                                            imageVector = if (chIdx in localCachedIndices) {
+                                                                Icons.Filled.DownloadDone
+                                                            } else {
+                                                                Icons.Filled.CloudDone
+                                                            },
+                                                            contentDescription = "已压制音频",
+                                                            tint = downloadedColor,
+                                                            modifier = Modifier.size(11.dp)
+                                                        )
+                                                        Spacer(Modifier.width(2.dp))
+                                                    } else if (isQueued) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.Schedule,
+                                                            contentDescription = "排队压制中",
+                                                            tint = Color(0xFF1976D2),
+                                                            modifier = Modifier.size(11.dp)
+                                                        )
+                                                        Spacer(Modifier.width(2.dp))
+                                                    }
+                                                    Text(
+                                                        text = "${chIdx + 1}",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = if (isPlanned || isDownloaded) FontWeight.Bold else FontWeight.Normal,
+                                                        color = when {
+                                                            deleteManageMode && isCheckedDelete -> MaterialTheme.colorScheme.error
+                                                            isDownloaded -> downloadedTextColor
+                                                            else -> MaterialTheme.colorScheme.onSurface
                                                         },
-                                                        contentDescription = "已压制音频",
-                                                        tint = Color(0xFF2E7D32),
-                                                        modifier = Modifier.size(12.dp)
+                                                        maxLines = 1,
+                                                        textAlign = TextAlign.Center
                                                     )
-                                                    Spacer(Modifier.width(2.dp))
-                                                } else if (isQueued) {
-                                                    Icon(
-                                                        imageVector = Icons.Filled.Schedule,
-                                                        contentDescription = "排队压制中",
-                                                        tint = Color(0xFF1976D2),
-                                                        modifier = Modifier.size(12.dp)
-                                                    )
-                                                    Spacer(Modifier.width(2.dp))
                                                 }
-                                                Text(
-                                                    text = "${chIdx + 1}",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = if (isPlanned || isDownloaded) FontWeight.Bold else FontWeight.Normal,
-                                                    color = when {
-                                                        deleteManageMode && isCheckedDelete -> MaterialTheme.colorScheme.error
-                                                        isDownloaded -> Color(0xFF1B5E20)
-                                                        else -> MaterialTheme.colorScheme.onSurface
-                                                    },
-                                                    maxLines = 1,
-                                                    textAlign = TextAlign.Center
-                                                )
+                                                if (isDownloaded) {
+                                                    Text(
+                                                        text = if (isQwen3Chapter) "Q3" else "CV2",
+                                                        fontSize = 9.sp,
+                                                        lineHeight = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = downloadedTextColor.copy(alpha = 0.85f),
+                                                        maxLines = 1
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -853,6 +952,8 @@ fun QuickAudioSynthBottomSheet(
     var desiredCount by remember(book.id) { mutableIntStateOf(10) }
     var initializedByRec by remember(book.id) { mutableStateOf(false) }
     var latestPlan by remember(book.id) { mutableStateOf<ChapterBatchPlan?>(null) }
+    var quickTtsModel by remember(prefs.cloudTtsModel) { mutableStateOf(prefs.cloudTtsModel) }
+    val activeQuickModelOpt = remember(quickTtsModel) { CloudTtsModels.optionFor(quickTtsModel) }
 
     LaunchedEffect(book.id, prefs.isCloudApproved) {
         viewModel.refreshBookAudioStatus(book.id, refreshRemote = true)
@@ -890,7 +991,7 @@ fun QuickAudioSynthBottomSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "${book.title} · 默认四档动态最优调度",
+                        text = "${book.title} · 当前模型：${activeQuickModelOpt.shortBadge}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -915,7 +1016,34 @@ fun QuickAudioSynthBottomSheet(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CloudTtsModels.all.forEach { opt ->
+                    val selected = quickTtsModel == opt.id
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            quickTtsModel = opt.id
+                            viewModel.setCloudTtsModel(opt.id)
+                        },
+                        label = {
+                            Text(
+                                text = if (opt.recommended) "${opt.shortBadge}（推荐）" else opt.shortBadge,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = if (opt.id == CloudTtsModels.QWEN3_TTS) Color(0xFF2E7D32) else MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("quick_synth_model_${opt.id}")
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Spacer(Modifier.height(14.dp))
 
@@ -999,7 +1127,8 @@ fun QuickAudioSynthBottomSheet(
                             bookId = book.id,
                             chapterStart = targetIndices.first(),
                             chapterEnd = targetIndices.last(),
-                            enginePreference = "auto",
+                            ttsModel = activeQuickModelOpt.id,
+                            enginePreference = if (activeQuickModelOpt.id == CloudTtsModels.QWEN3_TTS) "qwen3_t4" else "auto",
                             targetChapterIndices = targetIndices
                         ) { res ->
                             if (res.isSuccess) {
