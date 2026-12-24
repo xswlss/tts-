@@ -90,7 +90,8 @@ class BookAgentTools(
     private val context: Context,
     private val repository: BookRepository,
     private val bookSourceStore: BookSourceStore = BookSourceStore(context),
-    private val domainHealthStore: DomainHealthStore = DomainHealthStore(context)
+    private val domainHealthStore: DomainHealthStore = DomainHealthStore(context),
+    private val configStore: AgentConfigStore? = null
 ) {
     private val gson: Gson = repository.mcpClient.gson
     private val importer = BookImporter(context, repository.database)
@@ -181,7 +182,7 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "web_search",
-                description = "全网关键词搜索（必应/搜狗/DDG），自动防中文分词污染（支持《书名》或双引号精确匹配并过滤百科/游戏/词典垃圾结果），自动过滤失效/反爬黑名单域名并返回站点规则匹配等级。",
+                description = "全网关键词搜索（优先调用 DeepSeek 官方自研 Search API，未开启或失败时自动回退必应/搜狗/DDG），自动防中文分词污染（支持《书名》或双引号精确匹配并过滤百科/游戏/词典垃圾结果），自动过滤失效/反爬黑名单域名并返回站点规则匹配等级。",
                 props = mapOf(
                     "query" to prop("string", "搜索关键词（搜具体书名建议用《书名》或加双引号）"),
                     "exact_title" to prop("string", "可选：强制要求结果与该书名高度相关，过滤无关分词污染"),
@@ -219,11 +220,12 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "fetch_webpage",
-                description = "抓取公开网页，优先套用匹配的已导入书源规则，其次内置站点规则；遇到纯前端 JS 渲染空壳页时自动启用内置 WebView 渲染兜底（遇验证码/人机校验则自动跳过并加入黑名单）。支持 via_server=true 借 VPS 拉取。",
+                description = "抓取公开网页，优先套用匹配的已导入书源规则，其次内置站点规则；遇到纯前端 JS 渲染空壳页时自动启用内置 WebView 渲染兜底，手机直连受阻时支持 DeepSeek 官方 Fetch API 或 via_server=true 借 VPS 抓取（遇验证码/人机校验则自动跳过并加入黑名单）。",
                 props = mapOf(
                     "url" to prop("string", "要抓取的 http/https 完整网址"),
                     "mode" to prop("string", "提取模式：auto（默认）、chapters（侧重目录与下载链）、text（侧重正文与分页）"),
                     "via_server" to prop("boolean", "是否通过已连接的 VPS 服务器拉取该网页（默认 false）"),
+                    "via_deepseek_fetch" to prop("boolean", "是否直接通过 DeepSeek 官方 Fetch API 拉取网页 Markdown（默认 false，直连失败时会自动回退尝试）"),
                     "use_webview" to prop("boolean", "是否强制使用手机内置 WebView 渲染 JS 后再提取（默认 false，空壳页会自动回退启用）"),
                     "force_retry" to prop("boolean", "是否忽略域名黑名单强制重试一次（默认 false）")
                 ),
@@ -679,6 +681,8 @@ class BookAgentTools(
             mapOf(
                 "ok" to true,
                 "query" to query,
+                "searchEngine" to searchOutcome.engineUsed,
+                "searchFallbackReason" to searchOutcome.fallbackReason,
                 "exactTitleFilter" to autoTitle.orEmpty(),
                 "count" to enriched.size,
                 "filteredPollutionCount" to searchOutcome.droppedCount,
@@ -729,7 +733,7 @@ class BookAgentTools(
             }
         }
 
-        // Step 2: Multi-engine web search with strict anti-pollution quoting & relevance filtering
+        // Step 2: Multi-engine web search with DeepSeek Search API priority + strict anti-pollution filtering
         val baseTerm = if (author.isNotBlank() && author != "佚名") "$cleanTitle $author" else cleanTitle
         val queries = buildList {
             add("$baseTerm 笔趣阁 最新章节 目录")
@@ -741,6 +745,7 @@ class BookAgentTools(
         val webCandidates = mutableListOf<Map<String, Any>>()
         var skippedBlockedHosts = 0
         var filteredPollutionCount = 0
+        val usedEngines = linkedSetOf<String>()
 
         for ((idx, q) in queries.withIndex()) {
             onStatus("正在跨站精准搜索候选书源 (${idx + 1}/${queries.size})：$q")
@@ -750,6 +755,7 @@ class BookAgentTools(
                 exactTitleHint = cleanTitle,
                 filterBookPollution = true
             )
+            usedEngines.add(searchOutcome.engineUsed)
             filteredPollutionCount += searchOutcome.droppedCount
             for (hit in searchOutcome.kept) {
                 val url = hit["url"].orEmpty()
@@ -850,6 +856,7 @@ class BookAgentTools(
                 "ok" to true,
                 "bookTitle" to cleanTitle,
                 "author" to author,
+                "searchEnginesUsed" to usedEngines.toList(),
                 "count" to combined.size,
                 "verifiedLiveCount" to liveCount,
                 "crawlableMirrorCount" to combined.count { it["isProtectedOfficial"] == false },
@@ -979,6 +986,76 @@ class BookAgentTools(
         }.awaitAll()
     }
 
+    private fun resolveDeepSeekOfficialCredentials(): Pair<String, String>? {
+        val cfg = configStore?.config?.value ?: return null
+        if (!cfg.useDeepSeekSearchApi) return null
+        if (cfg.providerId != LlmProviderRegistry.DEEPSEEK_PROVIDER_ID) return null
+        val key = cfg.apiKey.trim()
+        if (key.isBlank()) return null
+        val baseUrl = cfg.baseUrl.trim().ifBlank {
+            LlmProviderRegistry.findById(LlmProviderRegistry.DEEPSEEK_PROVIDER_ID).defaultBaseUrl
+        }
+        return baseUrl to key
+    }
+
+    private fun callDeepSeekSearchApi(
+        query: String,
+        oriQuestion: String,
+        count: Int,
+        baseUrl: String,
+        apiKey: String
+    ): Result<List<Map<String, String>>> = runCatching {
+        val endpoint = LlmProviderRegistry.resolveDeepSeekToolsEndpoint(baseUrl, "search")
+        val payload = JsonObject().apply {
+            addProperty("query", query.take(2000))
+            addProperty("count", count.coerceIn(1, 30))
+            if (oriQuestion.isNotBlank()) {
+                addProperty("ori_question", oriQuestion.take(1000))
+            }
+            addProperty("need_content", false)
+        }
+        val req = Request.Builder()
+            .url(endpoint)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .post(gson.toJson(payload).toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        crawlClient.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("DeepSeek Search API HTTP ${resp.code}: ${bodyStr.take(160)}")
+            }
+            parseDeepSeekSearchResponse(bodyStr)
+        }
+    }
+
+    private fun callDeepSeekFetchApi(
+        targetUrl: String,
+        baseUrl: String,
+        apiKey: String
+    ): Result<Pair<String, String>> = runCatching {
+        val endpoint = LlmProviderRegistry.resolveDeepSeekToolsEndpoint(baseUrl, "fetch")
+        val payload = JsonObject().apply {
+            addProperty("url", targetUrl.take(8192))
+        }
+        val req = Request.Builder()
+            .url(endpoint)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .post(gson.toJson(payload).toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        crawlClient.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("DeepSeek Fetch API HTTP ${resp.code}: ${bodyStr.take(160)}")
+            }
+            parseDeepSeekFetchResponse(bodyStr)
+                ?: error("DeepSeek Fetch API 返回正文为空")
+        }
+    }
+
     private fun runMultiEngineSearch(
         query: String,
         maxResults: Int,
@@ -986,6 +1063,78 @@ class BookAgentTools(
         filterBookPollution: Boolean = false
     ): PollutionFilterOutcome {
         val strictQuery = buildAntiPollutionSearchQuery(query, exactTitleHint, filterBookPollution)
+        var totalDropped = 0
+        val merged = mutableListOf<Map<String, String>>()
+        val seen = mutableSetOf<String>()
+        var engineUsed = "bing_sogou"
+        var fallbackReason = ""
+
+        // Step 0: Prefer DeepSeek Official In-House Search API when DeepSeek Official provider & toggle are active
+        val dsCreds = resolveDeepSeekOfficialCredentials()
+        if (dsCreds != null) {
+            val (dsBase, dsKey) = dsCreds
+            val dsRes = callDeepSeekSearchApi(
+                query = strictQuery,
+                oriQuestion = query,
+                count = (maxResults + 6).coerceAtMost(25),
+                baseUrl = dsBase,
+                apiKey = dsKey
+            )
+            if (dsRes.isSuccess) {
+                val filteredDs = filterPollutedSearchResults(
+                    results = dsRes.getOrDefault(emptyList()),
+                    exactTitleHint = exactTitleHint,
+                    filterBookPollution = filterBookPollution,
+                    rawQuery = query
+                )
+                totalDropped += filteredDs.droppedCount
+                for (item in filteredDs.kept) {
+                    val u = item["url"].orEmpty()
+                    if (u.isNotBlank() && seen.add(u)) merged.add(item)
+                }
+
+                // Retry unquoted once via DeepSeek Search if strict quoted query had very few hits
+                if (merged.size < 3 && strictQuery != query) {
+                    val dsLoose = callDeepSeekSearchApi(
+                        query = query,
+                        oriQuestion = query,
+                        count = (maxResults + 6).coerceAtMost(25),
+                        baseUrl = dsBase,
+                        apiKey = dsKey
+                    )
+                    if (dsLoose.isSuccess) {
+                        val filteredLoose = filterPollutedSearchResults(
+                            results = dsLoose.getOrDefault(emptyList()),
+                            exactTitleHint = exactTitleHint,
+                            filterBookPollution = filterBookPollution,
+                            rawQuery = query
+                        )
+                        totalDropped += filteredLoose.droppedCount
+                        for (item in filteredLoose.kept) {
+                            val u = item["url"].orEmpty()
+                            if (u.isNotBlank() && seen.add(u)) merged.add(item)
+                        }
+                    }
+                }
+
+                if (merged.size >= 2) {
+                    val sortedDs = sortSearchResultsByRelevance(merged, exactTitleHint)
+                    return PollutionFilterOutcome(
+                        kept = sortedDs.take(maxResults),
+                        droppedCount = totalDropped,
+                        engineUsed = "deepseek_search_api",
+                        fallbackReason = ""
+                    )
+                }
+                engineUsed = "deepseek_search_api+bing_sogou_fallback"
+                fallbackReason = "DeepSeek Search 有效结果较少(${merged.size}条)，已补充必应/搜狗"
+            } else {
+                engineUsed = "bing_sogou_fallback"
+                fallbackReason = dsRes.exceptionOrNull()?.message?.take(120).orEmpty()
+            }
+        }
+
+        // Step 1: Bing CN + Sogou (+ DDG fallback) with strict anti-pollution quoting & relevance filtering
         val firstRaw = fetchRawMultiEngineSearch(strictQuery, maxResults + 6, includeDdg = exactTitleHint.isNullOrBlank())
         val firstFiltered = filterPollutedSearchResults(
             results = firstRaw,
@@ -993,15 +1142,12 @@ class BookAgentTools(
             filterBookPollution = filterBookPollution,
             rawQuery = query
         )
-        var totalDropped = firstFiltered.droppedCount
-        val merged = mutableListOf<Map<String, String>>()
-        val seen = mutableSetOf<String>()
+        totalDropped += firstFiltered.droppedCount
         for (item in firstFiltered.kept) {
             val u = item["url"].orEmpty()
             if (u.isNotBlank() && seen.add(u)) merged.add(item)
         }
 
-        // If strict exact-quoted query returned too few hits, retry unquoted query while STILL applying relevance filtering
         if (merged.size < 3 && strictQuery != query) {
             val fallbackRaw = fetchRawMultiEngineSearch(query, maxResults + 6, includeDdg = true)
             val fallbackFiltered = filterPollutedSearchResults(
@@ -1017,18 +1163,29 @@ class BookAgentTools(
             }
         }
 
-        val sorted = if (!exactTitleHint.isNullOrBlank()) {
-            merged.sortedByDescending { item ->
-                computeChineseTitleRelevance(
-                    exactTitleHint,
-                    item["title"].orEmpty(),
-                    item["snippet"].orEmpty()
-                )
-            }
-        } else {
-            merged
+        val sorted = sortSearchResultsByRelevance(merged, exactTitleHint)
+        return PollutionFilterOutcome(
+            kept = sorted.take(maxResults),
+            droppedCount = totalDropped,
+            engineUsed = engineUsed,
+            fallbackReason = fallbackReason
+        )
+    }
+
+    private fun sortSearchResultsByRelevance(
+        items: List<Map<String, String>>,
+        exactTitleHint: String?
+    ): List<Map<String, String>> {
+        if (exactTitleHint.isNullOrBlank()) return items
+        return items.sortedByDescending { item ->
+            val rel = computeChineseTitleRelevance(
+                exactTitleHint,
+                item["title"].orEmpty(),
+                item["snippet"].orEmpty()
+            )
+            val rerank = item["rerankScore"]?.toDoubleOrNull() ?: 0.0
+            rel * 10.0 + rerank.coerceIn(0.0, 3.0)
         }
-        return PollutionFilterOutcome(kept = sorted.take(maxResults), droppedCount = totalDropped)
     }
 
     private fun fetchRawMultiEngineSearch(
@@ -1391,16 +1548,23 @@ class BookAgentTools(
         )
     }
 
-    // ==================== 2. Fetch Webpage (Custom Book Source + Site Rules + WebView JS Fallback) ====================
+    // ==================== 2. Fetch Webpage (Custom Book Source + Site Rules + WebView + DeepSeek Fetch Fallback) ====================
     private suspend fun execFetchWebpage(args: JsonObject, onStatus: (String) -> Unit): String {
         val url = args.str("url")
         require(url.startsWith("http://") || url.startsWith("https://")) { "仅支持 http/https 网址" }
         val mode = args.str("mode").lowercase(Locale.US).ifBlank { "auto" }
         val viaServer = args.bool("via_server", false)
+        val viaDeepSeekFetch = args.bool("via_deepseek_fetch", false)
         val forceWebView = args.bool("use_webview", false)
         val forceRetry = args.bool("force_retry", false)
+        val textLimit = when (mode) {
+            "text" -> 9000
+            "chapters" -> 1500
+            else -> 4500
+        }
+        val linkLimit = if (mode == "chapters") 140 else 60
 
-        if (!forceRetry && !viaServer && domainHealthStore.isBlocked(url)) {
+        if (!forceRetry && !viaServer && !viaDeepSeekFetch && domainHealthStore.isBlocked(url)) {
             val cachedReason = domainHealthStore.getBlockedReason(url).orEmpty().ifBlank { "近期已拦截或失效" }
             return gson.toJson(
                 mapOf(
@@ -1410,6 +1574,29 @@ class BookAgentTools(
                     "finalUrl" to url,
                     "blockReason" to "该域名位于自动屏蔽黑名单（$cachedReason），已跳过避免试错",
                     "recommendedAction" to "switch_source_search_mirror"
+                )
+            )
+        }
+
+        if (viaDeepSeekFetch) {
+            val dsCreds = resolveDeepSeekOfficialCredentials()
+                ?: error("当前未开启 DeepSeek 官方搜索/抓取 API 或未配置官方密钥，请关闭 via_deepseek_fetch 或在设置中开启")
+            onStatus("正在通过 DeepSeek 官方 Fetch API 抓取网页...")
+            val (dsTitle, dsContent) = callDeepSeekFetchApi(url, dsCreds.first, dsCreds.second).getOrThrow()
+            val links = extractMarkdownLinks(dsContent, url, linkLimit)
+            return gson.toJson(
+                mapOf(
+                    "ok" to true,
+                    "httpStatus" to 200,
+                    "usedDeepSeekFetch" to true,
+                    "finalUrl" to url,
+                    "title" to dsTitle,
+                    "matchedRule" to "DeepSeek 官方 Fetch API",
+                    "blocked" to false,
+                    "textLength" to dsContent.length,
+                    "textSnippet" to dsContent.take(textLimit),
+                    "chaptersCount" to links.size,
+                    "links" to links
                 )
             )
         }
@@ -1460,7 +1647,8 @@ class BookAgentTools(
                 usedWebView = true
             )
         } else {
-            fetchTextAutoCharset(url, customHeaders = customHeaders)
+            runCatching { fetchTextAutoCharset(url, customHeaders = customHeaders) }
+                .getOrElse { HttpFetchResult(text = "", finalUrl = url, statusCode = 599) }
         }
 
         var doc = Jsoup.parse(fetched.text, fetched.finalUrl)
@@ -1476,7 +1664,7 @@ class BookAgentTools(
         )
 
         // Automatic headless WebView JS-rendering fallback for non-CAPTCHA JS shell pages
-        if (!forceWebView && WebViewPageFetcher.shouldTryWebViewFallback(
+        if (!forceWebView && fetched.statusCode in 200..299 && WebViewPageFetcher.shouldTryWebViewFallback(
                 httpStatus = fetched.statusCode,
                 html = fetched.text,
                 extractedTextLen = chapter.text.length,
@@ -1509,6 +1697,39 @@ class BookAgentTools(
             }
         }
 
+        // Automatic DeepSeek Official Fetch API fallback when direct mobile fetch fails or gets blocked (non-CAPTCHA)
+        val isDirectWeakOrFailed = fetched.statusCode !in 200..299 ||
+            (block.blocked && !WebViewPageFetcher.detectCaptchaOrBotGate(fetched.text)) ||
+            (chapter.text.length < 100 && catalog.chapters.isEmpty() && catalog.downloadLinks.isEmpty())
+        val dsCreds = if (isDirectWeakOrFailed && !rule.isProtectedPlatform) resolveDeepSeekOfficialCredentials() else null
+        if (dsCreds != null) {
+            onStatus("手机直连受阻，自动启用 DeepSeek 官方 Fetch API 兜底抓取...")
+            val dsFetched = callDeepSeekFetchApi(fetched.finalUrl, dsCreds.first, dsCreds.second)
+            if (dsFetched.isSuccess) {
+                val (dsTitle, dsContent) = dsFetched.getOrThrow()
+                if (dsContent.length >= 120) {
+                    domainHealthStore.recordSuccess(fetched.finalUrl)
+                    val links = extractMarkdownLinks(dsContent, fetched.finalUrl, linkLimit)
+                    return gson.toJson(
+                        mapOf(
+                            "ok" to true,
+                            "httpStatus" to 200,
+                            "usedWebView" to fetched.usedWebView,
+                            "usedDeepSeekFetch" to true,
+                            "finalUrl" to fetched.finalUrl,
+                            "title" to dsTitle.ifBlank { doc.title().trim() },
+                            "matchedRule" to "DeepSeek 官方 Fetch API（兜底）",
+                            "blocked" to false,
+                            "textLength" to dsContent.length,
+                            "textSnippet" to dsContent.take(textLimit),
+                            "chaptersCount" to links.size,
+                            "links" to links
+                        )
+                    )
+                }
+            }
+        }
+
         // Update domain health / automatic blocklist memory
         if (block.blocked || fetched.statusCode !in 200..299 || WebViewPageFetcher.detectCaptchaOrBotGate(fetched.text)) {
             val hard = block.blocked || fetched.statusCode in listOf(403, 429, 451) || WebViewPageFetcher.detectCaptchaOrBotGate(fetched.text)
@@ -1522,17 +1743,12 @@ class BookAgentTools(
         }
 
         val pageTitle = doc.title().trim()
-        val textLimit = when (mode) {
-            "text" -> 9000
-            "chapters" -> 1500
-            else -> 4500
-        }
-        val linkLimit = if (mode == "chapters") 140 else 60
 
         val out = linkedMapOf<String, Any?>(
             "ok" to (fetched.statusCode in 200..299 && !block.blocked),
             "httpStatus" to fetched.statusCode,
             "usedWebView" to fetched.usedWebView,
+            "usedDeepSeekFetch" to false,
             "finalUrl" to fetched.finalUrl,
             "title" to pageTitle,
             "matchedRule" to catalog.ruleName,
@@ -2602,7 +2818,9 @@ class BookAgentTools(
 
         internal data class PollutionFilterOutcome(
             val kept: List<Map<String, String>>,
-            val droppedCount: Int
+            val droppedCount: Int,
+            val engineUsed: String = "bing_sogou",
+            val fallbackReason: String = ""
         )
 
         internal data class CoverSearchCandidate(
@@ -2959,6 +3177,80 @@ class BookAgentTools(
                         rankScore = rel * 100.0 + 20.0
                     )
                 )
+            }
+            return out
+        }
+
+        private val MARKDOWN_LINK_REGEX = Regex("\\[([^\\]\\r\\n]{2,80})]\\((https?://[^)\\s]+)\\)")
+
+        /**
+         * Parses `POST https://api.deepseek.com/v1/tools/search` JSON response into standard search result maps.
+         */
+        internal fun parseDeepSeekSearchResponse(jsonStr: String): List<Map<String, String>> {
+            val root = runCatching { JsonParser.parseString(jsonStr).asJsonObject }.getOrNull() ?: return emptyList()
+            val arr = root.get("results")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+            val out = mutableListOf<Map<String, String>>()
+            val seen = mutableSetOf<String>()
+            for (el in arr) {
+                if (!el.isJsonObject) continue
+                val obj = el.asJsonObject
+                val url = obj.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val title = obj.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                if (!url.startsWith("http", ignoreCase = true) || title.isBlank() || !seen.add(url)) continue
+
+                val rerankScore = runCatching {
+                    obj.get("rerank_score")?.takeIf { !it.isJsonNull }?.asDouble ?: -1.0
+                }.getOrDefault(-1.0)
+                if (rerankScore in 0.0..0.55) continue
+
+                val summary = obj.get("summary")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val snippet = obj.get("snippet")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val bestSnippet = summary.ifBlank { snippet }.take(280)
+                val authority = runCatching {
+                    obj.get("authority")?.takeIf { !it.isJsonNull }?.asInt ?: -1
+                }.getOrDefault(-1)
+                val siteName = obj.get("site_name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+
+                val entry = linkedMapOf(
+                    "title" to title,
+                    "url" to url,
+                    "snippet" to bestSnippet,
+                    "engine" to "deepseek_search"
+                )
+                if (rerankScore >= 0.0) entry["rerankScore"] = String.format(Locale.US, "%.2f", rerankScore)
+                if (authority >= 0) entry["authority"] = authority.toString()
+                if (siteName.isNotBlank()) entry["siteName"] = siteName
+                out.add(entry)
+            }
+            return out
+        }
+
+        /**
+         * Parses `POST https://api.deepseek.com/v1/tools/fetch` JSON response `{ title, content }`.
+         */
+        internal fun parseDeepSeekFetchResponse(jsonStr: String): Pair<String, String>? {
+            val root = runCatching { JsonParser.parseString(jsonStr).asJsonObject }.getOrNull() ?: return null
+            val title = root.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val content = root.get("content")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            if (content.isBlank()) return null
+            return title to content
+        }
+
+        internal fun extractMarkdownLinks(
+            markdown: String,
+            baseUrl: String,
+            limit: Int = 60
+        ): List<Map<String, String>> {
+            if (markdown.isBlank()) return emptyList()
+            val out = mutableListOf<Map<String, String>>()
+            val seen = mutableSetOf<String>()
+            for (m in MARKDOWN_LINK_REGEX.findAll(markdown)) {
+                if (out.size >= limit) break
+                val text = m.groupValues[1].trim()
+                val href = m.groupValues[2].trim()
+                if (text.length >= 2 && href != baseUrl && seen.add(href)) {
+                    out.add(mapOf("text" to text, "url" to href))
+                }
             }
             return out
         }

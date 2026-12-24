@@ -245,6 +245,19 @@ object LlmProviderRegistry {
     }
 
     /**
+     * Resolves DeepSeek official Tools API endpoints (`/v1/tools/search`, `/v1/tools/fetch`).
+     */
+    fun resolveDeepSeekToolsEndpoint(rawBaseUrl: String, toolName: String): String {
+        val fallback = findById(DEEPSEEK_PROVIDER_ID).defaultBaseUrl
+        val base = rawBaseUrl.trim().trimEnd('/').ifBlank { fallback }
+            .removeSuffix("/chat/completions")
+            .removeSuffix("/v1")
+            .trimEnd('/')
+        val cleanTool = toolName.trim().trimStart('/')
+        return "$base/v1/tools/$cleanTool"
+    }
+
+    /**
      * Detects reasoning models that either forbid `temperature` or emit `reasoning_content`.
      */
     fun isReasoningModel(modelId: String): Boolean {
@@ -292,6 +305,7 @@ data class DeepSeekAgentConfig(
     val streamEnabled: Boolean = true,
     val thinkingEnabled: Boolean = true,
     val reasoningEffort: String = "high",
+    val useDeepSeekSearchApi: Boolean = true,
     val temperature: Float = 0.7f,
     val maxToolSteps: Int = 12,
     val providerProfiles: Map<String, ProviderCredential> = emptyMap(),
@@ -302,7 +316,7 @@ data class DeepSeekAgentConfig(
         get() = apiKey.trim().isNotEmpty()
 
     companion object {
-        const val CURRENT_CONFIG_VERSION = 5
+        const val CURRENT_CONFIG_VERSION = 6
     }
 }
 
@@ -594,6 +608,12 @@ class AgentConfigStore(context: Context) {
                 LlmProviderRegistry.normalizeReasoningEffort(raw.reasoningEffort)
             }
 
+            val effectiveUseDeepSeekSearch = if (raw.configVersion < 6) {
+                true
+            } else {
+                raw.useDeepSeekSearchApi
+            }
+
             return DeepSeekAgentConfig(
                 configVersion = DeepSeekAgentConfig.CURRENT_CONFIG_VERSION,
                 providerId = preset.id,
@@ -603,6 +623,7 @@ class AgentConfigStore(context: Context) {
                 streamEnabled = effectiveStream,
                 thinkingEnabled = effectiveThinking,
                 reasoningEffort = effectiveEffort,
+                useDeepSeekSearchApi = effectiveUseDeepSeekSearch,
                 temperature = raw.temperature.takeIf { it in 0f..2f } ?: 0.7f,
                 maxToolSteps = raw.maxToolSteps.takeIf { it in 1..20 } ?: 12,
                 providerProfiles = safeProfiles,

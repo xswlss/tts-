@@ -125,6 +125,7 @@ fun AgentSettingsScreen(
     var streamEnabled by remember(cfg.streamEnabled) { mutableStateOf(cfg.streamEnabled) }
     var thinkingEnabled by remember(cfg.thinkingEnabled) { mutableStateOf(cfg.thinkingEnabled) }
     var reasoningEffort by remember(cfg.reasoningEffort) { mutableStateOf(cfg.reasoningEffort) }
+    var useDeepSeekSearchApi by remember(cfg.useDeepSeekSearchApi) { mutableStateOf(cfg.useDeepSeekSearchApi) }
     var temperature by remember(cfg.temperature) { mutableFloatStateOf(cfg.temperature) }
     var maxToolSteps by remember(cfg.maxToolSteps) { mutableIntStateOf(cfg.maxToolSteps) }
 
@@ -167,7 +168,7 @@ fun AgentSettingsScreen(
                     Column {
                         Text("Agent 多模型与提示词管理", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "多供应商 SSE 流式 · 15 项全网探活/按标签找书与自定义书源",
+                            text = "多供应商 SSE 流式 · 17 项官方搜索/精准封面/按标签找书与书源",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -421,6 +422,35 @@ fun AgentSettingsScreen(
                             }
                         }
 
+                        if (providerId == LlmProviderRegistry.DEEPSEEK_PROVIDER_ID) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text(
+                                        text = "优先使用 DeepSeek 官方搜索 / 抓取 API",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "调用自研搜索引擎与云端抓页（¥5/千次，无结果或失败不扣费），显著减少分词污染与抓页拦截；关闭后回退必应/搜狗",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = useDeepSeekSearchApi,
+                                    onCheckedChange = { useDeepSeekSearchApi = it },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = MewcpMidnightBlue
+                                    )
+                                )
+                            }
+                        }
+
                         OutlinedTextField(
                             value = baseUrl,
                             onValueChange = { baseUrl = it },
@@ -504,6 +534,7 @@ fun AgentSettingsScreen(
                                     streamEnabled = streamEnabled,
                                     thinkingEnabled = thinkingEnabled,
                                     reasoningEffort = reasoningEffort,
+                                    useDeepSeekSearchApi = useDeepSeekSearchApi,
                                     temperature = temperature,
                                     maxToolSteps = maxToolSteps
                                 )

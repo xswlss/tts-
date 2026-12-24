@@ -66,7 +66,8 @@ class AiAudioBookApp : Application() {
             context = this,
             repository = repository,
             bookSourceStore = bookSourceStore,
-            domainHealthStore = domainHealthStore
+            domainHealthStore = domainHealthStore,
+            configStore = agentConfigStore
         )
         deepSeekAgentHarness = DeepSeekAgentHarness(
             configStore = agentConfigStore,

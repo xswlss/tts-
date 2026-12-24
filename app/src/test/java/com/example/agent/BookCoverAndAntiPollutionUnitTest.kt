@@ -157,6 +157,7 @@ class BookCoverAndAntiPollutionUnitTest {
     fun configMigration_upgradesV4DefaultPromptsToV5CoverAwarePrompts() {
         val v4Config = DeepSeekAgentConfig(
             configVersion = 4,
+            useDeepSeekSearchApi = false,
             prompts = AgentPromptConfig(
                 bookSearchPrompt = "全网找书、多标签发现、自定义书源与快速止损策略：\n1. 旧版默认",
                 toolRulesPrompt = "工具调用与服务器权限边界：\n1. 你拥有 15 项找书与书阁工具"
@@ -164,8 +165,71 @@ class BookCoverAndAntiPollutionUnitTest {
         )
         val migrated = AgentConfigStore.normalizeAgentConfig(v4Config)
         assertEquals(DeepSeekAgentConfig.CURRENT_CONFIG_VERSION, migrated.configVersion)
+        assertTrue("Pre-v6 config should enable DeepSeek Search API by default", migrated.useDeepSeekSearchApi)
         assertNotNull(migrated.prompts.bookSearchPrompt)
         assertTrue(migrated.prompts.bookSearchPrompt.contains("search_book_cover"))
         assertTrue(migrated.prompts.toolRulesPrompt.contains("17 项"))
+    }
+
+    @Test
+    fun deepSeekToolsEndpoint_resolvesCleanlyFromAnyBaseUrl() {
+        assertEquals(
+            "https://api.deepseek.com/v1/tools/search",
+            LlmProviderRegistry.resolveDeepSeekToolsEndpoint("https://api.deepseek.com", "search")
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1/tools/fetch",
+            LlmProviderRegistry.resolveDeepSeekToolsEndpoint("https://api.deepseek.com/v1/", "fetch")
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1/tools/search",
+            LlmProviderRegistry.resolveDeepSeekToolsEndpoint("https://api.deepseek.com/v1/chat/completions", "search")
+        )
+    }
+
+    @Test
+    fun deepSeekSearchAndFetchParsers_parseResultsAndFilterLowRerank() {
+        val searchJson = """
+            {
+              "results": [
+                {
+                  "rerank_score": 2.45,
+                  "title": "我家女友没我可爱 - 轻小说文库",
+                  "url": "https://www.wenku.example/book/42",
+                  "snippet": "短摘要",
+                  "summary": "我家女友没我可爱是一部校园日常轻小说，全本在线阅读。",
+                  "site_name": "轻小说文库",
+                  "authority": 3
+                },
+                {
+                  "rerank_score": 0.30,
+                  "title": "低分广告页",
+                  "url": "https://spam.example/ad",
+                  "snippet": "无关广告",
+                  "authority": 0
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = BookAgentTools.parseDeepSeekSearchResponse(searchJson)
+        assertEquals(1, parsed.size)
+        assertEquals("https://www.wenku.example/book/42", parsed.first()["url"])
+        assertEquals("2.45", parsed.first()["rerankScore"])
+        assertEquals("deepseek_search", parsed.first()["engine"])
+        assertTrue(parsed.first()["snippet"].orEmpty().contains("校园日常轻小说"))
+
+        val fetchJson = """
+            {
+              "title": "我家女友没我可爱 目录",
+              "content": "# 目录\n- [第一章 奇怪的同桌](https://www.wenku.example/ch/1)\n- [第二章 放学后](https://www.wenku.example/ch/2)"
+            }
+        """.trimIndent()
+        val fetched = BookAgentTools.parseDeepSeekFetchResponse(fetchJson)
+        assertNotNull(fetched)
+        assertEquals("我家女友没我可爱 目录", fetched!!.first)
+        val links = BookAgentTools.extractMarkdownLinks(fetched.second, "https://www.wenku.example/book/42")
+        assertEquals(2, links.size)
+        assertEquals("第一章 奇怪的同桌", links.first()["text"])
     }
 }

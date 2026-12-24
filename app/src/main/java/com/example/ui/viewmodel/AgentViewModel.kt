@@ -184,6 +184,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         streamEnabled: Boolean,
         thinkingEnabled: Boolean,
         reasoningEffort: String,
+        useDeepSeekSearchApi: Boolean = true,
         temperature: Float,
         maxToolSteps: Int
     ) {
@@ -213,6 +214,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                     streamEnabled = streamEnabled,
                     thinkingEnabled = thinkingEnabled,
                     reasoningEffort = cleanEffort,
+                    useDeepSeekSearchApi = useDeepSeekSearchApi,
                     temperature = temperature.coerceIn(0f, 1.5f),
                     maxToolSteps = maxToolSteps.coerceIn(1, 20),
                     providerProfiles = updatedProfiles
