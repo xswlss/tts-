@@ -1341,8 +1341,10 @@ private fun VoiceAndEnginePickerSheet(
     var showCraftPanel by remember(state.bookId, state.chapterIndex, isCurrentlyPlayingCraft) {
         mutableStateOf(isCurrentlyPlayingCraft)
     }
-    val visibleEngines = state.availableEngines.ifEmpty { listOf(TtsEngineType.SYSTEM_TTS) }
-    val displayedEngine = if (state.engineType in visibleEngines) state.engineType else TtsEngineType.SYSTEM_TTS
+    val visibleEngines = state.availableEngines.ifEmpty {
+        listOf(TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.SYSTEM_TTS)
+    }
+    val displayedEngine = if (state.engineType in visibleEngines) state.engineType else TtsEngineType.EDGE_TTS_PROXY
 
     Column(
         modifier = Modifier
@@ -1394,8 +1396,8 @@ private fun VoiceAndEnginePickerSheet(
                     label = {
                         Text(
                             when (engine) {
+                                TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge"
                                 TtsEngineType.SYSTEM_TTS -> "系统 TTS"
-                                TtsEngineType.EDGE_TTS_PROXY -> "Edge 代理"
                                 TtsEngineType.AZURE_SPEECH -> "Azure 官方"
                                 TtsEngineType.CUSTOM_HTTP -> "自定义接口"
                             }
@@ -1488,7 +1490,11 @@ private fun VoiceAndEnginePickerSheet(
             Spacer(Modifier.height(14.dp))
         } else {
             Text(
-                text = "推荐微软自然情感音色（可在「我的 → 听书引擎与音色」配置接口地址）：",
+                text = if (displayedEngine == TtsEngineType.EDGE_TTS_PROXY) {
+                    "内置微软 Edge 官方自然情感音色（免配置直连，点击即切）："
+                } else {
+                    "微软 Azure 官方自然情感音色："
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

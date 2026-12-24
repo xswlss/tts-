@@ -42,8 +42,8 @@ data class AppPreferences(
     val readerHorizontalPaddingDp: Float = 20f,
     val txtChapterRegex: String = DEFAULT_TXT_CHAPTER_REGEX,
     val preCacheChapterCount: Int = 5,
-    // TTS settings (Default: Android System TTS)
-    val ttsEngineType: TtsEngineType = TtsEngineType.SYSTEM_TTS,
+    // TTS settings (Default: Built-in direct Microsoft Edge-TTS)
+    val ttsEngineType: TtsEngineType = TtsEngineType.EDGE_TTS_PROXY,
     val ttsSpeechRate: Float = 1.0f,
     val neuralVoiceId: String = "zh-CN-XiaoxiaoNeural",
     val systemVoiceName: String = "",
@@ -174,7 +174,7 @@ class UserPreferencesRepository(private val context: Context) {
             preCacheChapterCount = (prefs[Keys.PRE_CACHE_COUNT] ?: 5).coerceIn(1, 20),
             ttsEngineType = prefs[Keys.TTS_ENGINE]?.let {
                 runCatching { TtsEngineType.valueOf(it) }.getOrNull()
-            } ?: TtsEngineType.SYSTEM_TTS,
+            } ?: TtsEngineType.EDGE_TTS_PROXY,
             ttsSpeechRate = (prefs[Keys.TTS_RATE] ?: 1.0f).coerceIn(0.5f, 3.0f),
             neuralVoiceId = prefs[Keys.NEURAL_VOICE_ID] ?: "zh-CN-XiaoxiaoNeural",
             systemVoiceName = prefs[Keys.SYSTEM_VOICE_NAME] ?: "",

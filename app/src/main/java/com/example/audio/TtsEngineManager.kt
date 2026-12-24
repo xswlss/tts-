@@ -50,6 +50,7 @@ class TtsEngineManager(private val context: Context) {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
+    private val edgeTtsClient = EdgeTtsClient(httpClient)
 
     private val audioCacheDir: File by lazy {
         File(context.cacheDir, "tts_audio").apply { mkdirs() }
@@ -415,6 +416,34 @@ class TtsEngineManager(private val context: Context) {
             }
         }
 
+    suspend fun previewEdgeVoice(
+        voiceId: String,
+        speechRate: Float = 1.0f,
+        sampleText: String = "你好，这是内置的微软官方语音试听，无需配置外部接口，开箱即可流畅听书。"
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val started = System.currentTimeMillis()
+            val bytes = edgeTtsClient.synthesize(sampleText, voiceId.ifBlank { "zh-CN-XiaoxiaoNeural" })
+            require(bytes.size > 128) { "微软官方语音返回音频数据为空" }
+            val latency = System.currentTimeMillis() - started
+            val previewFile = File(audioCacheDir, "edge_voice_preview.audio")
+            previewFile.writeBytes(bytes)
+            withContext(Dispatchers.Main) {
+                stopCurrent()
+                val player = exoPlayer
+                if (player != null) {
+                    player.stop()
+                    player.clearMediaItems()
+                    player.setMediaItem(MediaItem.fromUri(Uri.fromFile(previewFile)))
+                    player.playbackParameters = PlaybackParameters(speechRate.coerceIn(0.5f, 3.0f))
+                    player.prepare()
+                    player.play()
+                }
+            }
+            latency
+        }
+    }
+
     private fun fetchOrGetCachedAudioFile(text: String, prefs: AppPreferences): File {
         val key = cacheKey(prefs, text)
         val outFile = File(audioCacheDir, "$key.audio")
@@ -471,35 +500,8 @@ class TtsEngineManager(private val context: Context) {
     }
 
     private fun requestEdgeTtsProxy(text: String, prefs: AppPreferences): ByteArray {
-        require(prefs.edgeProxyUrl.isNotBlank()) { "请先在「我的 → 朗读音色与接口」填写 Edge-TTS 代理接口 URL" }
-        val base = prefs.edgeProxyUrl.trim().trimEnd('/')
-        val url = if (base.endsWith("/v1/audio/speech")) base else "$base/v1/audio/speech"
         val voice = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
-
-        val payload = gson.toJson(
-            mapOf(
-                "model" to "tts-1",
-                "input" to text,
-                "voice" to voice,
-                "response_format" to "mp3",
-                "speed" to 1.0
-            )
-        )
-        val builder = Request.Builder()
-            .url(url)
-            .header("Content-Type", "application/json")
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-
-        if (prefs.edgeProxyApiKey.isNotBlank()) {
-            builder.header("Authorization", "Bearer ${prefs.edgeProxyApiKey}")
-        }
-
-        httpClient.newCall(builder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                error("Edge-TTS 代理失败 (HTTP ${resp.code})，请确认接口地址支持 POST /v1/audio/speech")
-            }
-            return resp.body?.bytes() ?: error("Edge-TTS 代理返回空音频")
-        }
+        return edgeTtsClient.synthesize(text, voice)
     }
 
     private fun requestCustomHttpTts(text: String, prefs: AppPreferences): ByteArray {

@@ -68,8 +68,8 @@ class TtsPlaybackController(
         scope.launch {
             repository.preferences.preferencesFlow.collect { prefs ->
                 val availableEngines = buildList {
+                    add(TtsEngineType.EDGE_TTS_PROXY)
                     add(TtsEngineType.SYSTEM_TTS)
-                    if (prefs.edgeProxyUrl.isNotBlank()) add(TtsEngineType.EDGE_TTS_PROXY)
                     if (prefs.azureApiKey.isNotBlank()) add(TtsEngineType.AZURE_SPEECH)
                     if (prefs.customTtsUrl.isNotBlank()) add(TtsEngineType.CUSTOM_HTTP)
                 }
@@ -703,7 +703,7 @@ class TtsPlaybackController(
             val badge = when {
                 forceSystemFallback -> "在线接口异常 · 已切系统语音兜底"
                 prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP -> prefs.customTtsName.ifBlank { "自定义 HTTP TTS" }
-                prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY -> "Edge-TTS 在线引擎"
+                prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge 官方语音"
                 prefs.ttsEngineType == TtsEngineType.AZURE_SPEECH -> "Azure 神经语音"
                 else -> "本地系统语音"
             }

@@ -35,13 +35,13 @@ data class AudioPlaybackState(
     val activeSourceBadge: String = "",
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
-    val engineType: TtsEngineType = TtsEngineType.SYSTEM_TTS,
+    val engineType: TtsEngineType = TtsEngineType.EDGE_TTS_PROXY,
     val voiceId: String = "zh-CN-XiaoxiaoNeural",
-    val voiceDisplayName: String = "系统默认语音",
+    val voiceDisplayName: String = "晓晓 · 甜美清脆",
     val speechRate: Float = 1.0f,
     val sleepTimerMode: SleepTimerMode = SleepTimerMode.OFF,
     val sleepRemainingSeconds: Int = 0,
     val errorMessage: String? = null,
     val availableSystemVoices: List<SystemVoiceInfo> = emptyList(),
-    val availableEngines: List<TtsEngineType> = listOf(TtsEngineType.SYSTEM_TTS)
+    val availableEngines: List<TtsEngineType> = listOf(TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.SYSTEM_TTS)
 )

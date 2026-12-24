@@ -56,9 +56,9 @@ enum class ReaderBackgroundTexture(val label: String) {
 }
 
 enum class TtsEngineType(val displayName: String, val subtitle: String) {
-    SYSTEM_TTS("Android 系统语音", "离线开箱即用 · 兼容系统与本机语音插件"),
-    EDGE_TTS_PROXY("Edge-TTS / OpenAI 兼容接口", "标准 /v1/audio/speech 协议 · 微软晓晓主力"),
-    AZURE_SPEECH("微软 Azure Speech API", "官方高拟真 Neural 语音合成"),
+    EDGE_TTS_PROXY("微软 Edge 语音（内置直连）", "免配置直连微软官方神经音色 · 晓晓/云希等开箱即用"),
+    SYSTEM_TTS("Android 系统语音", "离线兜底 · 兼容系统与本机第三方语音插件"),
+    AZURE_SPEECH("微软 Azure Speech API", "官方高拟真 Neural 语音合成（需密钥）"),
     CUSTOM_HTTP("自定义 HTTP TTS 接口", "自由对接 GPT-SoVITS / Fish-Speech / CosyVoice / 火山 / MiniMax 等")
 }
 
@@ -171,21 +171,28 @@ object TtsVoicePresets {
             recommended = true
         ),
         NeuralVoicePreset(
+            id = "zh-CN-YunxiNeural",
+            name = "云希",
+            tomatoTag = "阳光少年 · 都市玄幻适配",
+            gender = "男声",
+            recommended = true
+        ),
+        NeuralVoicePreset(
+            id = "zh-CN-YunjianNeural",
+            name = "云健",
+            tomatoTag = "沉稳播音 · 历史悬疑质感",
+            gender = "男声"
+        ),
+        NeuralVoicePreset(
             id = "zh-CN-XiaoyiNeural",
             name = "晓伊",
             tomatoTag = "柔和甜美 · 少女言情首选",
             gender = "女声"
         ),
         NeuralVoicePreset(
-            id = "zh-CN-YunxiNeural",
-            name = "云希",
-            tomatoTag = "阳光少年 · 都市玄幻适配",
-            gender = "男声"
-        ),
-        NeuralVoicePreset(
-            id = "zh-CN-YunjianNeural",
-            name = "云健",
-            tomatoTag = "沉稳播音 · 历史悬疑质感",
+            id = "zh-CN-YunyangNeural",
+            name = "云扬",
+            tomatoTag = "专业播音 · 大气旁白解说",
             gender = "男声"
         ),
         NeuralVoicePreset(
@@ -198,6 +205,24 @@ object TtsVoicePresets {
             id = "zh-CN-XiaoshuangNeural",
             name = "晓双",
             tomatoTag = "软萌清新 · 治愈日常风",
+            gender = "女声"
+        ),
+        NeuralVoicePreset(
+            id = "zh-CN-liaoning-XiaobeiNeural",
+            name = "晓北",
+            tomatoTag = "东北腔调 · 幽默爽文特色",
+            gender = "女声"
+        ),
+        NeuralVoicePreset(
+            id = "zh-CN-shaanxi-XiaoniNeural",
+            name = "晓妮",
+            tomatoTag = "陕西风味 · 接地气评书感",
+            gender = "女声"
+        ),
+        NeuralVoicePreset(
+            id = "zh-TW-HsiaoChenNeural",
+            name = "晓臻",
+            tomatoTag = "温柔台湾腔 · 治愈舒缓",
             gender = "女声"
         )
     )

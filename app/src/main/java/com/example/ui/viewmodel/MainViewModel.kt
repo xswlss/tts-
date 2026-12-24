@@ -928,6 +928,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun previewEdgeVoice(voiceId: String) {
+        if (_isTestingCustomTts.value) return
+        viewModelScope.launch {
+            _isTestingCustomTts.value = true
+            val currentPrefs = repository.preferences.preferencesFlow.first()
+            val result = playbackController.engineManager.previewEdgeVoice(
+                voiceId = voiceId,
+                speechRate = currentPrefs.ttsSpeechRate
+            )
+            _isTestingCustomTts.value = false
+            result.onSuccess { latencyMs ->
+                val voiceName = com.example.data.local.TtsVoicePresets.neuralVoices
+                    .firstOrNull { it.id == voiceId }?.name ?: voiceId
+                _snackbarMessage.value = "正在试听「$voiceName」（微软官方直连 ${latencyMs} ms）"
+            }.onFailure { err ->
+                _snackbarMessage.value = "微软官方语音试听失败：${err.message ?: "请检查网络连接"}"
+            }
+        }
+    }
+
     fun updateImportAndCacheSettings(regex: String, preCacheCount: Int) {
         viewModelScope.launch {
             repository.preferences.updateImportAndCacheSettings(regex, preCacheCount)

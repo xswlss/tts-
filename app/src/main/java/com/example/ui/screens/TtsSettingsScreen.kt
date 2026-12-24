@@ -87,8 +87,6 @@ fun TtsSettingsScreen(
 
     var azureKey by remember { mutableStateOf(prefs.azureApiKey) }
     var azureRegion by remember { mutableStateOf(prefs.azureRegion) }
-    var edgeUrl by remember { mutableStateOf(prefs.edgeProxyUrl) }
-    var edgeKey by remember { mutableStateOf(prefs.edgeProxyApiKey) }
 
     var customName by remember { mutableStateOf(prefs.customTtsName) }
     var customUrl by remember { mutableStateOf(prefs.customTtsUrl) }
@@ -100,11 +98,9 @@ fun TtsSettingsScreen(
     var customJsonField by remember { mutableStateOf(prefs.customTtsJsonAudioField) }
     var customInitialized by remember { mutableStateOf(false) }
 
-    LaunchedEffect(prefs.azureApiKey, prefs.azureRegion, prefs.edgeProxyUrl, prefs.edgeProxyApiKey) {
+    LaunchedEffect(prefs.azureApiKey, prefs.azureRegion) {
         if (azureKey.isEmpty() && prefs.azureApiKey.isNotEmpty()) azureKey = prefs.azureApiKey
         if (azureRegion.isEmpty() && prefs.azureRegion.isNotEmpty()) azureRegion = prefs.azureRegion
-        if (edgeUrl.isEmpty() && prefs.edgeProxyUrl.isNotEmpty()) edgeUrl = prefs.edgeProxyUrl
-        if (edgeKey.isEmpty() && prefs.edgeProxyApiKey.isNotEmpty()) edgeKey = prefs.edgeProxyApiKey
     }
 
     LaunchedEffect(prefs.customTtsUrl, prefs.customTtsName) {
@@ -659,10 +655,8 @@ fun TtsSettingsScreen(
                 }
             }
 
-            // 3B. Edge-TTS / Azure Credentials Card
-            if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY ||
-                prefs.ttsEngineType == TtsEngineType.AZURE_SPEECH
-            ) {
+            // 3B. Built-in Microsoft Edge Direct Status Card (Zero External Config)
+            if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
                 item {
                     Card(
                         shape = RoundedCornerShape(14.dp),
@@ -675,56 +669,87 @@ fun TtsSettingsScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
-                                    "Edge-TTS 代理接口配置"
-                                } else {
-                                    "Azure 官方语音配置"
-                                },
+                                text = "微软 Edge 官方语音（内置免配置）",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
-
-                            if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
-                                OutlinedTextField(
-                                    value = edgeUrl,
-                                    onValueChange = { edgeUrl = it },
-                                    label = { Text("接口地址") },
-                                    placeholder = { Text("例如 http://192.168.1.10:5050/v1/audio/speech") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                OutlinedTextField(
-                                    value = edgeKey,
-                                    onValueChange = { edgeKey = it },
-                                    label = { Text("访问密钥（选填）") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            } else {
-                                OutlinedTextField(
-                                    value = azureKey,
-                                    onValueChange = { azureKey = it },
-                                    label = { Text("Azure Speech 密钥") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                OutlinedTextField(
-                                    value = azureRegion,
-                                    onValueChange = { azureRegion = it },
-                                    label = { Text("服务区域") },
-                                    placeholder = { Text("例如 eastasia / eastus") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                            Text(
+                                text = "已将微软 Edge 官方神经网络语音直连内置到软件内部，无需部署或填写任何外部代理接口与密钥，联网即可直接朗读，断网时自动切回系统语音兜底。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = { viewModel.previewEdgeVoice(prefs.neuralVoiceId) },
+                                enabled = !isTestingCustomTts,
+                                shape = RoundedCornerShape(22.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .menuButtonMotion(entrance, index = 8, enabled = !isTestingCustomTts)
+                                    .testTag("preview_edge_tts_button")
+                            ) {
+                                if (isTestingCustomTts) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("正在连接微软官方语音试听…")
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("试听当前微软官方音色")
+                                }
                             }
+                        }
+                    }
+                }
+            }
 
+            // 3C. Azure Official Speech Credentials Card (Only when Azure is selected)
+            if (prefs.ttsEngineType == TtsEngineType.AZURE_SPEECH) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Azure 官方语音配置",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            OutlinedTextField(
+                                value = azureKey,
+                                onValueChange = { azureKey = it },
+                                label = { Text("Azure Speech 密钥") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = azureRegion,
+                                onValueChange = { azureRegion = it },
+                                label = { Text("服务区域") },
+                                placeholder = { Text("例如 eastasia / eastus") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                             Button(
                                 onClick = {
                                     viewModel.updateTtsConfig(
                                         azureKey = azureKey,
-                                        azureRegion = azureRegion,
-                                        edgeProxyUrl = edgeUrl,
-                                        edgeProxyKey = edgeKey
+                                        azureRegion = azureRegion
                                     )
                                 },
                                 shape = RoundedCornerShape(22.dp),
@@ -742,7 +767,7 @@ fun TtsSettingsScreen(
                 }
             }
 
-            // 4. Neural Voice Selection (for Edge-TTS / Azure)
+            // 4. Neural Voice Selection (for Built-in Edge-TTS / Azure)
             if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY ||
                 prefs.ttsEngineType == TtsEngineType.AZURE_SPEECH
             ) {
@@ -755,7 +780,7 @@ fun TtsSettingsScreen(
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(
-                                text = "选择情感朗读音色",
+                                text = "选择微软自然情感音色",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -777,7 +802,7 @@ fun TtsSettingsScreen(
                                             else Color.Transparent
                                         )
                                         .clickable { viewModel.updateTtsConfig(neuralVoiceId = voice.id) }
-                                        .padding(horizontal = 10.dp, vertical = 12.dp),
+                                        .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
@@ -810,8 +835,29 @@ fun TtsSettingsScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
+                                    if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
+                                        IconButton(
+                                            onClick = {
+                                                viewModel.updateTtsConfig(neuralVoiceId = voice.id, silent = true)
+                                                viewModel.previewEdgeVoice(voice.id)
+                                            },
+                                            enabled = !isTestingCustomTts
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.PlayArrow,
+                                                contentDescription = "试听${voice.name}",
+                                                tint = TomatoRed,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
                                     if (isSelected) {
-                                        Icon(Icons.Filled.Check, contentDescription = "已选中", tint = TomatoRed)
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = "已选中",
+                                            tint = TomatoRed,
+                                            modifier = Modifier.padding(end = 6.dp)
+                                        )
                                     }
                                 }
                                 if (idx < TtsVoicePresets.neuralVoices.lastIndex) {

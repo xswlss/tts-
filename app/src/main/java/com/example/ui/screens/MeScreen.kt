@@ -96,7 +96,7 @@ fun MeScreen(
         TtsEngineType.SYSTEM_TTS -> "系统语音 · 开箱即用"
         TtsEngineType.EDGE_TTS_PROXY -> {
             val voice = TtsVoicePresets.neuralVoices.firstOrNull { it.id == prefs.neuralVoiceId }?.name ?: "晓晓"
-            "Edge 代理 · $voice"
+            "微软 Edge · $voice"
         }
         TtsEngineType.AZURE_SPEECH -> {
             val voice = TtsVoicePresets.neuralVoices.firstOrNull { it.id == prefs.neuralVoiceId }?.name ?: "晓晓"
