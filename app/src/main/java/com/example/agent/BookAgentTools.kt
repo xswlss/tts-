@@ -162,13 +162,13 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "crawl_fanqie_novel",
-                description = "【番茄小说正文直抓引擎】传入番茄 book_id、fanqienovel.com/page/... 链接或书名，直接解析明文目录与章节，并用内置 dc027189e0ba4cd 字体解码器100%离线还原明文正文存入本地书架！开启 mirror_fallback=true（默认）时，若番茄后段章节在网页端被截断成200字试读，自动全网搜同名镜像站按章对齐补抓完整正文！",
+                description = "【番茄小说官方全本直抓引擎】传入番茄 book_id、fanqienovel.com/page/... 链接或书名，优先通过已连 VPS 的番茄 App 原生自签协议批量拉取 100% 官方完整无截断正文（彻底突破网页前15章限制，单次最多500章！）；若未连 VPS 则自动用手机内置 dc027189e0ba4cd 离线解码 + 镜像补全。",
                 props = mapOf(
                     "book_id" to prop("string", "番茄小说数字 book_id 或 fanqienovel.com/page/... 链接（若只知道书名可留空并传 title）"),
                     "title" to prop("string", "可选：书名（当未提供 book_id 时自动在全网定位该书的番茄 book_id）"),
                     "start_chapter" to prop("integer", "起始章节索引（0 表示第 1 章，默认 0）"),
-                    "max_chapters" to prop("integer", "本次最多抓取章数（默认 30，上限 300）"),
-                    "mirror_fallback" to prop("boolean", "遇番茄网页端后段200字试读截断时，是否自动切镜像站补齐完整章节（默认 true）"),
+                    "max_chapters" to prop("integer", "本次最多抓取章数（默认 50，上限 500）"),
+                    "mirror_fallback" to prop("boolean", "未连 VPS 或原生接口缺章且网页被截断时，是否自动切镜像站补齐（默认 true）"),
                     "append_to_book_id" to prop("string", "可选：传入已有本地 bookId 时，将新抓章节追加到该书末尾"),
                     "category" to prop("string", "分类标签，默认 '番茄直抓'")
                 )
@@ -556,12 +556,12 @@ class BookAgentTools(
         )
     }
 
-    // ==================== 0A-2. Direct Fanqie Novel Crawler with Built-in Font Decoder + Mirror Fallback ====================
+    // ==================== 0A-2. Direct Fanqie Novel Crawler (Native Mobile Protocol via VPS + Offline Font Decode + Mirror Fallback) ====================
     private suspend fun execCrawlFanqieNovel(args: JsonObject, onStatus: (String) -> Unit): String {
         var rawBookId = searchEngine.extractFanqieBookId(args.str("book_id"))
         val titleHint = args.str("title")
         val startIdx = args.int("start_chapter", 0).coerceAtLeast(0)
-        val maxChapters = args.int("max_chapters", 30).coerceIn(1, 300)
+        val maxChapters = args.int("max_chapters", 50).coerceIn(1, 500)
         val mirrorFallback = args.bool("mirror_fallback", true)
         val appendBookId = args.str("append_to_book_id")
         val category = args.str("category").ifBlank { "番茄直抓" }
@@ -592,9 +592,45 @@ class BookAgentTools(
         val localBookId = existingBook?.id ?: "fanqie_${detail.bookId}"
         val indexOffset = existingChapters.size
 
+        // Tier 1: Batch fetch full official chapters via VPS Fanqie Native Mobile Protocol (no 15-chapter web cap!)
+        val prefs = repository.preferences.preferencesFlow.first()
+        val mobileApiResults = mutableMapOf<String, Pair<String, String>>() // itemId -> (title, content)
+        var mobileApiCount = 0
+        if (prefs.isCloudApproved && prefs.mcpServerUrl.isNotBlank()) {
+            val chunks = slice.chunked(20)
+            for ((batchIdx, chunk) in chunks.withIndex()) {
+                val fromNo = batchIdx * 20 + 1
+                val toNo = minOf((batchIdx + 1) * 20, slice.size)
+                onStatus("正在通过番茄 App 原生协议批量拉取第 $fromNo~$toNo/${slice.size} 章（无15章限制）...")
+                val reqItems = chunk.map { mapOf("itemId" to it.itemId, "title" to it.title) }
+                val batchResp = repository.mcpClient.agentFetchFanqieMobileChapters(
+                    baseUrl = prefs.mcpServerUrl,
+                    deviceId = prefs.deviceId,
+                    deviceToken = prefs.deviceToken,
+                    bookId = detail.bookId,
+                    items = reqItems
+                ).getOrNull()
+
+                val arr = batchResp?.getAsJsonArray("chapters")
+                if (arr != null) {
+                    for (el in arr) {
+                        val o = el.asJsonObject
+                        val id = o.get("itemId")?.asString.orEmpty()
+                        val content = o.get("content")?.asString.orEmpty()
+                        val title = o.get("title")?.asString.orEmpty()
+                        val truncated = o.get("isTruncatedPreview")?.asBoolean ?: false
+                        if (id.isNotBlank() && !truncated && content.replace(Regex("\\s+"), "").length >= 60) {
+                            mobileApiResults[id] = title to content
+                        }
+                    }
+                }
+            }
+        }
+
         var mirrorCatalog: List<Pair<String, String>>? = null
         var mirrorSiteName = ""
         var mirrorSearchAttempted = false
+        var consecutiveWebTruncated = 0
 
         val crawledChapters = mutableListOf<ChapterEntity>()
         var fanqieDirectCount = 0
@@ -604,21 +640,52 @@ class BookAgentTools(
         var newWords = 0L
 
         for ((offset, chMeta) in slice.withIndex()) {
-            onStatus("正在解码抓取番茄第 ${offset + 1}/${slice.size} 章：${chMeta.title}")
-            val fqRes = runCatching {
-                searchEngine.fetchFanqieChapterPlaintext(chMeta.itemId, chMeta.title)
-            }.getOrNull()
+            val mobileHit = mobileApiResults[chMeta.itemId]
+            if (mobileHit != null) {
+                val (mTitle, mBody) = mobileHit
+                val wc = mBody.count { !it.isWhitespace() }
+                newWords += wc
+                mobileApiCount++
+                crawledChapters.add(
+                    ChapterEntity(
+                        bookId = localBookId,
+                        chapterIndex = indexOffset + crawledChapters.size,
+                        title = mTitle.ifBlank { chMeta.title },
+                        remoteUrl = chMeta.url,
+                        content = mBody,
+                        wordCount = wc,
+                        isCached = true
+                    )
+                )
+                continue
+            }
 
-            var finalBody = fqRes?.text.orEmpty()
-            var finalTitle = fqRes?.title?.ifBlank { chMeta.title } ?: chMeta.title
+            // Tier 2 & 3 fallback (when VPS offline or single chapter missed): web font decode -> mirror supplement
+            var finalBody = ""
+            var finalTitle = chMeta.title
             var sourceUrl = chMeta.url
+
+            val skipWebBecauseTruncated = mirrorCatalog != null && consecutiveWebTruncated >= 2
+            val fqRes = if (skipWebBecauseTruncated) {
+                null
+            } else {
+                onStatus("正在离线解码抓取番茄第 ${offset + 1}/${slice.size} 章：${chMeta.title}")
+                runCatching { searchEngine.fetchFanqieChapterPlaintext(chMeta.itemId, chMeta.title) }.getOrNull()
+            }
+
+            if (fqRes != null) {
+                finalBody = fqRes.text
+                finalTitle = fqRes.title.ifBlank { chMeta.title }
+            }
 
             if (fqRes != null && !fqRes.isTruncatedPreview && fqRes.wordCount >= 120) {
                 fanqieDirectCount++
+                consecutiveWebTruncated = 0
             } else if (mirrorFallback) {
+                consecutiveWebTruncated++
                 if (!mirrorSearchAttempted) {
                     mirrorSearchAttempted = true
-                    onStatus("检测到番茄网页后段试读截断，正在自动寻找《${detail.title}》完整镜像源补全...")
+                    onStatus("检测到番茄网页试读截断，正在自动寻找《${detail.title}》完整镜像源补全...")
                     val found = findBestMirrorCatalogForFanqie(detail.title, detail.author)
                     if (found != null) {
                         mirrorSiteName = found.first
@@ -667,7 +734,7 @@ class BookAgentTools(
                     isCached = true
                 )
             )
-            if (offset < slice.lastIndex) delay(160L)
+            if (offset < slice.lastIndex) delay(150L)
         }
 
         require(crawledChapters.isNotEmpty()) { "未能抓取到有效番茄正文，请尝试用 search_novel_sources 换源" }
@@ -676,7 +743,12 @@ class BookAgentTools(
         val totalChaptersNow = existingChapters.size + crawledChapters.size
         val totalWordsNow = (existingBook?.totalWordCount ?: 0L) + newWords
         val descNote = buildString {
-            append("番茄直抓解密（官网直解 ${fanqieDirectCount} 章")
+            append("番茄官方直抓（")
+            if (mobileApiCount > 0) append("App原生协议 ${mobileApiCount} 章")
+            if (fanqieDirectCount > 0) {
+                if (mobileApiCount > 0) append("，")
+                append("网页解码 ${fanqieDirectCount} 章")
+            }
             if (mirrorFilledCount > 0) append("，镜像源 $mirrorSiteName 补全 $mirrorFilledCount 章")
             append("），共 $totalChaptersNow 章")
             if (detail.description.isNotBlank()) append("。").append(detail.description.take(120))
@@ -723,6 +795,7 @@ class BookAgentTools(
                 "author" to detail.author,
                 "tags" to detail.tags,
                 "chaptersCrawled" to crawledChapters.size,
+                "mobileApiDecodedChapters" to mobileApiCount,
                 "fanqieDirectDecodedChapters" to fanqieDirectCount,
                 "mirrorSupplementedChapters" to mirrorFilledCount,
                 "mirrorSourceUsed" to mirrorSiteName,

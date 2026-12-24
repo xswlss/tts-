@@ -15,6 +15,7 @@ import {
   crawlFanqieBookToServer,
   discoverBooksByTags,
   fetchFanqieBookDetail,
+  fetchFanqieChaptersMobile,
 } from "./bookSearchEngine.js";
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
 import { resolveHostedCoverFile, setBookCover } from "./bookCover.js";
@@ -1292,6 +1293,28 @@ app.post("/api/agent/search-engine/discover", deviceAuthMiddleware, async (req: 
   }
 });
 
+app.post("/api/agent/search-engine/fanqie/chapters", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = typeof req.body?.bookId === "string" ? req.body.bookId.trim() : "0";
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const items = rawItems
+      .map((x: any) => ({
+        itemId: String(x?.itemId ?? x?.item_id ?? "").trim(),
+        title: typeof x?.title === "string" ? x.title : undefined,
+      }))
+      .filter((x: { itemId: string }) => x.itemId.length > 0)
+      .slice(0, 30);
+    if (!items.length) {
+      res.status(400).json({ ok: false, error: "缺少 chapters items 列表" });
+      return;
+    }
+    const result = await fetchFanqieChaptersMobile(bookId, items, DATA_DIR);
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
 app.post("/api/agent/search-engine/fanqie/crawl", deviceAuthMiddleware, async (req: Request, res: Response) => {
   try {
     const bookId = typeof req.body?.bookId === "string" ? req.body.bookId.trim() : "";
@@ -1307,8 +1330,9 @@ app.post("/api/agent/search-engine/fanqie/crawl", deviceAuthMiddleware, async (r
     const result = await crawlFanqieBookToServer(store, scanner, cloudStorage, {
       bookId,
       startChapter: Number(req.body?.startChapter ?? 0) || 0,
-      maxChapters: Number(req.body?.maxChapters ?? 25) || 25,
+      maxChapters: Number(req.body?.maxChapters ?? 50) || 50,
       category: typeof req.body?.category === "string" ? req.body.category : undefined,
+      dataDir: DATA_DIR,
     });
     res.json({ ...result, revision: store.getRevision() });
   } catch (err: any) {

@@ -868,14 +868,14 @@ export function createAudiobookMcpServer(
     }
   );
 
-  // 19. Direct Fanqie Novel Crawler (Offline Font Decoder + Server Library Import)
+  // 19. Direct Fanqie Novel Crawler (Native Mobile Protocol + Server Library Import)
   server.tool(
     "crawl_fanqie_novel",
-    "【番茄小说正文直抓入库】传入番茄 bookId 或 fanqienovel.com/page/... 链接，内置 dc027189e0ba4cd 字体解码器100%还原明文正文并直接存入服务器书架与云盘（同步到手机端）。",
+    "【番茄小说原生协议全本直抓入库】传入番茄 bookId 或 fanqienovel.com/page/... 链接，通过番茄 App 原生自签协议批量抓取官方完整正文（彻底突破网页前15章限制，单次最多500章）并直接存入服务器书架与云盘（同步到手机端）。",
     {
       bookId: z.string().describe("番茄小说数字 bookId 或 fanqienovel.com/page/... 链接"),
       startChapter: z.number().int().min(0).default(0).describe("起始章索引（0为第一章）"),
-      maxChapters: z.number().int().min(1).max(200).default(25).describe("本次抓取章数"),
+      maxChapters: z.number().int().min(1).max(500).default(50).describe("本次抓取章数（上限500章）"),
       category: z.string().optional().describe("分类标签，默认 '番茄直抓'"),
       inspectOnly: z.boolean().default(false).describe("若为 true 仅查看明文详情与目录不抓取正文"),
     },

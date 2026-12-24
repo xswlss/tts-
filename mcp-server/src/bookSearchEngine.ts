@@ -4,6 +4,15 @@ import { JsonStore } from "./store.js";
 import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
 import { pushBookText } from "./downloader.js";
+import { FanqieMobileClient, type MobileChapterResult } from "./fanqieMobile/client.js";
+
+let sharedMobileClient: FanqieMobileClient | null = null;
+export function getFanqieMobileClient(dataDir?: string): FanqieMobileClient {
+  if (!sharedMobileClient) {
+    sharedMobileClient = new FanqieMobileClient(dataDir ?? process.env.DATA_DIR ?? "./data");
+  }
+  return sharedMobileClient;
+}
 
 const DESKTOP_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
@@ -653,6 +662,101 @@ export async function discoverBooksByTags(params: {
   };
 }
 
+export async function fetchFanqieChaptersMobile(
+  bookId: string,
+  items: Array<{ itemId: string; title?: string }>,
+  dataDir?: string
+): Promise<{
+  chapters: Array<{
+    itemId: string;
+    title: string;
+    content: string;
+    wordCount: number;
+    source: string;
+    isTruncatedPreview: boolean;
+  }>;
+  mobileApiChapters: number;
+  webFallbackChapters: number;
+  device: ReturnType<FanqieMobileClient["getDeviceSummary"]>;
+}> {
+  const mobile = getFanqieMobileClient(dataDir);
+  let batchMap = new Map<string, MobileChapterResult>();
+  try {
+    batchMap = await mobile.fetchChaptersBatch(bookId, items);
+  } catch (err) {
+    console.warn("[FanqieMobile] batch_full failed, will retry per-chapter / web fallback:", err);
+  }
+
+  const out: Array<{
+    itemId: string;
+    title: string;
+    content: string;
+    wordCount: number;
+    source: string;
+    isTruncatedPreview: boolean;
+  }> = [];
+  let mobileApiChapters = 0;
+  let webFallbackChapters = 0;
+
+  for (const it of items) {
+    const cleanId = it.itemId.replace(/\D/g, "");
+    const hit = batchMap.get(cleanId);
+    if (hit && hit.wordCount >= 30) {
+      out.push({
+        itemId: cleanId,
+        title: hit.title,
+        content: hit.content,
+        wordCount: hit.wordCount,
+        source: hit.source,
+        isTruncatedPreview: false,
+      });
+      mobileApiChapters++;
+      continue;
+    }
+
+    // Retry single chapter via native mobile /reader/full/v before web fallback
+    try {
+      const single = await mobile.fetchChapter(cleanId, it.title ?? "");
+      out.push({
+        itemId: cleanId,
+        title: single.title,
+        content: single.content,
+        wordCount: single.wordCount,
+        source: single.source,
+        isTruncatedPreview: false,
+      });
+      mobileApiChapters++;
+      continue;
+    } catch {
+      // fallback to web dc02 font decode
+    }
+
+    try {
+      const webRes = await fetchFanqieChapterPlaintext(cleanId, it.title ?? "");
+      if (webRes.wordCount >= 30) {
+        out.push({
+          itemId: cleanId,
+          title: webRes.title,
+          content: webRes.content,
+          wordCount: webRes.wordCount,
+          source: "fanqie_web_font_decode",
+          isTruncatedPreview: webRes.isTruncatedPreview,
+        });
+        webFallbackChapters++;
+      }
+    } catch {
+      // skip
+    }
+  }
+
+  return {
+    chapters: out,
+    mobileApiChapters,
+    webFallbackChapters,
+    device: mobile.getDeviceSummary(),
+  };
+}
+
 export async function crawlFanqieBookToServer(
   store: JsonStore,
   scanner: LocalLibraryScanner,
@@ -663,33 +767,25 @@ export async function crawlFanqieBookToServer(
     maxChapters?: number;
     category?: string;
     mode?: "create" | "append" | "replace";
+    dataDir?: string;
   }
 ) {
   const detail = await fetchFanqieBookDetail(params.bookId);
   const start = Math.max(0, params.startChapter ?? 0);
-  const maxChapters = Math.min(200, Math.max(1, params.maxChapters ?? 25));
+  const maxChapters = Math.min(500, Math.max(1, params.maxChapters ?? 50));
   const slice = detail.chapters.slice(start, start + maxChapters);
   if (!slice.length) {
     throw new Error(`startChapter=${start} 超出番茄总章数 (${detail.chapters.length})`);
   }
 
-  const chaptersOut: Array<{ title: string; content: string }> = [];
-  let directDecoded = 0;
-  let truncatedCount = 0;
+  const fetched = await fetchFanqieChaptersMobile(
+    detail.bookId,
+    slice.map((c) => ({ itemId: c.itemId, title: c.title })),
+    params.dataDir
+  );
 
-  for (const ch of slice) {
-    try {
-      const res = await fetchFanqieChapterPlaintext(ch.itemId, ch.title);
-      if (res.wordCount >= 30) {
-        chaptersOut.push({ title: res.title, content: res.content });
-        if (res.isTruncatedPreview) truncatedCount++;
-        else directDecoded++;
-      }
-    } catch {
-      // skip transient failure
-    }
-    await new Promise((r) => setTimeout(r, 150));
-  }
+  const chaptersOut = fetched.chapters.map((c) => ({ title: c.title, content: c.content }));
+  const truncatedCount = fetched.chapters.filter((c) => c.isTruncatedPreview).length;
 
   if (!chaptersOut.length) {
     throw new Error("未能从番茄抓到有效正文内容");
@@ -703,7 +799,7 @@ export async function crawlFanqieBookToServer(
       mode: params.mode ?? (start > 0 ? "append" : "replace"),
       title: detail.title,
       author: detail.author,
-      description: detail.description || `番茄直抓解密，共 ${detail.chapters.length} 章目录`,
+      description: detail.description || `番茄原生协议官方全本直抓，共 ${detail.chapters.length} 章目录`,
       category: params.category || "番茄直抓",
       aiTags: detail.tags.slice(0, 5),
       chapters: chaptersOut,
@@ -719,9 +815,12 @@ export async function crawlFanqieBookToServer(
     author: detail.author,
     tags: detail.tags,
     chaptersCrawled: chaptersOut.length,
-    directDecodedChapters: directDecoded,
+    mobileApiDecodedChapters: fetched.mobileApiChapters,
+    webFallbackChapters: fetched.webFallbackChapters,
     truncatedPreviewChapters: truncatedCount,
     totalCatalogChapters: detail.chapters.length,
+    hasMoreChapters: start + slice.length < detail.chapters.length,
+    nextStartChapter: start + slice.length < detail.chapters.length ? start + slice.length : null,
     totalWordCount: pushed.book.totalWordCount,
     cloudUploaded: pushed.cloudUploaded,
   };

@@ -1119,6 +1119,37 @@ class McpApiClient {
         }
     }
 
+    suspend fun agentFetchFanqieMobileChapters(
+        baseUrl: String,
+        deviceId: String,
+        deviceToken: String,
+        bookId: String,
+        items: List<Map<String, String>>
+    ): Result<JsonObject> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || deviceId.isBlank() || deviceToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("VPS 尚未连接审批"))
+        }
+        runCatching {
+            val payload = mapOf(
+                "bookId" to bookId,
+                "items" to items
+            )
+            val req = buildRequest(
+                baseUrl,
+                "/api/agent/search-engine/fanqie/chapters",
+                deviceId,
+                deviceToken,
+                method = "POST",
+                jsonBody = gson.toJson(payload)
+            )
+            downloadClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) checkErrorResponse(resp.code, bodyStr, "VPS 番茄原生协议拉取失败")
+                gson.fromJson(bodyStr, JsonObject::class.java) ?: JsonObject()
+            }
+        }
+    }
+
     suspend fun agentServerDownload(
         baseUrl: String,
         deviceId: String,
