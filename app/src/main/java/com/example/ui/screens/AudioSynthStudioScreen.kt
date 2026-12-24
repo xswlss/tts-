@@ -118,7 +118,7 @@ fun AudioSynthStudioScreen(
     val entrance = rememberSecondaryEntranceDriver()
 
     val cloudBooks = remember(books) {
-        books.filter { !it.isLocal && !it.id.startsWith("builtin_") }
+        books.filter { (!it.isLocal || it.audioChaptersCount > 0) && !it.id.startsWith("builtin_") }
     }
 
     var selectedBookId by remember { mutableStateOf("") }
@@ -138,6 +138,7 @@ fun AudioSynthStudioScreen(
 
     LaunchedEffect(isApproved) {
         if (isApproved) {
+            viewModel.syncLibrarySilently()
             viewModel.refreshAudioJobs(refreshFromDrive = false)
         }
     }

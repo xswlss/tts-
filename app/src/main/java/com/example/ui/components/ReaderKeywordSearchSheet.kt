@@ -472,3 +472,253 @@ fun ReaderActiveHighlightBar(
         }
     }
 }
+
+/**
+ * Compact full-book keyword search view embedded directly as the 3rd tab inside ReaderTocDrawer.
+ */
+@Composable
+fun ReaderFullTextSearchTabContent(
+    bookTitle: String,
+    initialQuery: String,
+    isSearching: Boolean,
+    scannedChapters: Int,
+    totalChapters: Int,
+    result: BookKeywordSearchResult?,
+    onSearch: (String) -> Unit,
+    onSelectMatch: (globalMatchIndex: Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var query by remember(initialQuery) { mutableStateOf(initialQuery) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .testTag("reader_toc_fulltext_tab")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = {
+                    Text(
+                        text = "搜人名、情节或关键词",
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = TomatoRed,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = {
+                            query = ""
+                            onSearch("")
+                        }) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "清空关键词",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSearch(query) }),
+                shape = RoundedCornerShape(20.dp),
+                colors = TextFieldDefaults.colors(
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("toc_fulltext_search_input")
+            )
+            Spacer(Modifier.width(6.dp))
+            Button(
+                onClick = { onSearch(query) },
+                enabled = query.isNotBlank() && !isSearching,
+                colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
+                shape = RoundedCornerShape(18.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("toc_fulltext_search_submit")
+            ) {
+                Text("搜索", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        if (isSearching) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = if (totalChapters > 0) {
+                        "正在检索全书（$scannedChapters / $totalChapters 章）…"
+                    } else {
+                        "正在检索全书正文…"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+                if (totalChapters > 0 && scannedChapters > 0) {
+                    LinearProgressIndicator(
+                        progress = { (scannedChapters.toFloat() / totalChapters.toFloat()).coerceIn(0f, 1f) },
+                        color = TomatoRed,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        color = TomatoRed,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        if (result != null && result.keyword.isNotBlank() && !isSearching) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(
+                        text = "「${result.keyword}」共命中 ${result.totalOccurrences} 次",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = TomatoRed
+                    )
+                    Text(
+                        text = "分布于 ${result.matchedChaptersCount} 章 · 已扫 ${result.scannedChaptersCount}/${result.totalChaptersCount.coerceAtLeast(result.scannedChaptersCount)} 章",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        when {
+            result == null -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = TomatoRed.copy(alpha = 0.5f),
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "全书正文关键词检索",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "在《$bookTitle》中搜索任意人物或情节，点击结果即可定位并高亮。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            result.matches.isEmpty() && !isSearching -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "未在已扫描章节中找到「${result.keyword}」",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            else -> {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    itemsIndexed(
+                        items = result.matches,
+                        key = { _, m -> "${m.chapterIndex}_${m.paragraphIndex}_${m.occurrenceInParagraph}_${m.globalMatchIndex}" }
+                    ) { idx, match ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectMatch(match.globalMatchIndex) }
+                                .padding(horizontal = 10.dp, vertical = 10.dp)
+                                .testTag("toc_keyword_match_item_$idx")
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = match.chapterTitle,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "#${match.globalMatchIndex + 1}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TomatoRed
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = buildHighlightedText(
+                                    text = match.snippet,
+                                    keyword = result.keyword
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                lineHeight = 18.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    }
+                }
+            }
+        }
+    }
+}
+

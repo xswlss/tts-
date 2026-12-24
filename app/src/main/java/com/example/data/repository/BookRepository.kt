@@ -784,7 +784,8 @@ class BookRepository(
         val cloudAudioIndices: Set<Int> = emptySet(),
         val localCachedIndices: Set<Int> = emptySet(),
         val chapterTitles: Map<Int, String> = emptyMap(),
-        val syncedFromServer: Boolean = false
+        val syncedFromServer: Boolean = false,
+        val cloudBackedOnServer: Boolean = false
     ) {
         val allDownloadedOrSynthesized: Set<Int>
             get() = cloudAudioIndices + localCachedIndices
@@ -824,6 +825,7 @@ class BookRepository(
         }
 
         var syncedFromServer = false
+        var cloudBackedOnServer = false
         val prefs = preferences.preferencesFlow.first()
         if (refreshRemote && prefs.isCloudApproved && prefs.mcpServerUrl.isNotBlank() && prefs.deviceToken.isNotBlank()) {
             val remoteRes = handleAuthFailure(
@@ -839,6 +841,14 @@ class BookRepository(
                 syncedFromServer = true
                 val remoteIndices = remote.audios.map { it.chapterIndex }.toSet()
                 val remoteByIdx = remote.audios.associateBy { it.chapterIndex }
+                cloudBackedOnServer = remote.cloudBacked || remoteIndices.isNotEmpty()
+
+                if (cloudBackedOnServer) {
+                    val existingBook = bookDao.getBookById(bookId)
+                    if (existingBook != null && existingBook.isLocal) {
+                        bookDao.updateSourceType(bookId, BookSourceType.REMOTE_LOCAL.name)
+                    }
+                }
 
                 // Sync Room chapter rows with authoritative server audio inventory
                 val removedOnServer = cloudSet.filter { it !in remoteIndices }
@@ -874,7 +884,8 @@ class BookRepository(
             cloudAudioIndices = cloudSet,
             localCachedIndices = localSet,
             chapterTitles = titleMap,
-            syncedFromServer = syncedFromServer
+            syncedFromServer = syncedFromServer,
+            cloudBackedOnServer = cloudBackedOnServer
         )
     }
 
@@ -1065,15 +1076,31 @@ class BookRepository(
                 val toUpsert = payload.books.map { dto ->
                     val existing = existingMap[dto.id]
                     val resolvedRemoteCover = resolveRemoteCoverUrl(prefs.mcpServerUrl, dto.coverUrl)
+                    val normalizedRemoteSourceType = if (
+                        dto.hasServerContent &&
+                        (dto.sourceType == BookSourceType.LOCAL_TXT.name || dto.sourceType == BookSourceType.LOCAL_EPUB.name)
+                    ) {
+                        BookSourceType.REMOTE_LOCAL.name
+                    } else {
+                        dto.sourceType
+                    }
                     if (existing != null) {
                         val useRemoteProgress = dto.lastReadTime > existing.lastReadTime
                         val useRemoteAi = dto.aiUpdatedAt >= existing.aiUpdatedAt &&
                             (dto.aiTags.isNotEmpty() || dto.aiReviewSummary.isNotBlank() || dto.aiWarningNotes.isNotBlank())
+                        val resolvedSourceType = when {
+                            dto.hasServerContent -> normalizedRemoteSourceType
+                            !existing.isLocal -> existing.sourceType
+                            else -> normalizedRemoteSourceType
+                        }
                         val updatedEntity = existing.copy(
                             title = dto.title.ifBlank { existing.title },
                             author = dto.author.ifBlank { existing.author },
                             coverUrl = resolvedRemoteCover ?: existing.coverUrl,
                             description = dto.description.ifBlank { existing.description },
+                            sourceType = resolvedSourceType,
+                            sourceId = dto.sourceId ?: existing.sourceId,
+                            remoteBookUrl = dto.remoteBookUrl ?: existing.remoteBookUrl,
                             category = dto.category.ifBlank { existing.category },
                             totalWordCount = maxOf(dto.totalWordCount, existing.totalWordCount),
                             totalChapters = maxOf(dto.totalChapters, existing.totalChapters),
@@ -1104,7 +1131,7 @@ class BookRepository(
                             coverUrl = resolvedRemoteCover,
                             coverColorSeed = abs(dto.title.hashCode()),
                             description = dto.description,
-                            sourceType = dto.sourceType,
+                            sourceType = normalizedRemoteSourceType,
                             sourceId = dto.sourceId,
                             remoteBookUrl = dto.remoteBookUrl,
                             totalWordCount = dto.totalWordCount,

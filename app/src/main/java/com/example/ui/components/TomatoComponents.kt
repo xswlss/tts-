@@ -671,8 +671,9 @@ fun BookDetailAiSheet(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Spacer(Modifier.height(14.dp))
 
-            val showOffline = !book.isLocal && onDownloadOffline != null
-            val showQuickSynth = !book.isLocal && onQuickSynthAudio != null
+            val isCloudSyncedBook = !book.isLocal || book.audioChaptersCount > 0
+            val showOffline = isCloudSyncedBook && onDownloadOffline != null
+            val showQuickSynth = isCloudSyncedBook && onQuickSynthAudio != null
             if (showOffline || showQuickSynth) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

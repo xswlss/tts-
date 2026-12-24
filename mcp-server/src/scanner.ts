@@ -87,7 +87,12 @@ export class LocalLibraryScanner {
           author: existing?.author || parsed.author,
           coverUrl: existing?.coverUrl ?? null,
           description: existing?.description || parsed.description,
-          sourceType: existing?.sourceType ?? "REMOTE_LOCAL",
+          sourceType:
+            existing?.sourceType &&
+            existing.sourceType !== "LOCAL_TXT" &&
+            existing.sourceType !== "LOCAL_EPUB"
+              ? existing.sourceType
+              : "REMOTE_LOCAL",
           sourceId: existing?.sourceId ?? "mcp_local",
           remoteBookUrl: existing?.remoteBookUrl ?? null,
           localFilePath: absPath,

@@ -450,6 +450,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun syncLibrarySilently() {
+        viewModelScope.launch {
+            syncSilently(notifyOnChanges = false)
+        }
+    }
+
     private fun refreshDownloadTasks() {
         viewModelScope.launch {
             repository.fetchDownloadTasks()

@@ -144,6 +144,12 @@ export class JsonStore {
     if (!book) return;
     if (cloudFilePath !== undefined) book.cloudFilePath = cloudFilePath;
     if (cloudChaptersJsonPath !== undefined) book.cloudChaptersJsonPath = cloudChaptersJsonPath;
+    if (
+      (book.cloudFilePath || book.cloudChaptersJsonPath) &&
+      (book.sourceType === "LOCAL_TXT" || book.sourceType === "LOCAL_EPUB")
+    ) {
+      book.sourceType = "REMOTE_LOCAL";
+    }
     book.updatedAt = Date.now();
     this.save();
   }
@@ -194,7 +200,15 @@ export class JsonStore {
         ((book.aiTags?.length ?? 0) > 0 ||
           (book.aiReviewSummary?.length ?? 0) > 0 ||
           (book.aiWarningNotes?.length ?? 0) > 0);
-      const serverOwnsContent = Boolean(existing.localFilePath || existing.cloudFilePath);
+      const mergedLocalFile = book.localFilePath ?? existing.localFilePath;
+      const mergedCloudFile = book.cloudFilePath ?? existing.cloudFilePath;
+      const mergedCloudChapters = book.cloudChaptersJsonPath ?? existing.cloudChaptersJsonPath;
+      const serverOwnsContent = Boolean(mergedLocalFile || mergedCloudFile || mergedCloudChapters);
+      const rawSourceType = serverOwnsContent ? existing.sourceType : book.sourceType;
+      const normalizedSourceType =
+        serverOwnsContent && (rawSourceType === "LOCAL_TXT" || rawSourceType === "LOCAL_EPUB")
+          ? "REMOTE_LOCAL"
+          : rawSourceType;
 
       const serverHasHostedCover = Boolean(
         existing.localCoverPath ||
@@ -217,11 +231,11 @@ export class JsonStore {
         localCoverPath: book.localCoverPath ?? existing.localCoverPath,
         cloudCoverPath: book.cloudCoverPath ?? existing.cloudCoverPath,
         coverMimeType: book.coverMimeType ?? existing.coverMimeType,
-        localFilePath: book.localFilePath ?? existing.localFilePath,
+        localFilePath: mergedLocalFile,
         chaptersJsonPath: book.chaptersJsonPath ?? existing.chaptersJsonPath,
-        cloudFilePath: book.cloudFilePath ?? existing.cloudFilePath,
-        cloudChaptersJsonPath: book.cloudChaptersJsonPath ?? existing.cloudChaptersJsonPath,
-        sourceType: serverOwnsContent ? existing.sourceType : book.sourceType,
+        cloudFilePath: mergedCloudFile,
+        cloudChaptersJsonPath: mergedCloudChapters,
+        sourceType: normalizedSourceType,
         totalChapters: Math.max(book.totalChapters || 0, existing.totalChapters || 0),
         totalWordCount: Math.max(book.totalWordCount || 0, existing.totalWordCount || 0),
         currentChapterIndex: useIncomingProgress ? book.currentChapterIndex : existing.currentChapterIndex,

@@ -854,10 +854,13 @@ fun QuickAudioSynthBottomSheet(
     var initializedByRec by remember(book.id) { mutableStateOf(false) }
     var latestPlan by remember(book.id) { mutableStateOf<ChapterBatchPlan?>(null) }
 
-    LaunchedEffect(book.id) {
+    LaunchedEffect(book.id, prefs.isCloudApproved) {
         viewModel.refreshBookAudioStatus(book.id, refreshRemote = true)
         if (prefs.isCloudApproved) {
             viewModel.refreshAudioJobs(refreshFromDrive = false)
+            if (book.isLocal && !book.id.startsWith("builtin_")) {
+                viewModel.syncLibrarySilently()
+            }
         }
     }
 
@@ -945,7 +948,12 @@ fun QuickAudioSynthBottomSheet(
             Spacer(Modifier.height(18.dp))
 
             val targetIndices = latestPlan?.targetIndices.orEmpty()
-            val isRemoteBook = !book.isLocal
+            val isRemoteBook = !book.id.startsWith("builtin_") && (
+                !book.isLocal ||
+                    book.audioChaptersCount > 0 ||
+                    audioStatus?.cloudBackedOnServer == true ||
+                    audioStatus?.cloudAudioIndices?.isNotEmpty() == true
+                )
             val canSubmit = prefs.isCloudApproved && isRemoteBook && targetIndices.isNotEmpty() && !isCreatingJob
 
             if (!prefs.isCloudApproved) {
@@ -953,6 +961,13 @@ fun QuickAudioSynthBottomSheet(
                     text = "请先在「云端连接」绑定并审批服务端后，即可后台压制 CosyVoice2 精制语音喵~",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
+                )
+                Spacer(Modifier.height(8.dp))
+            } else if (!isRemoteBook && isLoadingAudioStatus) {
+                Text(
+                    text = "正在校验该书云端同步状态…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(8.dp))
             } else if (!isRemoteBook) {

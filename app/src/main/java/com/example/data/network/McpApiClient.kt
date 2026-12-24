@@ -1,6 +1,7 @@
 package com.example.data.network
 
 import com.example.data.local.BookEntity
+import com.example.data.local.BookSourceType
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.annotations.SerializedName
@@ -104,6 +105,7 @@ data class BookAudioItemDto(
 data class BookAudioListResponse(
     val ok: Boolean = false,
     val bookId: String = "",
+    val cloudBacked: Boolean = false,
     val audioChaptersCount: Int = 0,
     @SerializedName(value = "chapters", alternate = ["audios"])
     val audios: List<BookAudioItemDto> = emptyList()
@@ -249,8 +251,20 @@ data class SyncBookDto(
     val aiRating: Float,
     val aiUpdatedAt: Long,
     val category: String,
-    val audioChaptersCount: Int = 0
-)
+    val audioChaptersCount: Int = 0,
+    val localFilePath: String? = null,
+    val cloudFilePath: String? = null,
+    val cloudChaptersJsonPath: String? = null,
+    val cloudBacked: Boolean = false
+) {
+    val hasServerContent: Boolean
+        get() = cloudBacked ||
+            !cloudFilePath.isNullOrBlank() ||
+            !cloudChaptersJsonPath.isNullOrBlank() ||
+            !localFilePath.isNullOrBlank() ||
+            audioChaptersCount > 0 ||
+            (sourceType != BookSourceType.LOCAL_TXT.name && sourceType != BookSourceType.LOCAL_EPUB.name)
+}
 
 data class SyncPayload(
     val books: List<SyncBookDto>,

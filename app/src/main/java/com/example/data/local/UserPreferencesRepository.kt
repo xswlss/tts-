@@ -34,6 +34,12 @@ data class AppPreferences(
     val readerFirstLineIndent: Boolean = true,
     val readerThemeMode: ReaderThemeMode = ReaderThemeMode.WARM_CREAM,
     val readerPageTurnMode: PageTurnMode = PageTurnMode.VERTICAL_SCROLL,
+    val readerBrightness: Float = -1f,
+    val readerEyeCareMode: Boolean = false,
+    val readerFontStyle: ReaderFontStyle = ReaderFontStyle.SYSTEM,
+    val readerBgTexture: ReaderBackgroundTexture = ReaderBackgroundTexture.NONE,
+    val readerParagraphSpacingDp: Float = 12f,
+    val readerHorizontalPaddingDp: Float = 20f,
     val txtChapterRegex: String = DEFAULT_TXT_CHAPTER_REGEX,
     val preCacheChapterCount: Int = 5,
     // TTS settings (Default: Android System TTS)
@@ -99,6 +105,12 @@ class UserPreferencesRepository(private val context: Context) {
         val FIRST_LINE_INDENT = booleanPreferencesKey("reader_first_line_indent")
         val READER_THEME = stringPreferencesKey("reader_theme")
         val PAGE_TURN_MODE = stringPreferencesKey("reader_page_turn_mode")
+        val READER_BRIGHTNESS = floatPreferencesKey("reader_brightness")
+        val READER_EYE_CARE = booleanPreferencesKey("reader_eye_care")
+        val READER_FONT_STYLE = stringPreferencesKey("reader_font_style")
+        val READER_BG_TEXTURE = stringPreferencesKey("reader_bg_texture")
+        val READER_PARA_SPACING = floatPreferencesKey("reader_para_spacing_dp")
+        val READER_H_PADDING = floatPreferencesKey("reader_h_padding_dp")
         val TXT_REGEX = stringPreferencesKey("txt_chapter_regex")
         val PRE_CACHE_COUNT = intPreferencesKey("pre_cache_chapter_count")
 
@@ -148,6 +160,16 @@ class UserPreferencesRepository(private val context: Context) {
             readerPageTurnMode = prefs[Keys.PAGE_TURN_MODE]?.let {
                 runCatching { PageTurnMode.valueOf(it) }.getOrNull()
             } ?: PageTurnMode.VERTICAL_SCROLL,
+            readerBrightness = prefs[Keys.READER_BRIGHTNESS] ?: -1f,
+            readerEyeCareMode = prefs[Keys.READER_EYE_CARE] ?: false,
+            readerFontStyle = prefs[Keys.READER_FONT_STYLE]?.let {
+                runCatching { ReaderFontStyle.valueOf(it) }.getOrNull()
+            } ?: ReaderFontStyle.SYSTEM,
+            readerBgTexture = prefs[Keys.READER_BG_TEXTURE]?.let {
+                runCatching { ReaderBackgroundTexture.valueOf(it) }.getOrNull()
+            } ?: ReaderBackgroundTexture.NONE,
+            readerParagraphSpacingDp = (prefs[Keys.READER_PARA_SPACING] ?: 12f).coerceIn(4f, 24f),
+            readerHorizontalPaddingDp = (prefs[Keys.READER_H_PADDING] ?: 20f).coerceIn(12f, 32f),
             txtChapterRegex = prefs[Keys.TXT_REGEX] ?: AppPreferences.DEFAULT_TXT_CHAPTER_REGEX,
             preCacheChapterCount = (prefs[Keys.PRE_CACHE_COUNT] ?: 5).coerceIn(1, 20),
             ttsEngineType = prefs[Keys.TTS_ENGINE]?.let {
@@ -318,7 +340,13 @@ class UserPreferencesRepository(private val context: Context) {
         lineHeightMultiplier: Float? = null,
         firstLineIndent: Boolean? = null,
         themeMode: ReaderThemeMode? = null,
-        pageTurnMode: PageTurnMode? = null
+        pageTurnMode: PageTurnMode? = null,
+        brightness: Float? = null,
+        eyeCareMode: Boolean? = null,
+        fontStyle: ReaderFontStyle? = null,
+        bgTexture: ReaderBackgroundTexture? = null,
+        paragraphSpacingDp: Float? = null,
+        horizontalPaddingDp: Float? = null
     ) {
         context.appDataStore.edit { prefs ->
             fontSizeSp?.let { prefs[Keys.FONT_SIZE] = it.coerceIn(14f, 30f) }
@@ -326,6 +354,12 @@ class UserPreferencesRepository(private val context: Context) {
             firstLineIndent?.let { prefs[Keys.FIRST_LINE_INDENT] = it }
             themeMode?.let { prefs[Keys.READER_THEME] = it.name }
             pageTurnMode?.let { prefs[Keys.PAGE_TURN_MODE] = it.name }
+            brightness?.let { prefs[Keys.READER_BRIGHTNESS] = if (it < 0f) -1f else it.coerceIn(0.05f, 1.0f) }
+            eyeCareMode?.let { prefs[Keys.READER_EYE_CARE] = it }
+            fontStyle?.let { prefs[Keys.READER_FONT_STYLE] = it.name }
+            bgTexture?.let { prefs[Keys.READER_BG_TEXTURE] = it.name }
+            paragraphSpacingDp?.let { prefs[Keys.READER_PARA_SPACING] = it.coerceIn(4f, 24f) }
+            horizontalPaddingDp?.let { prefs[Keys.READER_H_PADDING] = it.coerceIn(12f, 32f) }
         }
     }
 

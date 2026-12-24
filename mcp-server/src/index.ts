@@ -400,7 +400,18 @@ app.post("/api/sync", deviceAuthMiddleware, async (req: Request, res: Response) 
     }
   }
 
-  const mergedBooks = store.getAllBooks();
+  const mergedBooks = store.getAllBooks().map((b) => {
+    const cloudBacked = Boolean(b.cloudFilePath || b.cloudChaptersJsonPath || b.localFilePath);
+    const normalizedSourceType =
+      cloudBacked && (b.sourceType === "LOCAL_TXT" || b.sourceType === "LOCAL_EPUB")
+        ? "REMOTE_LOCAL"
+        : b.sourceType;
+    return {
+      ...b,
+      sourceType: normalizedSourceType,
+      cloudBacked,
+    };
+  });
   const pendingTasks = store.getPendingDownloadTasks();
   const deletedBookIds = Object.keys(store.getDeletedBookIds());
 
@@ -524,7 +535,8 @@ app.get("/api/books/:id/audio", deviceAuthMiddleware, (req: Request, res: Respon
     fileSizeBytes: a.fileSizeBytes ?? 0,
     updatedAt: a.updatedAt,
   }));
-  res.json({ ok: true, bookId, audioChaptersCount: list.length, chapters: list });
+  const cloudBacked = Boolean(book.cloudFilePath || book.cloudChaptersJsonPath || book.localFilePath);
+  res.json({ ok: true, bookId, cloudBacked, audioChaptersCount: list.length, chapters: list });
 });
 
 app.get("/api/books/:id/chapter/:index/audio/meta", deviceAuthMiddleware, (req: Request, res: Response) => {

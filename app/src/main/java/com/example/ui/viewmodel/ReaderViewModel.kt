@@ -10,6 +10,8 @@ import com.example.data.local.BookEntity
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.ChapterEntity
 import com.example.data.local.PageTurnMode
+import com.example.data.local.ReaderBackgroundTexture
+import com.example.data.local.ReaderFontStyle
 import com.example.data.local.ReaderThemeMode
 import com.example.data.parser.TextSegmenter
 import com.example.data.repository.BookKeywordSearchResult
@@ -70,6 +72,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var observeBookmarksJob: Job? = null
     private var readingTimerJob: Job? = null
     private var keywordSearchJob: Job? = null
+    private var loadChapterJob: Job? = null
 
     private var activeSessionId: Long = 0L
     private var activeSessionChapterIdx: Int = -1
@@ -146,7 +149,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         preferPageIndex: Boolean = false
     ) {
         val bookId = activeBookId ?: return
-        viewModelScope.launch {
+        loadChapterJob?.cancel()
+        loadChapterJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             val result = repository.loadChapterContent(bookId, chapterIndex)
             result.onSuccess { chapter ->
@@ -393,7 +397,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         lineHeightMultiplier: Float? = null,
         firstLineIndent: Boolean? = null,
         themeMode: ReaderThemeMode? = null,
-        pageTurnMode: PageTurnMode? = null
+        pageTurnMode: PageTurnMode? = null,
+        brightness: Float? = null,
+        eyeCareMode: Boolean? = null,
+        fontStyle: ReaderFontStyle? = null,
+        bgTexture: ReaderBackgroundTexture? = null,
+        paragraphSpacingDp: Float? = null,
+        horizontalPaddingDp: Float? = null
     ) {
         viewModelScope.launch {
             repository.preferences.updateReaderSettings(
@@ -401,7 +411,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                 lineHeightMultiplier = lineHeightMultiplier,
                 firstLineIndent = firstLineIndent,
                 themeMode = themeMode,
-                pageTurnMode = pageTurnMode
+                pageTurnMode = pageTurnMode,
+                brightness = brightness,
+                eyeCareMode = eyeCareMode,
+                fontStyle = fontStyle,
+                bgTexture = bgTexture,
+                paragraphSpacingDp = paragraphSpacingDp,
+                horizontalPaddingDp = horizontalPaddingDp
             )
         }
     }

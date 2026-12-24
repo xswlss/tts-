@@ -617,7 +617,7 @@ fun BookshelfScreen(
                 viewModel.recordBookSwitch(latestBook.id)
                 onStartListening(latestBook.id)
             },
-            onQuickSynthAudio = if (!latestBook.isLocal && !latestBook.id.startsWith("builtin_") && onQuickSynthAudio != null) {
+            onQuickSynthAudio = if ((!latestBook.isLocal || latestBook.audioChaptersCount > 0) && !latestBook.id.startsWith("builtin_") && onQuickSynthAudio != null) {
                 {
                     detailBook = null
                     onQuickSynthAudio(latestBook.id, latestBook.currentChapterIndex)
@@ -625,7 +625,7 @@ fun BookshelfScreen(
             } else {
                 null
             },
-            onDownloadOffline = if (!latestBook.isLocal && prefs.isCloudApproved) {
+            onDownloadOffline = if ((!latestBook.isLocal || latestBook.audioChaptersCount > 0) && prefs.isCloudApproved) {
                 {
                     detailBook = null
                     viewModel.downloadBookOffline(latestBook.id)

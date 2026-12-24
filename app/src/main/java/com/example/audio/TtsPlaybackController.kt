@@ -596,12 +596,16 @@ class TtsPlaybackController(
                 isLocalOnlyBook = true
             )
         }
-        val book = repository.getBookById(s.bookId)
-        val isLocalOnly = book == null || book.isLocal || book.id.startsWith("builtin_")
+        val initialBook = repository.getBookById(s.bookId)
+        val isBuiltin = initialBook == null || initialBook.id.startsWith("builtin_")
         val snap = repository.loadBookAudioStatus(
             bookId = s.bookId,
-            refreshRemote = refreshRemote && prefs.isCloudApproved && !isLocalOnly
+            refreshRemote = refreshRemote && prefs.isCloudApproved && !isBuiltin
         )
+        val latestBook = repository.getBookById(s.bookId) ?: initialBook
+        val isLocalOnly = latestBook == null ||
+            latestBook.id.startsWith("builtin_") ||
+            (latestBook.isLocal && !snap.cloudBackedOnServer && snap.cloudAudioIndices.isEmpty() && latestBook.audioChaptersCount <= 0)
         val chapter = getCurrentBookChapters().firstOrNull { it.chapterIndex == s.chapterIndex }
         val voiceLabel = chapter?.audioVoiceLabel?.takeIf { it.isNotBlank() } ?: "喵音精制 · CosyVoice 2"
         val craftState = when {

@@ -20,16 +20,39 @@ enum class ReaderThemeMode(
     val secondaryTextHex: Long,
     val isDark: Boolean
 ) {
-    PURE_WHITE("纯白", 0xFFFFFFFF, 0xFF1F2329, 0xFF6B7280, false),
-    WARM_CREAM("暖米黄", 0xFFF7F1E3, 0xFF2E261E, 0xFF7B6D5D, false),
-    PARCHMENT("羊皮纸", 0xFFEFE4CE, 0xFF33291E, 0xFF7C6B57, false),
+    PURE_WHITE("纯白", 0xFFF7F7F7, 0xFF1F2329, 0xFF6B7280, false),
+    WARM_CREAM("暖米黄", 0xFFF5EFE4, 0xFF2E261E, 0xFF7B6D5D, false),
+    PARCHMENT("牛皮纸", 0xFFEAE0CC, 0xFF33291E, 0xFF7C6B57, false),
     EYE_GREEN("豆沙绿", 0xFFCCE8CF, 0xFF1E3322, 0xFF4F6B54, false),
-    AMOLED_BLACK("AMOLED 纯黑", 0xFF000000, 0xFFC9CDD4, 0xFF787F8A, true)
+    MIST_BLUE("静谧蓝", 0xFFD2DCE8, 0xFF1D2939, 0xFF536478, false),
+    DARK_SLATE("深夜灰", 0xFF222428, 0xFFC5C9D1, 0xFF7C838E, true),
+    AMOLED_BLACK("纯黑夜", 0xFF111214, 0xFFB8BDC5, 0xFF727882, true)
 }
 
 enum class PageTurnMode(val label: String) {
-    VERTICAL_SCROLL("上下滚动"),
-    HORIZONTAL_SLIDE("左右平移")
+    SIMULATION("仿真"),
+    COVER("覆盖"),
+    HORIZONTAL_SLIDE("平移"),
+    VERTICAL_SCROLL("上下"),
+    NONE("无动画");
+
+    val isHorizontalPaged: Boolean
+        get() = this != VERTICAL_SCROLL
+}
+
+enum class ReaderFontStyle(val label: String) {
+    SYSTEM("系统字体"),
+    SERIF("书阁宋体"),
+    SANS("清雅黑体"),
+    MONOSPACE("等宽手稿")
+}
+
+enum class ReaderBackgroundTexture(val label: String) {
+    NONE("纯色"),
+    BAMBOO("竹影"),
+    INK_MOUNTAIN("远山"),
+    SILK_WAVE("云纹"),
+    STARLIGHT("星夜")
 }
 
 enum class TtsEngineType(val displayName: String, val subtitle: String) {
