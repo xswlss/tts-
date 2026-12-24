@@ -3,6 +3,7 @@ package com.example.audio
 import com.example.data.local.EdgeTtsStylePreset
 import com.example.data.local.ResolvedEdgeProsody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EdgeTtsV2UnitTest {
@@ -43,5 +44,21 @@ class EdgeTtsV2UnitTest {
         assertEquals("+100%", clamped.rateAttr)
         assertEquals("+50Hz", clamped.pitchAttr)
         assertEquals("+60%", clamped.volumeAttr)
+    }
+
+    @Test
+    fun edgeChapterPlanner_packsProgressivelyAndLocatesExactSeconds() {
+        val paragraphs = List(25) { idx ->
+            "第${idx + 1}段深秋的夜风吹过青石板路，远处的灯笼在薄雾里微微摇晃，她停下脚步轻轻呼出一口气。"
+        }
+        val plan = EdgeChapterPlanner.buildPlan(paragraphs, prosodyRatePercent = 0)
+        assertTrue("25 paragraphs should pack into <= 6 chunks, got ${plan.size}", plan.size in 3..6)
+        assertTrue("Chunk 0 should stay compact for instant playback", plan[0].text.length <= 160)
+
+        val durations = longArrayOf(24_000L, 65_000L, 110_000L)
+        assertEquals(0 to 0L, EdgeChapterPlanner.locatePosition(durations, 0L))
+        assertEquals(1 to 8_000L, EdgeChapterPlanner.locatePosition(durations, 32_000L))
+        assertEquals(1 to 31_000L, EdgeChapterPlanner.locatePosition(durations, 55_000L))
+        assertEquals(2 to 11_000L, EdgeChapterPlanner.locatePosition(durations, 100_000L))
     }
 }

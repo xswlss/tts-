@@ -21,13 +21,18 @@ import com.example.data.local.TtsEngineType
 import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -35,11 +40,14 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class TtsEngineManager(private val context: Context) {
 
@@ -65,6 +73,9 @@ class TtsEngineManager(private val context: Context) {
     private val audioCacheDir: File by lazy {
         File(context.cacheDir, "tts_audio").apply { mkdirs() }
     }
+    private val edgeChapterCacheDir: File by lazy {
+        File(context.cacheDir, "edge_chapters").apply { mkdirs() }
+    }
 
     // Engine: Android Native System TTS
     private var systemTts: TextToSpeech? = null
@@ -78,10 +89,59 @@ class TtsEngineManager(private val context: Context) {
     private var currentPlaybackJob: Job? = null
     private var positionTickerJob: Job? = null
     private val prefetchJobs = ConcurrentHashMap<String, Job>()
+    private val inFlightAudioJobs = ConcurrentHashMap<String, Deferred<File>>()
+    private val edgeSessionIdGen = AtomicLong(0L)
+
+    private data class EdgeChunkMetaJson(
+        val durationMs: Long = 0L,
+        val cues: List<EdgeSentenceCue> = emptyList()
+    )
+
+    private class EdgeChapterSession(
+        val sessionId: Long,
+        val chapterDir: File,
+        val chapterTitle: String,
+        val paragraphs: List<String>,
+        val prefs: AppPreferences,
+        val plan: List<EdgeChapterChunkPlan>,
+        val durationsMs: LongArray,
+        val chunkFiles: Array<File?>,
+        val chunkCues: Array<List<EdgeSentenceCue>?>,
+        val onTimelineUpdated: (ChapterAudioTimeline) -> Unit,
+        val onBufferingChanged: (Boolean) -> Unit,
+        val onChapterDone: () -> Unit,
+        val onError: (String) -> Unit
+    ) {
+        val chunkDeferreds = ConcurrentHashMap<Int, Deferred<File>>()
+        val synthSemaphore = Semaphore(2)
+        val seekVersion = AtomicLong(0L)
+        @Volatile var queuedStartChunkIdx: Int = 0
+        @Volatile var queuedEndChunkIdx: Int = -1
+        @Volatile var awaitingNextChunk: Boolean = false
+        @Volatile var prefetchJob: Job? = null
+        @Volatile var activeSeekJob: Job? = null
+        @Volatile var cancelled: Boolean = false
+
+        fun cancelAll() {
+            cancelled = true
+            prefetchJob?.cancel()
+            prefetchJob = null
+            activeSeekJob?.cancel()
+            activeSeekJob = null
+            chunkDeferreds.values.forEach { it.cancel() }
+            chunkDeferreds.clear()
+        }
+    }
+
+    @Volatile
+    private var activeEdgeSession: EdgeChapterSession? = null
 
     @Volatile
     var isChapterAudioActive: Boolean = false
         private set
+
+    val isEdgeChapterActive: Boolean
+        get() = activeEdgeSession != null
 
     private var onParagraphDoneCallback: (() -> Unit)? = null
     private var onPlaybackErrorCallback: ((String) -> Unit)? = null
@@ -119,6 +179,15 @@ class TtsEngineManager(private val context: Context) {
                     .build().apply {
                         addListener(object : Player.Listener {
                             override fun onPlaybackStateChanged(playbackState: Int) {
+                                val edgeSession = activeEdgeSession
+                                if (edgeSession != null) {
+                                    if (playbackState == Player.STATE_READY) {
+                                        edgeSession.onBufferingChanged(false)
+                                    } else if (playbackState == Player.STATE_ENDED) {
+                                        handleEdgeSessionPlaybackEnded(edgeSession)
+                                    }
+                                    return
+                                }
                                 if (playbackState == Player.STATE_READY && isChapterAudioActive) {
                                     val dur = duration
                                     if (dur != C.TIME_UNSET && dur > 0L && !chapterDurationNotified) {
@@ -133,7 +202,13 @@ class TtsEngineManager(private val context: Context) {
 
                             override fun onPlayerError(error: PlaybackException) {
                                 stopPositionTicker()
-                                onPlaybackErrorCallback?.invoke("音频解码播放异常：${error.localizedMessage ?: "未知错误"}")
+                                val edgeSession = activeEdgeSession
+                                if (edgeSession != null) {
+                                    edgeSession.onBufferingChanged(false)
+                                    edgeSession.onError("音频解码播放异常：${error.localizedMessage ?: "未知错误"}")
+                                } else {
+                                    onPlaybackErrorCallback?.invoke("音频解码播放异常：${error.localizedMessage ?: "未知错误"}")
+                                }
                             }
                         })
                     }
@@ -237,6 +312,11 @@ class TtsEngineManager(private val context: Context) {
     }
 
     fun seekChapterAudio(positionMs: Long) {
+        val edgeSession = activeEdgeSession
+        if (edgeSession != null) {
+            seekEdgeChapterPosition(edgeSession, positionMs)
+            return
+        }
         mainHandler.post {
             val player = exoPlayer ?: return@post
             if (!isChapterAudioActive) return@post
@@ -264,19 +344,399 @@ class TtsEngineManager(private val context: Context) {
         }
     }
 
+    // ==================== Tier 1.5: Gapless Edge-TTS Whole-Chapter Streaming ====================
+    fun startEdgeChapterSession(
+        bookId: String,
+        chapterIndex: Int,
+        chapterTitle: String,
+        paragraphs: List<String>,
+        prefs: AppPreferences,
+        initialPositionMs: Long,
+        onTimelineUpdated: (ChapterAudioTimeline) -> Unit,
+        onPositionTick: (Long, Long) -> Unit,
+        onBufferingChanged: (Boolean) -> Unit,
+        onChapterDone: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        stopCurrent()
+        val prosody = resolveProsody(prefs)
+        val plan = EdgeChapterPlanner.buildPlan(paragraphs, prosody.ratePercent)
+        if (plan.isEmpty()) {
+            mainHandler.post { onChapterDone() }
+            return
+        }
+
+        val sessionId = edgeSessionIdGen.incrementAndGet()
+        val chapterKey = edgeChapterCacheKey(bookId, chapterIndex, paragraphs, prefs, prosody)
+        val chapterDir = File(edgeChapterCacheDir, chapterKey).apply { mkdirs() }
+        val durations = LongArray(plan.size) { plan[it].estimatedDurationMs }
+        val chunkFiles = arrayOfNulls<File>(plan.size)
+        val chunkCues = arrayOfNulls<List<EdgeSentenceCue>>(plan.size)
+
+        // Pre-populate any already-cached chunks on disk for instant 0ms resume
+        for (chunk in plan) {
+            val mp3 = File(chapterDir, "chunk_${chunk.chunkIndex}.mp3")
+            val meta = File(chapterDir, "chunk_${chunk.chunkIndex}.meta.json")
+            if (mp3.exists() && mp3.length() > 128L) {
+                chunkFiles[chunk.chunkIndex] = mp3
+                val parsed = runCatching {
+                    if (meta.exists()) gson.fromJson(meta.readText(Charsets.UTF_8), EdgeChunkMetaJson::class.java)
+                    else null
+                }.getOrNull()
+                if (parsed != null && parsed.durationMs > 100L) {
+                    durations[chunk.chunkIndex] = parsed.durationMs
+                    if (parsed.cues.isNotEmpty()) chunkCues[chunk.chunkIndex] = parsed.cues
+                } else {
+                    durations[chunk.chunkIndex] = maxOf((mp3.length() * 8L) / 48L, 100L)
+                }
+            }
+        }
+
+        val session = EdgeChapterSession(
+            sessionId = sessionId,
+            chapterDir = chapterDir,
+            chapterTitle = chapterTitle,
+            paragraphs = paragraphs,
+            prefs = prefs,
+            plan = plan,
+            durationsMs = durations,
+            chunkFiles = chunkFiles,
+            chunkCues = chunkCues,
+            onTimelineUpdated = onTimelineUpdated,
+            onBufferingChanged = onBufferingChanged,
+            onChapterDone = onChapterDone,
+            onError = onError
+        )
+        activeEdgeSession = session
+        isChapterAudioActive = true
+        onChapterPositionTickCallback = onPositionTick
+        onParagraphDoneCallback = onChapterDone
+        onPlaybackErrorCallback = onError
+
+        publishEdgeTimeline(session)
+        val totalEst = EdgeChapterPlanner.totalDurationMs(session.durationsMs)
+        val safeInitMs = if (totalEst > 3_000L && initialPositionMs >= totalEst - 1_500L) 0L else initialPositionMs.coerceAtLeast(0L)
+        seekEdgeChapterPosition(session, safeInitMs)
+    }
+
+    private fun publishEdgeTimeline(session: EdgeChapterSession) {
+        if (session.cancelled || activeEdgeSession?.sessionId != session.sessionId) return
+        val cues = EdgeChapterPlanner.buildChapterCues(
+            plan = session.plan,
+            paragraphs = session.paragraphs,
+            durationsMs = session.durationsMs,
+            chunkCues = session.chunkCues
+        )
+        val totalDur = EdgeChapterPlanner.totalDurationMs(session.durationsMs)
+        val aligned = ChapterTimelineAligner.buildTimeline(
+            chapterTitle = session.chapterTitle,
+            paragraphs = session.paragraphs,
+            cues = cues,
+            durationMs = totalDur
+        )
+        mainHandler.post {
+            if (!session.cancelled && activeEdgeSession?.sessionId == session.sessionId) {
+                session.onTimelineUpdated(aligned)
+            }
+        }
+    }
+
+    private fun seekEdgeChapterPosition(session: EdgeChapterSession, targetGlobalMs: Long) {
+        if (session.cancelled || activeEdgeSession?.sessionId != session.sessionId) return
+        val totalDur = EdgeChapterPlanner.totalDurationMs(session.durationsMs)
+        val clampedGlobal = targetGlobalMs.coerceIn(0L, (totalDur - 200L).coerceAtLeast(0L))
+        val (targetChunkIdx, offsetInChunkMs) = EdgeChapterPlanner.locatePosition(session.durationsMs, clampedGlobal)
+
+        // Fast-path: target chunk is ALREADY mounted in the live ExoPlayer playlist -> 0ms instant seek!
+        val canFastSeek = session.queuedEndChunkIdx >= session.queuedStartChunkIdx &&
+            targetChunkIdx in session.queuedStartChunkIdx..session.queuedEndChunkIdx &&
+            !session.awaitingNextChunk
+        if (canFastSeek) {
+            val windowIdx = targetChunkIdx - session.queuedStartChunkIdx
+            mainHandler.post {
+                if (session.cancelled || activeEdgeSession?.sessionId != session.sessionId) return@post
+                val player = exoPlayer ?: return@post
+                if (windowIdx in 0 until player.mediaItemCount) {
+                    val safeOffset = offsetInChunkMs.coerceIn(
+                        0L,
+                        (session.durationsMs[targetChunkIdx] - 150L).coerceAtLeast(0L)
+                    )
+                    player.seekTo(windowIdx, safeOffset)
+                    if (!player.isPlaying) {
+                        player.playbackParameters = PlaybackParameters(session.prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+                        player.play()
+                    }
+                    onChapterPositionTickCallback?.invoke(clampedGlobal, totalDur)
+                    startPositionTicker()
+                }
+            }
+            return
+        }
+
+        // Otherwise prioritize fetching targetChunkIdx, mount it + contiguous cached tail, and stream forward
+        val mySeekVer = session.seekVersion.incrementAndGet()
+        session.activeSeekJob?.cancel()
+        session.prefetchJob?.cancel()
+
+        val alreadyCached = session.chunkFiles[targetChunkIdx]?.let { it.exists() && it.length() > 128L } == true
+        if (!alreadyCached) {
+            mainHandler.post {
+                if (!session.cancelled && activeEdgeSession?.sessionId == session.sessionId) {
+                    session.onBufferingChanged(true)
+                }
+            }
+        }
+
+        session.activeSeekJob = scope.launch {
+            try {
+                val firstFile = ensureEdgeChunkReady(session, targetChunkIdx)
+                if (session.cancelled || activeEdgeSession?.sessionId != session.sessionId || session.seekVersion.get() != mySeekVer) {
+                    return@launch
+                }
+                val realDur = session.durationsMs[targetChunkIdx].coerceAtLeast(200L)
+                val clampedOffset = offsetInChunkMs.coerceIn(0L, (realDur - 150L).coerceAtLeast(0L))
+
+                // Collect targetChunkIdx plus any contiguous chunks already cached on disk
+                val initialFiles = ArrayList<File>()
+                initialFiles.add(firstFile)
+                var endIdx = targetChunkIdx
+                while (endIdx + 1 < session.plan.size) {
+                    val nextF = session.chunkFiles[endIdx + 1]
+                    if (nextF != null && nextF.exists() && nextF.length() > 128L) {
+                        initialFiles.add(nextF)
+                        endIdx++
+                    } else {
+                        break
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (session.cancelled || activeEdgeSession?.sessionId != session.sessionId || session.seekVersion.get() != mySeekVer) {
+                        return@withContext
+                    }
+                    val player = exoPlayer
+                    if (player == null) {
+                        session.onBufferingChanged(false)
+                        session.onError("音频播放器未就绪")
+                        return@withContext
+                    }
+                    session.queuedStartChunkIdx = targetChunkIdx
+                    session.queuedEndChunkIdx = endIdx
+                    session.awaitingNextChunk = false
+
+                    player.stop()
+                    player.clearMediaItems()
+                    player.setMediaItems(
+                        initialFiles.map { MediaItem.fromUri(Uri.fromFile(it)) },
+                        0,
+                        clampedOffset
+                    )
+                    player.playbackParameters = PlaybackParameters(session.prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+                    player.prepare()
+                    player.play()
+                    session.onBufferingChanged(false)
+                    val newGlobalPos = EdgeChapterPlanner.chunkStartMs(session.durationsMs, targetChunkIdx) + clampedOffset
+                    onChapterPositionTickCallback?.invoke(
+                        newGlobalPos,
+                        EdgeChapterPlanner.totalDurationMs(session.durationsMs)
+                    )
+                    startPositionTicker()
+                }
+
+                // Kick off 2-way pipelined prefetch for all subsequent chunks so transitions are 100% gapless
+                launchEdgeForwardPrefetch(session, fromChunkIdx = targetChunkIdx + 1, seekVer = mySeekVer)
+            } catch (_: CancellationException) {
+                // superseded by newer seek or stop
+            } catch (err: Throwable) {
+                if (!session.cancelled && activeEdgeSession?.sessionId == session.sessionId && session.seekVersion.get() == mySeekVer) {
+                    withContext(Dispatchers.Main) {
+                        session.onBufferingChanged(false)
+                        session.onError(err.message ?: "微软 Edge 语音连接失败")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchEdgeForwardPrefetch(session: EdgeChapterSession, fromChunkIdx: Int, seekVer: Long) {
+        if (fromChunkIdx >= session.plan.size) return
+        session.prefetchJob?.cancel()
+        session.prefetchJob = scope.launch {
+            val jobs = ArrayList<Job>()
+            for (idx in fromChunkIdx until session.plan.size) {
+                if (session.cancelled || activeEdgeSession?.sessionId != session.sessionId || session.seekVersion.get() != seekVer) {
+                    break
+                }
+                if (session.chunkFiles[idx]?.let { it.exists() && it.length() > 128L } == true) {
+                    mainHandler.post { flushEdgeQueuedTailOnMain(session) }
+                    continue
+                }
+                val j = launch {
+                    runCatching {
+                        ensureEdgeChunkReady(session, idx)
+                        mainHandler.post { flushEdgeQueuedTailOnMain(session) }
+                    }
+                }
+                jobs.add(j)
+                // Always keep next immediate chunk prioritized first before fanning out
+                if (idx == fromChunkIdx) {
+                    j.join()
+                }
+            }
+            jobs.forEach { it.join() }
+            trimEdgeChapterCacheIfNeeded(keepDir = session.chapterDir)
+        }
+    }
+
+    private suspend fun ensureEdgeChunkReady(session: EdgeChapterSession, chunkIdx: Int): File {
+        val existing = session.chunkFiles[chunkIdx]
+        if (existing != null && existing.exists() && existing.length() > 128L) {
+            existing.setLastModified(System.currentTimeMillis())
+            return existing
+        }
+        val deferred = session.chunkDeferreds.computeIfAbsent(chunkIdx) {
+            scope.async {
+                session.synthSemaphore.withPermit {
+                    val planChunk = session.plan[chunkIdx]
+                    val mp3File = File(session.chapterDir, "chunk_$chunkIdx.mp3")
+                    val metaFile = File(session.chapterDir, "chunk_$chunkIdx.meta.json")
+                    if (mp3File.exists() && mp3File.length() > 128L) {
+                        session.chunkFiles[chunkIdx] = mp3File
+                        return@withPermit mp3File
+                    }
+                    val timed = requestEdgeTtsTimed(planChunk.text, session.prefs)
+                    require(timed.audioBytes.size > 128) { "微软 Edge 语音返回音频为空" }
+
+                    val tmpMp3 = File(session.chapterDir, "chunk_$chunkIdx.mp3.tmp")
+                    tmpMp3.writeBytes(timed.audioBytes)
+                    if (mp3File.exists()) mp3File.delete()
+                    if (!tmpMp3.renameTo(mp3File)) {
+                        tmpMp3.copyTo(mp3File, overwrite = true)
+                        tmpMp3.delete()
+                    }
+                    runCatching {
+                        val metaJson = gson.toJson(EdgeChunkMetaJson(timed.durationMs, timed.cues))
+                        metaFile.writeText(metaJson, Charsets.UTF_8)
+                    }
+                    session.chapterDir.setLastModified(System.currentTimeMillis())
+                    session.chunkFiles[chunkIdx] = mp3File
+                    session.durationsMs[chunkIdx] = timed.durationMs
+                    if (timed.cues.isNotEmpty()) {
+                        session.chunkCues[chunkIdx] = timed.cues
+                    }
+                    publishEdgeTimeline(session)
+                    mp3File
+                }
+            }
+        }
+        return try {
+            deferred.await()
+        } catch (t: Throwable) {
+            session.chunkDeferreds.remove(chunkIdx, deferred)
+            throw t
+        }
+    }
+
+    private fun flushEdgeQueuedTailOnMain(session: EdgeChapterSession) {
+        if (session.cancelled || activeEdgeSession?.sessionId != session.sessionId) return
+        val player = exoPlayer ?: return
+        if (session.queuedEndChunkIdx < session.queuedStartChunkIdx) return
+
+        var addedCount = 0
+        var nextIdx = session.queuedEndChunkIdx + 1
+        while (nextIdx < session.plan.size) {
+            val f = session.chunkFiles[nextIdx] ?: break
+            if (!f.exists() || f.length() <= 128L) break
+            player.addMediaItem(MediaItem.fromUri(Uri.fromFile(f)))
+            session.queuedEndChunkIdx = nextIdx
+            addedCount++
+            nextIdx++
+        }
+
+        if (addedCount > 0 && session.awaitingNextChunk) {
+            session.awaitingNextChunk = false
+            val resumeWindow = (player.mediaItemCount - addedCount).coerceAtLeast(0)
+            player.seekTo(resumeWindow, 0L)
+            player.playbackParameters = PlaybackParameters(session.prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+            player.prepare()
+            player.play()
+            session.onBufferingChanged(false)
+            startPositionTicker()
+        }
+    }
+
+    private fun handleEdgeSessionPlaybackEnded(session: EdgeChapterSession) {
+        if (session.cancelled || activeEdgeSession?.sessionId != session.sessionId) return
+        // First try flushing any ready chunks that arrived right before boundary
+        flushEdgeQueuedTailOnMain(session)
+        if (!session.awaitingNextChunk && session.queuedEndChunkIdx < session.plan.lastIndex) {
+            val nextChunkIdx = session.queuedEndChunkIdx + 1
+            val readyFile = session.chunkFiles[nextChunkIdx]
+            if (readyFile != null && readyFile.exists() && readyFile.length() > 128L) {
+                session.awaitingNextChunk = true
+                flushEdgeQueuedTailOnMain(session)
+                return
+            }
+            // Still synthesizing next chunk -> wait briefly without prematurely ending chapter
+            session.awaitingNextChunk = true
+            stopPositionTicker()
+            session.onBufferingChanged(true)
+            val mySeekVer = session.seekVersion.get()
+            scope.launch {
+                try {
+                    ensureEdgeChunkReady(session, nextChunkIdx)
+                    if (!session.cancelled && activeEdgeSession?.sessionId == session.sessionId && session.seekVersion.get() == mySeekVer) {
+                        mainHandler.post { flushEdgeQueuedTailOnMain(session) }
+                    }
+                } catch (_: CancellationException) {
+                    // ignore
+                } catch (err: Throwable) {
+                    if (!session.cancelled && activeEdgeSession?.sessionId == session.sessionId) {
+                        mainHandler.post {
+                            session.awaitingNextChunk = false
+                            session.onBufferingChanged(false)
+                            session.onError(err.message ?: "后续分段语音获取失败")
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if (session.queuedEndChunkIdx >= session.plan.lastIndex) {
+            stopPositionTicker()
+            session.onChapterDone()
+        }
+    }
+
     private fun startPositionTicker() {
         stopPositionTicker()
         positionTickerJob = mainScope.launch {
             while (isActive && isChapterAudioActive) {
                 val player = exoPlayer
                 if (player != null) {
-                    val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-                    val pos = player.currentPosition.coerceAtLeast(0L)
-                    if (dur > 0L && !chapterDurationNotified) {
-                        chapterDurationNotified = true
-                        onChapterDurationReadyCallback?.invoke(dur)
+                    val edgeSession = activeEdgeSession
+                    if (edgeSession != null) {
+                        if (!edgeSession.awaitingNextChunk && edgeSession.queuedEndChunkIdx >= edgeSession.queuedStartChunkIdx) {
+                            val winIdx = player.currentMediaItemIndex.coerceAtLeast(0)
+                            val chunkIdx = (edgeSession.queuedStartChunkIdx + winIdx)
+                                .coerceIn(0, edgeSession.plan.lastIndex)
+                            val localPos = player.currentPosition.coerceAtLeast(0L)
+                            val globalPos = EdgeChapterPlanner.chunkStartMs(edgeSession.durationsMs, chunkIdx) + localPos
+                            val totalDur = EdgeChapterPlanner.totalDurationMs(edgeSession.durationsMs)
+                            onChapterPositionTickCallback?.invoke(
+                                globalPos.coerceIn(0L, totalDur.coerceAtLeast(globalPos)),
+                                totalDur
+                            )
+                        }
+                    } else {
+                        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                        val pos = player.currentPosition.coerceAtLeast(0L)
+                        if (dur > 0L && !chapterDurationNotified) {
+                            chapterDurationNotified = true
+                            onChapterDurationReadyCallback?.invoke(dur)
+                        }
+                        onChapterPositionTickCallback?.invoke(pos, dur)
                     }
-                    onChapterPositionTickCallback?.invoke(pos, dur)
                 }
                 delay(80L)
             }
@@ -361,7 +821,7 @@ class TtsEngineManager(private val context: Context) {
                 val key = cacheKey(prefs, trimmed)
                 if (!File(audioCacheDir, "$key.audio").exists() && !prefetchJobs.containsKey(key)) {
                     prefetchJobs[key] = scope.launch {
-                        runCatching { fetchOrGetCachedAudioFile(trimmed, prefs) }
+                        runCatching { fetchOrGetCachedAudioFileAsync(trimmed, prefs) }
                         prefetchJobs.remove(key)
                     }
                 }
@@ -386,7 +846,7 @@ class TtsEngineManager(private val context: Context) {
             if (!hasCurrentCache) {
                 withContext(Dispatchers.Main) { onBufferingChanged(true) }
             }
-            val result = runCatching { fetchOrGetCachedAudioFile(text, prefs) }
+            val result = runCatching { fetchOrGetCachedAudioFileAsync(text, prefs) }
             if (result.isSuccess && !hasCurrentCache) {
                 scheduleLookaheadPrefetch(lookaheadParagraphs, prefs)
             }
@@ -468,6 +928,25 @@ class TtsEngineManager(private val context: Context) {
                 }
             }
             latency
+        }
+    }
+
+    private suspend fun fetchOrGetCachedAudioFileAsync(text: String, prefs: AppPreferences): File {
+        val key = cacheKey(prefs, text)
+        val outFile = File(audioCacheDir, "$key.audio")
+        if (outFile.exists() && outFile.length() > 128) {
+            outFile.setLastModified(System.currentTimeMillis())
+            return outFile
+        }
+        val deferred = inFlightAudioJobs.computeIfAbsent(key) {
+            scope.async {
+                fetchOrGetCachedAudioFile(text, prefs)
+            }
+        }
+        return try {
+            deferred.await()
+        } finally {
+            inFlightAudioJobs.remove(key, deferred)
         }
     }
 
@@ -582,20 +1061,87 @@ class TtsEngineManager(private val context: Context) {
         }
     }
 
-    private fun requestEdgeTtsProxy(text: String, prefs: AppPreferences): ByteArray {
+    private fun parseTimedEdgeFrame(raw: ByteArray, headerDurationMs: Long?): EdgeTimedSynthesisResult {
+        if (raw.size > 8 &&
+            raw[0] == 'E'.code.toByte() &&
+            raw[1] == 'T'.code.toByte() &&
+            raw[2] == 'T'.code.toByte() &&
+            raw[3] == 'S'.code.toByte()
+        ) {
+            val metaLen = ByteBuffer.wrap(raw, 4, 4).order(ByteOrder.BIG_ENDIAN).int
+            if (metaLen in 2..(raw.size - 9)) {
+                val metaStr = String(raw, 8, metaLen, Charsets.UTF_8)
+                val audioBytes = raw.copyOfRange(8 + metaLen, raw.size)
+                val parsed = runCatching { gson.fromJson(metaStr, EdgeChunkMetaJson::class.java) }.getOrNull()
+                val cues = parsed?.cues ?: emptyList()
+                val dur = parsed?.durationMs?.takeIf { it > 100L }
+                    ?: headerDurationMs?.takeIf { it > 100L }
+                    ?: maxOf((audioBytes.size.toLong() * 8L) / 48L, cues.lastOrNull()?.endMs ?: 0L, 100L)
+                return EdgeTimedSynthesisResult(audioBytes, dur, cues)
+            }
+        }
+        val dur = headerDurationMs?.takeIf { it > 100L } ?: maxOf((raw.size.toLong() * 8L) / 48L, 100L)
+        return EdgeTimedSynthesisResult(raw, dur, emptyList())
+    }
+
+    private fun requestEdgeTtsTimedViaVps(
+        text: String,
+        voice: String,
+        prosody: ResolvedEdgeProsody,
+        prefs: AppPreferences
+    ): EdgeTimedSynthesisResult {
+        val baseUrl = prefs.mcpServerUrl.trim().trimEnd('/')
+        require(prefs.isCloudApproved && baseUrl.isNotEmpty()) {
+            "当前设备未绑定已审批服务器，无法启用云端中转"
+        }
+        val payload = gson.toJson(
+            mapOf(
+                "text" to text,
+                "voice" to voice,
+                "rate" to prosody.rateAttr,
+                "pitch" to prosody.pitchAttr,
+                "volume" to prosody.volumeAttr
+            )
+        )
+        val req = Request.Builder()
+            .url("$baseUrl/api/tts/edge-timed")
+            .header("Accept", "application/octet-stream")
+            .header("X-Device-Id", prefs.deviceId.trim())
+            .header("Authorization", "Bearer ${prefs.deviceToken.trim()}")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 404) {
+                // Backward compatibility with older VPS server lacking /api/tts/edge-timed
+                val legacyBytes = requestEdgeTtsViaVps(text, voice, prosody, prefs)
+                return parseTimedEdgeFrame(legacyBytes, null)
+            }
+            if (!resp.isSuccessful) {
+                val errBody = runCatching { resp.body?.string()?.take(180) }.getOrNull().orEmpty()
+                error("服务器 Edge-TTS 中转失败 (HTTP ${resp.code})${if (errBody.isNotBlank()) ": $errBody" else ""}")
+            }
+            val raw = resp.body?.bytes() ?: error("服务器 Edge-TTS 中转返回空音频")
+            val hdrDur = resp.header("X-Audio-Duration-Ms")?.toLongOrNull()
+            val parsed = parseTimedEdgeFrame(raw, hdrDur)
+            require(parsed.audioBytes.size > 128) { "服务器 Edge-TTS 中转返回音频数据过小" }
+            return parsed
+        }
+    }
+
+    private fun requestEdgeTtsTimed(text: String, prefs: AppPreferences): EdgeTimedSynthesisResult {
         val voice = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
         val prosody = resolveProsody(prefs)
         val canUseVps = prefs.isCloudApproved
 
         if (preferVpsEdgeRelay && canUseVps) {
-            val vpsResult = runCatching { requestEdgeTtsViaVps(text, voice, prosody, prefs) }
+            val vpsResult = runCatching { requestEdgeTtsTimedViaVps(text, voice, prosody, prefs) }
             if (vpsResult.isSuccess) {
                 lastEdgeRouteLabel = "服务器极速中转"
                 return vpsResult.getOrThrow()
             }
-            // VPS relay failed transiently; fall back to direct once
             val directResult = runCatching {
-                edgeTtsClient.synthesize(
+                edgeTtsClient.synthesizeTimed(
                     rawText = text,
                     voiceId = voice,
                     rate = prosody.rateAttr,
@@ -616,7 +1162,7 @@ class TtsEngineManager(private val context: Context) {
         }
 
         val directResult = runCatching {
-            edgeTtsClient.synthesize(
+            edgeTtsClient.synthesizeTimed(
                 rawText = text,
                 voiceId = voice,
                 rate = prosody.rateAttr,
@@ -630,7 +1176,7 @@ class TtsEngineManager(private val context: Context) {
         }
 
         if (canUseVps) {
-            val vpsResult = runCatching { requestEdgeTtsViaVps(text, voice, prosody, prefs) }
+            val vpsResult = runCatching { requestEdgeTtsTimedViaVps(text, voice, prosody, prefs) }
             if (vpsResult.isSuccess) {
                 preferVpsEdgeRelay = true
                 lastEdgeRouteLabel = "服务器极速中转"
@@ -644,6 +1190,9 @@ class TtsEngineManager(private val context: Context) {
         val errMsg = directResult.exceptionOrNull()?.message ?: "微软 Edge 语音直连失败"
         throw IllegalStateException("$errMsg（建议开启代理、绑定服务器中转，或切换为本地系统语音）")
     }
+
+    private fun requestEdgeTtsProxy(text: String, prefs: AppPreferences): ByteArray =
+        requestEdgeTtsTimed(text, prefs).audioBytes
 
     private fun requestCustomHttpTts(text: String, prefs: AppPreferences): ByteArray {
         val rawUrl = prefs.customTtsUrl.trim()
@@ -799,6 +1348,8 @@ class TtsEngineManager(private val context: Context) {
 
     fun stopCurrent() {
         activeUtteranceId = null
+        activeEdgeSession?.cancelAll()
+        activeEdgeSession = null
         isChapterAudioActive = false
         stopPositionTicker()
         currentPlaybackJob?.cancel()
@@ -813,12 +1364,42 @@ class TtsEngineManager(private val context: Context) {
         stopCurrent()
         prefetchJobs.values.forEach { it.cancel() }
         prefetchJobs.clear()
+        inFlightAudioJobs.values.forEach { it.cancel() }
+        inFlightAudioJobs.clear()
         mainHandler.post {
             runCatching { systemTts?.shutdown() }
             systemTts = null
             systemTtsReady = false
             runCatching { exoPlayer?.release() }
             exoPlayer = null
+        }
+    }
+
+    private fun edgeChapterCacheKey(
+        bookId: String,
+        chapterIndex: Int,
+        paragraphs: List<String>,
+        prefs: AppPreferences,
+        prosody: ResolvedEdgeProsody
+    ): String {
+        val contentSample = "${paragraphs.size}|${paragraphs.firstOrNull().orEmpty().take(48)}|${paragraphs.lastOrNull().orEmpty().take(48)}|${paragraphs.sumOf { it.length }}"
+        val raw = "$bookId|$chapterIndex|${prefs.neuralVoiceId}|${prosody.rateAttr}|${prosody.pitchAttr}|${prosody.volumeAttr}|$contentSample"
+        val md = MessageDigest.getInstance("MD5").digest(raw.toByteArray(Charsets.UTF_8))
+        return md.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun trimEdgeChapterCacheIfNeeded(keepDir: File? = null) {
+        val dirs = edgeChapterCacheDir.listFiles()?.filter { it.isDirectory } ?: return
+        var total = dirs.sumOf { d -> d.listFiles()?.sumOf { it.length() } ?: 0L }
+        val maxBytes = 120L * 1024L * 1024L
+        if (total <= maxBytes) return
+        for (dir in dirs.sortedBy { it.lastModified() }) {
+            if (total <= maxBytes / 2) break
+            if (keepDir != null && dir.absolutePath == keepDir.absolutePath) continue
+            val size = dir.listFiles()?.sumOf { it.length() } ?: 0L
+            if (dir.deleteRecursively()) {
+                total -= size
+            }
         }
     }
 

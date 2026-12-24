@@ -1,5 +1,6 @@
 package com.example.audio
 
+import com.google.gson.JsonParser
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -20,10 +21,23 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.floor
 
+data class EdgeSentenceCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String
+)
+
+data class EdgeTimedSynthesisResult(
+    val audioBytes: ByteArray,
+    val durationMs: Long,
+    val cues: List<EdgeSentenceCue>
+)
+
 /**
  * Built-in direct Microsoft Edge Read Aloud WebSocket TTS client using the
  * current Sec-MS-GEC v2 DRM token (`2-143.0.3650.75`, CS64 + keyed SHA-256)
- * with automatic HTTP 403 clock-skew recovery and fast-fail timeout.
+ * with automatic HTTP 403 clock-skew recovery, native SentenceBoundary cues,
+ * and fast-fail timeout.
  */
 class EdgeTtsClient(private val httpClient: OkHttpClient) {
 
@@ -39,9 +53,18 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
         pitch: String = "+0Hz",
         volume: String = "+0%",
         outputFormat: String = DEFAULT_OUTPUT_FORMAT
-    ): ByteArray {
+    ): ByteArray = synthesizeTimed(rawText, voiceId, rate, pitch, volume, outputFormat).audioBytes
+
+    fun synthesizeTimed(
+        rawText: String,
+        voiceId: String,
+        rate: String = "+0%",
+        pitch: String = "+0Hz",
+        volume: String = "+0%",
+        outputFormat: String = DEFAULT_OUTPUT_FORMAT
+    ): EdgeTimedSynthesisResult {
         val cleaned = sanitizeText(rawText)
-        if (cleaned.isEmpty()) return ByteArray(0)
+        if (cleaned.isEmpty()) return EdgeTimedSynthesisResult(ByteArray(0), 0L, emptyList())
 
         val chunks = splitIntoSafeChunks(cleaned, MAX_CHUNK_CHARS)
         if (chunks.size == 1) {
@@ -49,13 +72,27 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
         }
 
         val combined = ByteArrayOutputStream()
+        val mergedCues = ArrayList<EdgeSentenceCue>()
+        var timeOffsetMs = 0L
         for (chunk in chunks) {
             val part = synthesizeChunkWithRetry(chunk, voiceId, rate, pitch, volume, outputFormat)
-            if (part.isNotEmpty()) {
-                combined.write(part)
+            if (part.audioBytes.isNotEmpty()) {
+                combined.write(part.audioBytes)
+                for (c in part.cues) {
+                    mergedCues.add(
+                        EdgeSentenceCue(
+                            startMs = timeOffsetMs + c.startMs,
+                            endMs = timeOffsetMs + c.endMs,
+                            text = c.text
+                        )
+                    )
+                }
+                timeOffsetMs += part.durationMs
             }
         }
-        return combined.toByteArray()
+        val mergedBytes = combined.toByteArray()
+        val totalDur = maxOf(timeOffsetMs, estimateCbr48kDurationMs(mergedBytes.size, mergedCues))
+        return EdgeTimedSynthesisResult(mergedBytes, totalDur, mergedCues)
     }
 
     private fun synthesizeChunkWithRetry(
@@ -65,7 +102,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
         pitch: String,
         volume: String,
         outputFormat: String
-    ): ByteArray {
+    ): EdgeTimedSynthesisResult {
         var lastError: Throwable? = null
         for (attempt in 0 until 2) {
             try {
@@ -91,7 +128,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
         pitch: String,
         volume: String,
         outputFormat: String
-    ): ByteArray {
+    ): EdgeTimedSynthesisResult {
         val connectionId = uuidHex()
         val requestId = uuidHex()
         val secMsGec = generateSecMsGecV2((System.currentTimeMillis() / 1000.0) + clockSkewSeconds)
@@ -115,6 +152,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
             .build()
 
         val audioStream = ByteArrayOutputStream(32 * 1024)
+        val cues = ArrayList<EdgeSentenceCue>()
         val latch = CountDownLatch(1)
         val errorRef = AtomicReference<Throwable?>(null)
         val fullVoiceName = formatEdgeVoiceName(voiceId)
@@ -167,7 +205,30 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text.contains("Path:turn.end", ignoreCase = true)) {
+                if (text.contains("Path:audio.metadata", ignoreCase = true)) {
+                    val bodyIdx = text.indexOf("\r\n\r\n")
+                    if (bodyIdx > 0) {
+                        runCatching {
+                            val root = JsonParser.parseString(text.substring(bodyIdx + 4)).asJsonObject
+                            val arr = root.getAsJsonArray("Metadata") ?: return@runCatching
+                            synchronized(cues) {
+                                for (el in arr) {
+                                    val obj = el.asJsonObject
+                                    if (!obj.get("Type")?.asString.equals("SentenceBoundary", ignoreCase = true)) continue
+                                    val data = obj.getAsJsonObject("Data") ?: continue
+                                    val offsetTicks = data.get("Offset")?.asLong ?: 0L
+                                    val durTicks = data.get("Duration")?.asLong ?: 0L
+                                    val cueText = data.getAsJsonObject("text")?.get("Text")?.asString?.trim().orEmpty()
+                                    if (cueText.isNotEmpty()) {
+                                        val startMs = (offsetTicks / 10_000L).coerceAtLeast(0L)
+                                        val durMs = (durTicks / 10_000L).coerceAtLeast(40L)
+                                        cues.add(EdgeSentenceCue(startMs, startMs + durMs, cueText))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (text.contains("Path:turn.end", ignoreCase = true)) {
                     latch.countDown()
                     webSocket.close(1000, "done")
                 }
@@ -225,7 +286,15 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
         if (result.size <= 128) {
             throw IllegalStateException("微软 Edge 语音直连未返回音频流（可能被当前网络阻断）")
         }
-        return result
+        val finalCues = synchronized(cues) { cues.toList() }
+        val durationMs = estimateCbr48kDurationMs(result.size, finalCues)
+        return EdgeTimedSynthesisResult(result, durationMs, finalCues)
+    }
+
+    private fun estimateCbr48kDurationMs(byteLen: Int, cues: List<EdgeSentenceCue>): Long {
+        val cbrMs = (byteLen.toLong() * 8L) / 48L
+        val lastCueEnd = cues.lastOrNull()?.endMs ?: 0L
+        return maxOf(cbrMs, lastCueEnd, 100L)
     }
 
     private fun adjustClockSkewFromServerDate(serverDateHeader: String?): Boolean {

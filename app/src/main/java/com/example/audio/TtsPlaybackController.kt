@@ -268,6 +268,17 @@ class TtsPlaybackController(
                     resolvedAudio = resolvedAudio,
                     prefs = prefs
                 )
+            } else if (autoStart && prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
+                startEdgeChapterStreamingPlayback(
+                    bookId = bookId,
+                    chapterIndex = chapterIndex,
+                    chapterTitle = chapter.title,
+                    paragraphs = paragraphs,
+                    startParagraph = initialPara,
+                    savedPositionMs = resumePosMs,
+                    explicitStartParagraph = explicitStartParagraph,
+                    prefs = prefs
+                )
             } else {
                 _state.update { it.copy(isBuffering = false) }
                 if (autoStart) {
@@ -330,6 +341,7 @@ class TtsPlaybackController(
         _state.update {
             it.copy(
                 playbackMode = AudioPlaybackMode.CHAPTER_AUDIO,
+                isCraftChapterAudio = true,
                 isExactTimelineAligned = initialTimeline.isExactAligned,
                 audioPositionMs = startMs,
                 audioDurationMs = initialTimeline.totalDurationMs,
@@ -377,6 +389,7 @@ class TtsPlaybackController(
                 _state.update {
                     it.copy(
                         playbackMode = AudioPlaybackMode.TTS_STREAM,
+                        isCraftChapterAudio = false,
                         isExactTimelineAligned = false,
                         activeSourceBadge = "云端音轨异常 · 已切实时朗读",
                         errorMessage = null
@@ -384,6 +397,110 @@ class TtsPlaybackController(
                 }
                 if (prefs.autoFallbackToSystemTts) {
                     playCurrentParagraph()
+                } else {
+                    stopListeningTracker()
+                    _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = errMsg) }
+                }
+            }
+        )
+    }
+
+    private fun startEdgeChapterStreamingPlayback(
+        bookId: String,
+        chapterIndex: Int,
+        chapterTitle: String,
+        paragraphs: List<String>,
+        startParagraph: Int,
+        savedPositionMs: Long,
+        explicitStartParagraph: Int?,
+        prefs: AppPreferences
+    ) {
+        activeResolvedAudio = null
+        val prosody = com.example.data.local.ResolvedEdgeProsody.resolve(
+            styleName = prefs.edgeTtsStyle,
+            styleIntensity = prefs.edgeTtsStyleIntensity,
+            ratePercent = prefs.edgeTtsRatePercent,
+            pitchHz = prefs.edgeTtsPitchHz,
+            volumePercent = prefs.edgeTtsVolumePercent
+        )
+        val initialPlan = EdgeChapterPlanner.buildPlan(paragraphs, prosody.ratePercent)
+        val initialDurations = LongArray(initialPlan.size) { initialPlan[it].estimatedDurationMs }
+        val initialStartMs = when {
+            explicitStartParagraph != null && explicitStartParagraph > 0 ->
+                EdgeChapterPlanner.estimateStartMsForParagraph(initialPlan, initialDurations, explicitStartParagraph)
+            savedPositionMs > 0L -> savedPositionMs
+            startParagraph > 0 ->
+                EdgeChapterPlanner.estimateStartMsForParagraph(initialPlan, initialDurations, startParagraph)
+            else -> 0L
+        }
+        val initialTotalDur = EdgeChapterPlanner.totalDurationMs(initialDurations)
+        lastSavedChapterSecond = initialStartMs / 1000L
+
+        ensurePlaybackServiceStarted()
+        startListeningTracker()
+
+        _state.update {
+            it.copy(
+                playbackMode = AudioPlaybackMode.CHAPTER_AUDIO,
+                isCraftChapterAudio = false,
+                isExactTimelineAligned = true,
+                audioPositionMs = initialStartMs,
+                audioDurationMs = initialTotalDur,
+                activeSourceBadge = "微软 Edge 语音 · 无缝秒级流式",
+                currentParagraphIndex = startParagraph.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)),
+                activeHighlightStart = 0,
+                activeHighlightEnd = paragraphs.getOrNull(startParagraph)?.length ?: 0,
+                isPlaying = true,
+                isBuffering = true,
+                errorMessage = null
+            )
+        }
+
+        engineManager.startEdgeChapterSession(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            chapterTitle = chapterTitle,
+            paragraphs = paragraphs,
+            prefs = prefs,
+            initialPositionMs = initialStartMs,
+            onTimelineUpdated = { aligned ->
+                currentTimeline = aligned
+                val curPos = _state.value.audioPositionMs
+                val seg = aligned.findSegmentAt(curPos)
+                val route = engineManager.lastEdgeRouteLabel
+                _state.update { cur ->
+                    val paraIdx = seg?.paragraphIndex?.coerceIn(0, (cur.paragraphs.size - 1).coerceAtLeast(0))
+                        ?: cur.currentParagraphIndex
+                    cur.copy(
+                        audioDurationMs = aligned.totalDurationMs.coerceAtLeast(1000L),
+                        isExactTimelineAligned = aligned.isExactAligned,
+                        activeSourceBadge = "微软 Edge 语音 · $route",
+                        currentParagraphIndex = paraIdx,
+                        activeHighlightStart = seg?.charStartInParagraph ?: cur.activeHighlightStart,
+                        activeHighlightEnd = seg?.charEndInParagraph ?: cur.activeHighlightEnd
+                    )
+                }
+            },
+            onPositionTick = { posMs, durMs ->
+                handleChapterAudioTick(posMs, durMs)
+            },
+            onBufferingChanged = { buffering ->
+                _state.update { it.copy(isBuffering = buffering) }
+            },
+            onChapterDone = {
+                handleChapterAudioCompleted()
+            },
+            onError = { errMsg ->
+                currentTimeline = null
+                _state.update {
+                    it.copy(
+                        playbackMode = AudioPlaybackMode.TTS_STREAM,
+                        isCraftChapterAudio = false,
+                        isExactTimelineAligned = false
+                    )
+                }
+                if (prefs.autoFallbackToSystemTts) {
+                    playCurrentParagraph(forceSystemFallback = true)
                 } else {
                     stopListeningTracker()
                     _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = errMsg) }
@@ -465,6 +582,20 @@ class TtsPlaybackController(
             startListeningTracker()
             engineManager.resumeChapterAudio(s.speechRate)
             _state.update { it.copy(isPlaying = true, errorMessage = null) }
+        } else if (s.engineType == TtsEngineType.EDGE_TTS_PROXY && s.paragraphs.isNotEmpty()) {
+            scope.launch {
+                val prefs = repository.preferences.preferencesFlow.first()
+                startEdgeChapterStreamingPlayback(
+                    bookId = s.bookId,
+                    chapterIndex = s.chapterIndex,
+                    chapterTitle = s.chapterTitle,
+                    paragraphs = s.paragraphs,
+                    startParagraph = s.currentParagraphIndex,
+                    savedPositionMs = s.audioPositionMs.coerceAtLeast(0L),
+                    explicitStartParagraph = if (s.audioPositionMs > 0L) null else s.currentParagraphIndex,
+                    prefs = prefs
+                )
+            }
         } else {
             playCurrentParagraph()
         }
@@ -707,26 +838,55 @@ class TtsPlaybackController(
 
     fun switchEngineAndReplay(engineType: TtsEngineType, neuralVoiceId: String? = null, systemVoice: String? = null) {
         scope.launch {
+            persistCurrentChapterAudioProgress()
             repository.preferences.updateTtsSettings(
                 engineType = engineType,
                 neuralVoiceId = neuralVoiceId,
                 systemVoiceName = systemVoice
             )
-            // Switching TTS voice explicitly leaves chapter-audio mode for current chapter so user hears the chosen voice
-            if (_state.value.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO) {
+            val s = _state.value
+            val prefs = repository.preferences.preferencesFlow.first()
+            val wasPlaying = s.isPlaying
+            val resumeMs = s.audioPositionMs.coerceAtLeast(0L)
+
+            if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO) {
                 engineManager.stopCurrent()
                 currentTimeline = null
                 activeResolvedAudio = null
+            }
+
+            if (wasPlaying && s.isActive && s.paragraphs.isNotEmpty()) {
+                if (engineType == TtsEngineType.EDGE_TTS_PROXY) {
+                    startEdgeChapterStreamingPlayback(
+                        bookId = s.bookId,
+                        chapterIndex = s.chapterIndex,
+                        chapterTitle = s.chapterTitle,
+                        paragraphs = s.paragraphs,
+                        startParagraph = s.currentParagraphIndex,
+                        savedPositionMs = resumeMs,
+                        explicitStartParagraph = if (resumeMs > 0L) null else s.currentParagraphIndex,
+                        prefs = prefs
+                    )
+                } else {
+                    _state.update {
+                        it.copy(
+                            playbackMode = AudioPlaybackMode.TTS_STREAM,
+                            isCraftChapterAudio = false,
+                            isExactTimelineAligned = false,
+                            activeSourceBadge = ""
+                        )
+                    }
+                    playCurrentParagraph()
+                }
+            } else {
                 _state.update {
                     it.copy(
                         playbackMode = AudioPlaybackMode.TTS_STREAM,
+                        isCraftChapterAudio = false,
                         isExactTimelineAligned = false,
                         activeSourceBadge = ""
                     )
                 }
-            }
-            if (_state.value.isPlaying) {
-                playCurrentParagraph()
             }
         }
     }
@@ -836,6 +996,7 @@ class TtsPlaybackController(
         replayNow: Boolean = true
     ) {
         scope.launch {
+            persistCurrentChapterAudioProgress()
             repository.preferences.updateTtsSettings(
                 edgeTtsStyle = style,
                 edgeTtsStyleIntensity = styleIntensity,
@@ -844,11 +1005,22 @@ class TtsPlaybackController(
                 edgeTtsVolumePercent = volumePercent
             )
             val s = _state.value
-            if (replayNow && s.isActive && s.isPlaying &&
-                s.playbackMode == AudioPlaybackMode.TTS_STREAM &&
-                (s.engineType == TtsEngineType.EDGE_TTS_PROXY || s.engineType == TtsEngineType.AZURE_SPEECH)
-            ) {
-                playCurrentParagraph()
+            val prefs = repository.preferences.preferencesFlow.first()
+            if (replayNow && s.isActive && s.isPlaying && !s.isCraftChapterAudio) {
+                if (s.engineType == TtsEngineType.EDGE_TTS_PROXY && s.paragraphs.isNotEmpty()) {
+                    startEdgeChapterStreamingPlayback(
+                        bookId = s.bookId,
+                        chapterIndex = s.chapterIndex,
+                        chapterTitle = s.chapterTitle,
+                        paragraphs = s.paragraphs,
+                        startParagraph = s.currentParagraphIndex,
+                        savedPositionMs = s.audioPositionMs.coerceAtLeast(0L),
+                        explicitStartParagraph = if (s.audioPositionMs > 0L) null else s.currentParagraphIndex,
+                        prefs = prefs
+                    )
+                } else if (s.engineType == TtsEngineType.AZURE_SPEECH) {
+                    playCurrentParagraph()
+                }
             }
         }
     }
@@ -875,6 +1047,7 @@ class TtsPlaybackController(
         _state.update {
             it.copy(
                 playbackMode = AudioPlaybackMode.TTS_STREAM,
+                isCraftChapterAudio = false,
                 activeHighlightStart = 0,
                 activeHighlightEnd = text.length,
                 isPlaying = true,

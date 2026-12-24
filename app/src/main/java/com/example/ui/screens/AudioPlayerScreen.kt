@@ -335,15 +335,24 @@ fun AudioPlayerScreen(
             }
         }
 
-        // 3. Tomato-Style Progress Slider (Real-time audio timeline in CHAPTER_AUDIO mode; paragraph slider in TTS_STREAM mode)
+        // 3. Tomato-Style Progress Slider (Real-time second-level timeline for both Cloud Chapter Audio & Gapless Edge-TTS)
         val isChapterAudio = state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && state.audioDurationMs > 0L
         val totalParas = state.paragraphs.size.coerceAtLeast(1)
+        var draggingAudioPosMs by remember(state.bookId, state.chapterIndex) { mutableStateOf<Float?>(null) }
         Column(modifier = Modifier.fillMaxWidth()) {
             if (isChapterAudio) {
                 val maxMs = state.audioDurationMs.coerceAtLeast(1000L).toFloat()
+                val displayedPosMs = (draggingAudioPosMs ?: state.audioPositionMs.toFloat()).coerceIn(0f, maxMs)
                 Slider(
-                    value = state.audioPositionMs.toFloat().coerceIn(0f, maxMs),
-                    onValueChange = { controller.seekAudioPosition(it.toLong()) },
+                    value = displayedPosMs,
+                    onValueChange = { draggingAudioPosMs = it },
+                    onValueChangeFinished = {
+                        val target = draggingAudioPosMs?.toLong()
+                        draggingAudioPosMs = null
+                        if (target != null) {
+                            controller.seekAudioPosition(target)
+                        }
+                    },
                     valueRange = 0f..maxMs,
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,
@@ -378,7 +387,8 @@ fun AudioPlayerScreen(
             ) {
                 Text(
                     text = if (isChapterAudio) {
-                        "${formatDurationMs(state.audioPositionMs)} / ${formatDurationMs(state.audioDurationMs)}"
+                        val shownMs = draggingAudioPosMs?.toLong() ?: state.audioPositionMs
+                        "${formatDurationMs(shownMs)} / ${formatDurationMs(state.audioDurationMs)}"
                     } else {
                         "第 ${state.currentParagraphIndex + 1} / $totalParas 段"
                     },
@@ -1384,7 +1394,7 @@ private fun VoiceAndEnginePickerSheet(
     onUpdateEdgeTuning: (style: String?, intensity: Float?, ratePct: Int?, pitchHz: Int?, volPct: Int?) -> Unit,
     onResetEdgeTuning: () -> Unit
 ) {
-    val isCurrentlyPlayingCraft = state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO
+    val isCurrentlyPlayingCraft = state.isCraftChapterAudio
     var showCraftPanel by remember(state.bookId, state.chapterIndex, isCurrentlyPlayingCraft) {
         mutableStateOf(isCurrentlyPlayingCraft)
     }

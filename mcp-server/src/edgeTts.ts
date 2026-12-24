@@ -226,14 +226,48 @@ function splitChunks(text: string, maxChars = 750): string[] {
   return out;
 }
 
-// Small in-memory LRU cache (max 40 recent paragraphs) to save latency & RAM on 961MB VPS
-const audioCache = new Map<string, Buffer>();
-const MAX_CACHE_ENTRIES = 40;
-
 export interface EdgeTtsProsodyOptions {
   rate?: string;
   pitch?: string;
   volume?: string;
+}
+
+export interface EdgeSentenceCue {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface EdgeTtsTimedResult {
+  audio: Buffer;
+  durationMs: number;
+  cues: EdgeSentenceCue[];
+}
+
+// Memory-bounded LRU cache (<= 24 MB & <= 32 entries) so 961MB VPS stays OOM-safe
+const audioCache = new Map<string, EdgeTtsTimedResult>();
+const inFlightRequests = new Map<string, Promise<EdgeTtsTimedResult>>();
+const MAX_CACHE_ENTRIES = 32;
+const MAX_CACHE_BYTES = 24 * 1024 * 1024;
+let cachedTotalBytes = 0;
+
+// Concurrency gate (max 4 simultaneous upstream Microsoft WS sessions) to prevent rate-limit jitter
+const MAX_UPSTREAM_CONCURRENCY = 4;
+let activeUpstream = 0;
+const upstreamWaiters: Array<() => void> = [];
+
+async function withUpstreamSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeUpstream >= MAX_UPSTREAM_CONCURRENCY) {
+    await new Promise<void>((resolve) => upstreamWaiters.push(resolve));
+  }
+  activeUpstream++;
+  try {
+    return await fn();
+  } finally {
+    activeUpstream--;
+    const next = upstreamWaiters.shift();
+    if (next) next();
+  }
 }
 
 function sanitizeProsodyAttr(raw: string | undefined, unit: "%" | "Hz", min: number, max: number): string {
@@ -246,20 +280,27 @@ function sanitizeProsodyAttr(raw: string | undefined, unit: "%" | "Hz", min: num
   return `${num >= 0 ? "+" : ""}${Math.round(num)}${unit}`;
 }
 
+function computeCbr48kDurationMs(byteLen: number, cues: EdgeSentenceCue[]): number {
+  const cbrMs = Math.round((byteLen * 8) / 48);
+  const lastCueEnd = cues.length > 0 ? cues[cues.length - 1].endMs : 0;
+  return Math.max(cbrMs, lastCueEnd, 100);
+}
+
 function synthChunkOnce(
   text: string,
   voiceId: string,
   prosody: { rate: string; pitch: string; volume: string },
   format = DEFAULT_FORMAT
-): Promise<Buffer> {
+): Promise<EdgeTtsTimedResult> {
   const connId = crypto.randomUUID().replace(/-/g, "");
   const reqId = crypto.randomUUID().replace(/-/g, "");
   const gec = generateSecMsGecV2();
   const url = `${WSS_BASE_URL}?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}&ConnectionId=${connId}`;
 
-  return new Promise<Buffer>((resolve, reject) => {
+  return new Promise<EdgeTtsTimedResult>((resolve, reject) => {
     let settled = false;
     const chunks: Buffer[] = [];
+    const cues: EdgeSentenceCue[] = [];
     const ws = new WebSocket(url, {
       headers: {
         Pragma: "no-cache",
@@ -280,12 +321,16 @@ function synthChunkOnce(
         reject(err);
       } else {
         const merged = Buffer.concat(chunks);
-        if (merged.length <= 128) reject(new Error("微软 Edge 语音未返回有效音频"));
-        else resolve(merged);
+        if (merged.length <= 128) {
+          reject(new Error("微软 Edge 语音未返回有效音频"));
+        } else {
+          const durationMs = computeCbr48kDurationMs(merged.length, cues);
+          resolve({ audio: merged, durationMs, cues });
+        }
       }
     };
 
-    const timer = setTimeout(() => finish(new Error("微软 Edge 语音合成超时")), 15_000);
+    const timer = setTimeout(() => finish(new Error("微软 Edge 语音合成超时")), 22_000);
 
     ws.addEventListener("open", () => {
       const ts = edgeDateStr();
@@ -304,7 +349,29 @@ function synthChunkOnce(
 
     ws.addEventListener("message", async (ev: any) => {
       if (typeof ev.data === "string") {
-        if (ev.data.includes("Path:turn.end")) finish();
+        if (ev.data.includes("Path:audio.metadata")) {
+          const bodyIdx = ev.data.indexOf("\r\n\r\n");
+          if (bodyIdx > 0) {
+            try {
+              const obj = JSON.parse(ev.data.slice(bodyIdx + 4));
+              const items = Array.isArray(obj?.Metadata) ? obj.Metadata : [];
+              for (const m of items) {
+                if (m?.Type === "SentenceBoundary" && m?.Data) {
+                  const startMs = Math.max(0, Math.round(Number(m.Data.Offset ?? 0) / 10_000));
+                  const durMs = Math.max(40, Math.round(Number(m.Data.Duration ?? 0) / 10_000));
+                  const cueText = String(m.Data?.text?.Text ?? "").trim();
+                  if (cueText) {
+                    cues.push({ startMs, endMs: startMs + durMs, text: cueText });
+                  }
+                }
+              }
+            } catch {
+              // ignore malformed metadata frame
+            }
+          }
+        } else if (ev.data.includes("Path:turn.end")) {
+          finish();
+        }
       } else {
         const ab = ev.data instanceof Blob ? await ev.data.arrayBuffer() : ev.data;
         const buf = Buffer.from(ab);
@@ -328,11 +395,48 @@ function synthChunkOnce(
   });
 }
 
-export async function synthesizeEdgeTts(
+async function synthChunkWithRetry(
+  text: string,
+  voiceId: string,
+  prosody: { rate: string; pitch: string; volume: string }
+): Promise<EdgeTtsTimedResult> {
+  let lastErr: Error | null = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await withUpstreamSlot(() => synthChunkOnce(text, voiceId, prosody));
+    } catch (err: any) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 220 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr ?? new Error("微软 Edge 语音合成失败");
+}
+
+function storeInCache(key: string, value: EdgeTtsTimedResult): void {
+  const existing = audioCache.get(key);
+  if (existing) {
+    cachedTotalBytes -= existing.audio.length;
+    audioCache.delete(key);
+  }
+  audioCache.set(key, value);
+  cachedTotalBytes += value.audio.length;
+
+  while (audioCache.size > MAX_CACHE_ENTRIES || cachedTotalBytes > MAX_CACHE_BYTES) {
+    const oldestKey = audioCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldestVal = audioCache.get(oldestKey);
+    if (oldestVal) cachedTotalBytes -= oldestVal.audio.length;
+    audioCache.delete(oldestKey);
+  }
+}
+
+export async function synthesizeEdgeTtsTimed(
   rawText: string,
   voiceId = "zh-CN-XiaoxiaoNeural",
   options?: EdgeTtsProsodyOptions
-): Promise<Buffer> {
+): Promise<EdgeTtsTimedResult> {
   const text = (rawText ?? "").trim();
   if (!text) throw new Error("朗读文本不能为空");
   if (text.length > 5000) throw new Error("单次朗读文本过长（上限 5000 字）");
@@ -347,19 +451,75 @@ export async function synthesizeEdgeTts(
     .createHash("md5")
     .update(`${voiceId}|${prosody.rate}|${prosody.pitch}|${prosody.volume}|${text}`)
     .digest("hex");
-  const cached = audioCache.get(cacheKey);
-  if (cached) return cached;
 
-  const parts = splitChunks(text, 750);
-  const buffers: Buffer[] = [];
-  for (const p of parts) {
-    buffers.push(await synthChunkOnce(p, voiceId, prosody));
+  const cached = audioCache.get(cacheKey);
+  if (cached) {
+    // Refresh LRU recency
+    audioCache.delete(cacheKey);
+    audioCache.set(cacheKey, cached);
+    return cached;
   }
-  const result = Buffer.concat(buffers);
-  if (audioCache.size >= MAX_CACHE_ENTRIES) {
-    const oldest = audioCache.keys().next().value;
-    if (oldest) audioCache.delete(oldest);
+
+  const running = inFlightRequests.get(cacheKey);
+  if (running) return running;
+
+  const task = (async () => {
+    const parts = splitChunks(text, 750);
+    const buffers: Buffer[] = [];
+    const mergedCues: EdgeSentenceCue[] = [];
+    let timeOffsetMs = 0;
+
+    for (const p of parts) {
+      const partRes = await synthChunkWithRetry(p, voiceId, prosody);
+      buffers.push(partRes.audio);
+      for (const c of partRes.cues) {
+        mergedCues.push({
+          startMs: timeOffsetMs + c.startMs,
+          endMs: timeOffsetMs + c.endMs,
+          text: c.text,
+        });
+      }
+      timeOffsetMs += partRes.durationMs;
+    }
+
+    const mergedAudio = Buffer.concat(buffers);
+    const totalDurationMs = Math.max(timeOffsetMs, computeCbr48kDurationMs(mergedAudio.length, mergedCues));
+    const result: EdgeTtsTimedResult = {
+      audio: mergedAudio,
+      durationMs: totalDurationMs,
+      cues: mergedCues,
+    };
+    storeInCache(cacheKey, result);
+    return result;
+  })();
+
+  inFlightRequests.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightRequests.delete(cacheKey);
   }
-  audioCache.set(cacheKey, result);
-  return result;
+}
+
+export async function synthesizeEdgeTts(
+  rawText: string,
+  voiceId = "zh-CN-XiaoxiaoNeural",
+  options?: EdgeTtsProsodyOptions
+): Promise<Buffer> {
+  const res = await synthesizeEdgeTtsTimed(rawText, voiceId, options);
+  return res.audio;
+}
+
+export function packTimedEdgeBinaryFrame(res: EdgeTtsTimedResult): Buffer {
+  const metaJson = Buffer.from(
+    JSON.stringify({
+      durationMs: res.durationMs,
+      cues: res.cues,
+    }),
+    "utf8"
+  );
+  const header = Buffer.alloc(8);
+  header.write("ETTS", 0, 4, "ascii");
+  header.writeUInt32BE(metaJson.length, 4);
+  return Buffer.concat([header, metaJson, res.audio]);
 }

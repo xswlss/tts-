@@ -30,6 +30,7 @@ data class AudioPlaybackState(
     val activeHighlightStart: Int = 0,
     val activeHighlightEnd: Int = 0,
     val playbackMode: AudioPlaybackMode = AudioPlaybackMode.TTS_STREAM,
+    val isCraftChapterAudio: Boolean = false,
     val isExactTimelineAligned: Boolean = false,
     val audioPositionMs: Long = 0L,
     val audioDurationMs: Long = 0L,

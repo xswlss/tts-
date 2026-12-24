@@ -18,7 +18,7 @@ import {
   fetchFanqieChaptersMobile,
 } from "./bookSearchEngine.js";
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
-import { synthesizeEdgeTts } from "./edgeTts.js";
+import { packTimedEdgeBinaryFrame, synthesizeEdgeTtsTimed } from "./edgeTts.js";
 import { resolveHostedCoverFile, setBookCover } from "./bookCover.js";
 import { AudioJobManager } from "./audioJobs.js";
 import { ColabHeadlessDispatcher, normalizeEnginePreference } from "./colabDispatcher.js";
@@ -1446,11 +1446,38 @@ app.post("/api/tts/edge", deviceAuthMiddleware, async (req: Request, res: Respon
       res.status(400).json({ ok: false, error: "朗读文本不能为空" });
       return;
     }
-    const audioBuf = await synthesizeEdgeTts(text, voice, { rate, pitch, volume });
+    const result = await synthesizeEdgeTtsTimed(text, voice, { rate, pitch, volume });
     res.setHeader("Content-Type", "audio/mpeg");
-    res.setHeader("Content-Length", String(audioBuf.length));
+    res.setHeader("Content-Length", String(result.audio.length));
+    res.setHeader("X-Audio-Duration-Ms", String(result.durationMs));
     res.setHeader("Cache-Control", "private, max-age=3600");
-    res.send(audioBuf);
+    res.send(result.audio);
+  } catch (err: any) {
+    res.status(502).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+app.post("/api/tts/edge-timed", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const text = typeof req.body?.text === "string" ? req.body.text : "";
+    const voice =
+      typeof req.body?.voice === "string" && req.body.voice.trim()
+        ? req.body.voice.trim()
+        : "zh-CN-XiaoxiaoNeural";
+    const rate = typeof req.body?.rate === "string" ? req.body.rate : undefined;
+    const pitch = typeof req.body?.pitch === "string" ? req.body.pitch : undefined;
+    const volume = typeof req.body?.volume === "string" ? req.body.volume : undefined;
+    if (!text.trim()) {
+      res.status(400).json({ ok: false, error: "朗读文本不能为空" });
+      return;
+    }
+    const result = await synthesizeEdgeTtsTimed(text, voice, { rate, pitch, volume });
+    const frame = packTimedEdgeBinaryFrame(result);
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Length", String(frame.length));
+    res.setHeader("X-Audio-Duration-Ms", String(result.durationMs));
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.send(frame);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: err?.message ?? String(err) });
   }
