@@ -16,6 +16,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.local.AppPreferences
+import com.example.data.local.ResolvedEdgeProsody
 import com.example.data.local.TtsEngineType
 import com.google.gson.Gson
 import com.google.gson.JsonElement
@@ -497,14 +498,32 @@ class TtsEngineManager(private val context: Context) {
         return outFile
     }
 
+    private fun resolveProsody(prefs: AppPreferences): ResolvedEdgeProsody =
+        ResolvedEdgeProsody.resolve(
+            styleName = prefs.edgeTtsStyle,
+            styleIntensity = prefs.edgeTtsStyleIntensity,
+            ratePercent = prefs.edgeTtsRatePercent,
+            pitchHz = prefs.edgeTtsPitchHz,
+            volumePercent = prefs.edgeTtsVolumePercent
+        )
+
     private fun requestAzureSpeech(text: String, prefs: AppPreferences): ByteArray {
         require(prefs.azureApiKey.isNotBlank()) { "请先在「我的 → 朗读音色与接口」填写 Azure Speech Key" }
         val region = prefs.azureRegion.ifBlank { "eastasia" }
         val voice = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
+        val prosody = resolveProsody(prefs)
         val escaped = escapeXml(text)
+        val innerProsody =
+            "<prosody rate='${prosody.rateAttr}' pitch='${prosody.pitchAttr}' volume='${prosody.volumeAttr}'>$escaped</prosody>"
+        val voiceBody = if (prosody.azureStyle.isNotBlank()) {
+            val deg = String.format(Locale.US, "%.2f", prosody.styleIntensity)
+            "<mstts:express-as style='${prosody.azureStyle}' styledegree='$deg'>$innerProsody</mstts:express-as>"
+        } else {
+            innerProsody
+        }
         val ssml = """
-            <speak version='1.0' xml:lang='zh-CN'>
-                <voice xml:lang='zh-CN' name='$voice'>$escaped</voice>
+            <speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xmlns:mstts='https://www.w3.org/2001/mstts' xml:lang='zh-CN'>
+                <voice xml:lang='zh-CN' name='$voice'>$voiceBody</voice>
             </speak>
         """.trimIndent()
 
@@ -525,12 +544,25 @@ class TtsEngineManager(private val context: Context) {
         }
     }
 
-    private fun requestEdgeTtsViaVps(text: String, voice: String, prefs: AppPreferences): ByteArray {
+    private fun requestEdgeTtsViaVps(
+        text: String,
+        voice: String,
+        prosody: ResolvedEdgeProsody,
+        prefs: AppPreferences
+    ): ByteArray {
         val baseUrl = prefs.mcpServerUrl.trim().trimEnd('/')
         require(prefs.isCloudApproved && baseUrl.isNotEmpty()) {
             "当前设备未绑定已审批服务器，无法启用云端中转"
         }
-        val payload = gson.toJson(mapOf("text" to text, "voice" to voice))
+        val payload = gson.toJson(
+            mapOf(
+                "text" to text,
+                "voice" to voice,
+                "rate" to prosody.rateAttr,
+                "pitch" to prosody.pitchAttr,
+                "volume" to prosody.volumeAttr
+            )
+        )
         val req = Request.Builder()
             .url("$baseUrl/api/tts/edge")
             .header("Accept", "audio/mpeg")
@@ -552,16 +584,25 @@ class TtsEngineManager(private val context: Context) {
 
     private fun requestEdgeTtsProxy(text: String, prefs: AppPreferences): ByteArray {
         val voice = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
+        val prosody = resolveProsody(prefs)
         val canUseVps = prefs.isCloudApproved
 
         if (preferVpsEdgeRelay && canUseVps) {
-            val vpsResult = runCatching { requestEdgeTtsViaVps(text, voice, prefs) }
+            val vpsResult = runCatching { requestEdgeTtsViaVps(text, voice, prosody, prefs) }
             if (vpsResult.isSuccess) {
                 lastEdgeRouteLabel = "服务器极速中转"
                 return vpsResult.getOrThrow()
             }
             // VPS relay failed transiently; fall back to direct once
-            val directResult = runCatching { edgeTtsClient.synthesize(text, voice) }
+            val directResult = runCatching {
+                edgeTtsClient.synthesize(
+                    rawText = text,
+                    voiceId = voice,
+                    rate = prosody.rateAttr,
+                    pitch = prosody.pitchAttr,
+                    volume = prosody.volumeAttr
+                )
+            }
             if (directResult.isSuccess) {
                 preferVpsEdgeRelay = false
                 lastEdgeRouteLabel = "微软官方直连"
@@ -574,14 +615,22 @@ class TtsEngineManager(private val context: Context) {
             )
         }
 
-        val directResult = runCatching { edgeTtsClient.synthesize(text, voice) }
+        val directResult = runCatching {
+            edgeTtsClient.synthesize(
+                rawText = text,
+                voiceId = voice,
+                rate = prosody.rateAttr,
+                pitch = prosody.pitchAttr,
+                volume = prosody.volumeAttr
+            )
+        }
         if (directResult.isSuccess) {
             lastEdgeRouteLabel = "微软官方直连"
             return directResult.getOrThrow()
         }
 
         if (canUseVps) {
-            val vpsResult = runCatching { requestEdgeTtsViaVps(text, voice, prefs) }
+            val vpsResult = runCatching { requestEdgeTtsViaVps(text, voice, prosody, prefs) }
             if (vpsResult.isSuccess) {
                 preferVpsEdgeRelay = true
                 lastEdgeRouteLabel = "服务器极速中转"
@@ -790,6 +839,10 @@ class TtsEngineManager(private val context: Context) {
     private fun cacheKey(prefs: AppPreferences, text: String): String {
         val voiceKey = when (prefs.ttsEngineType) {
             TtsEngineType.CUSTOM_HTTP -> "${prefs.customTtsUrl}|${prefs.customTtsVoice}|${prefs.customTtsBodyTemplate}"
+            TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.AZURE_SPEECH -> {
+                val p = resolveProsody(prefs)
+                "${prefs.neuralVoiceId}|${p.azureStyle}|${p.styleIntensity}|${p.rateAttr}|${p.pitchAttr}|${p.volumeAttr}"
+            }
             else -> prefs.neuralVoiceId
         }
         val raw = "${prefs.ttsEngineType.name}|$voiceKey|$text"

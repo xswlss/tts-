@@ -47,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -64,6 +65,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.CustomTtsPresets
+import com.example.data.local.EdgeTtsStylePreset
+import com.example.data.local.ResolvedEdgeProsody
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
 import com.example.ui.components.menuButtonMotion
@@ -761,6 +764,250 @@ fun TtsSettingsScreen(
                                     .testTag("save_tts_credentials_button")
                             ) {
                                 Text("保存引擎配置")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3.5 Edge / Azure Emotion, Tone, Speed, Pitch & Volume Tuning Card
+            if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY ||
+                prefs.ttsEngineType == TtsEngineType.AZURE_SPEECH
+            ) {
+                item {
+                    val activeStyle = EdgeTtsStylePreset.fromName(prefs.edgeTtsStyle)
+                    var localIntensity by remember(prefs.edgeTtsStyleIntensity) { mutableStateOf(prefs.edgeTtsStyleIntensity) }
+                    var localRate by remember(prefs.edgeTtsRatePercent) { mutableStateOf(prefs.edgeTtsRatePercent.toFloat()) }
+                    var localPitch by remember(prefs.edgeTtsPitchHz) { mutableStateOf(prefs.edgeTtsPitchHz.toFloat()) }
+                    var localVolume by remember(prefs.edgeTtsVolumePercent) { mutableStateOf(prefs.edgeTtsVolumePercent.toFloat()) }
+                    val resolved = ResolvedEdgeProsody.resolve(
+                        styleName = activeStyle.name,
+                        styleIntensity = localIntensity,
+                        ratePercent = localRate.roundToInt(),
+                        pitchHz = localPitch.roundToInt(),
+                        volumePercent = localVolume.roundToInt()
+                    )
+
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edge_prosody_tuning_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "语气感情与声线微调",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "${activeStyle.displayName} · 语速 ${resolved.rateAttr} · 音调 ${resolved.pitchAttr} · 音量 ${resolved.volumeAttr}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TomatoRed
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        localIntensity = 1.0f
+                                        localRate = 0f
+                                        localPitch = 0f
+                                        localVolume = 0f
+                                        viewModel.updateTtsConfig(
+                                            edgeTtsStyle = EdgeTtsStylePreset.DEFAULT.name,
+                                            edgeTtsStyleIntensity = 1.0f,
+                                            edgeTtsRatePercent = 0,
+                                            edgeTtsPitchHz = 0,
+                                            edgeTtsVolumePercent = 0,
+                                            silent = true
+                                        )
+                                    }
+                                ) {
+                                    Text("恢复默认", color = TomatoRed)
+                                }
+                            }
+
+                            Text(
+                                text = "选择语气与情感风格（${activeStyle.description}）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                EdgeTtsStylePreset.entries.forEach { preset ->
+                                    val selected = activeStyle == preset
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            viewModel.updateTtsConfig(
+                                                edgeTtsStyle = preset.name,
+                                                silent = true
+                                            )
+                                        },
+                                        label = { Text(preset.displayName) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = TomatoRed,
+                                            selectedLabelColor = Color.White
+                                        ),
+                                        modifier = Modifier
+                                            .pressScaleFeedback(pressedScale = 0.94f)
+                                            .testTag("edge_style_chip_${preset.name.lowercase()}")
+                                    )
+                                }
+                            }
+
+                            if (activeStyle != EdgeTtsStylePreset.DEFAULT) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("情感语气强度", style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            text = String.format(java.util.Locale.US, "%.1fx", localIntensity),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = TomatoRed,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Slider(
+                                        value = localIntensity,
+                                        onValueChange = { localIntensity = (it * 10f).roundToInt() / 10f },
+                                        onValueChangeFinished = {
+                                            viewModel.updateTtsConfig(
+                                                edgeTtsStyleIntensity = localIntensity,
+                                                silent = true
+                                            )
+                                        },
+                                        valueRange = 0.5f..2.0f,
+                                        colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("神经原生语速微调", style = MaterialTheme.typography.bodyMedium)
+                                    val rInt = localRate.roundToInt()
+                                    Text(
+                                        text = "${if (rInt >= 0) "+" else ""}$rInt%",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = TomatoRed,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Slider(
+                                    value = localRate,
+                                    onValueChange = { localRate = (it / 5f).roundToInt() * 5f },
+                                    onValueChangeFinished = {
+                                        viewModel.updateTtsConfig(
+                                            edgeTtsRatePercent = localRate.roundToInt(),
+                                            silent = true
+                                        )
+                                    },
+                                    valueRange = -50f..100f,
+                                    colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("声线音调高低（Pitch）", style = MaterialTheme.typography.bodyMedium)
+                                    val pInt = localPitch.roundToInt()
+                                    Text(
+                                        text = "${if (pInt >= 0) "+" else ""}${pInt}Hz",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = TomatoRed,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Slider(
+                                    value = localPitch,
+                                    onValueChange = { localPitch = (it / 2f).roundToInt() * 2f },
+                                    onValueChangeFinished = {
+                                        viewModel.updateTtsConfig(
+                                            edgeTtsPitchHz = localPitch.roundToInt(),
+                                            silent = true
+                                        )
+                                    },
+                                    valueRange = -40f..40f,
+                                    colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("人声音量增益", style = MaterialTheme.typography.bodyMedium)
+                                    val vInt = localVolume.roundToInt()
+                                    Text(
+                                        text = "${if (vInt >= 0) "+" else ""}$vInt%",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = TomatoRed,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Slider(
+                                    value = localVolume,
+                                    onValueChange = { localVolume = (it / 5f).roundToInt() * 5f },
+                                    onValueChangeFinished = {
+                                        viewModel.updateTtsConfig(
+                                            edgeTtsVolumePercent = localVolume.roundToInt(),
+                                            silent = true
+                                        )
+                                    },
+                                    valueRange = -50f..50f,
+                                    colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
+                                OutlinedButton(
+                                    onClick = { viewModel.previewEdgeVoice(prefs.neuralVoiceId) },
+                                    enabled = !isTestingCustomTts,
+                                    shape = RoundedCornerShape(22.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PlayArrow,
+                                        contentDescription = null,
+                                        tint = TomatoRed,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isTestingCustomTts) "合成试听中…" else "按当前语气与声线试听",
+                                        color = TomatoRed
+                                    )
+                                }
                             }
                         }
                     }

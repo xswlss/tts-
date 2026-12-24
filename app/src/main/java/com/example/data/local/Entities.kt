@@ -153,6 +153,64 @@ enum class SleepTimerMode(val label: String, val minutes: Int?) {
     END_OF_CHAPTER("播完本章", -1)
 }
 
+enum class EdgeTtsStylePreset(
+    val displayName: String,
+    val description: String,
+    val rateDeltaPercent: Int,
+    val pitchDeltaHz: Int,
+    val volumeDeltaPercent: Int,
+    val azureStyle: String
+) {
+    DEFAULT("自然原声", "均衡清晰，适合日常长篇听书", 0, 0, 0, ""),
+    GENTLE("温柔哄睡", "放缓节奏、低柔轻声，助眠治愈", -14, -6, -12, "gentle"),
+    CHEERFUL("活泼甜美", "语调明快上扬，轻松甜宠日常", 8, 12, 8, "cheerful"),
+    AFFECTIONATE("深情宠溺", "温暖绵长，适合纯爱细腻感情戏", -10, -4, -5, "affectionate"),
+    SAD("伤感抒情", "低沉缓行，渲染虐恋与离别氛围", -18, -10, -10, "sad"),
+    SERIOUS("悬疑冷峻", "压低声线、克制沉稳，悬疑推理感", -8, -14, 5, "serious"),
+    EXCITED("激昂热血", "节奏提速、饱满有力，燃向打斗", 16, 10, 18, "excited"),
+    NARRATION("说书播音", "稳健有力，评书旁白演播质感", 4, -3, 10, "narration-relaxed");
+
+    companion object {
+        fun fromName(name: String?): EdgeTtsStylePreset =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: DEFAULT
+    }
+}
+
+data class ResolvedEdgeProsody(
+    val ratePercent: Int,
+    val pitchHz: Int,
+    val volumePercent: Int,
+    val azureStyle: String,
+    val styleIntensity: Float
+) {
+    val rateAttr: String get() = "${if (ratePercent >= 0) "+" else ""}${ratePercent}%"
+    val pitchAttr: String get() = "${if (pitchHz >= 0) "+" else ""}${pitchHz}Hz"
+    val volumeAttr: String get() = "${if (volumePercent >= 0) "+" else ""}${volumePercent}%"
+
+    companion object {
+        fun resolve(
+            styleName: String,
+            styleIntensity: Float,
+            ratePercent: Int,
+            pitchHz: Int,
+            volumePercent: Int
+        ): ResolvedEdgeProsody {
+            val preset = EdgeTtsStylePreset.fromName(styleName)
+            val intensity = styleIntensity.coerceIn(0.5f, 2.0f)
+            val finalRate = (Math.round(preset.rateDeltaPercent * intensity) + ratePercent).coerceIn(-60, 100)
+            val finalPitch = (Math.round(preset.pitchDeltaHz * intensity) + pitchHz).coerceIn(-50, 50)
+            val finalVolume = (Math.round(preset.volumeDeltaPercent * intensity) + volumePercent).coerceIn(-60, 60)
+            return ResolvedEdgeProsody(
+                ratePercent = finalRate,
+                pitchHz = finalPitch,
+                volumePercent = finalVolume,
+                azureStyle = preset.azureStyle,
+                styleIntensity = intensity
+            )
+        }
+    }
+}
+
 data class NeuralVoicePreset(
     val id: String,
     val name: String,
@@ -202,12 +260,6 @@ object TtsVoicePresets {
             gender = "男声"
         ),
         NeuralVoicePreset(
-            id = "zh-CN-XiaoshuangNeural",
-            name = "晓双",
-            tomatoTag = "软萌清新 · 治愈日常风",
-            gender = "女声"
-        ),
-        NeuralVoicePreset(
             id = "zh-CN-liaoning-XiaobeiNeural",
             name = "晓北",
             tomatoTag = "东北腔调 · 幽默爽文特色",
@@ -223,6 +275,18 @@ object TtsVoicePresets {
             id = "zh-TW-HsiaoChenNeural",
             name = "晓臻",
             tomatoTag = "温柔台湾腔 · 治愈舒缓",
+            gender = "女声"
+        ),
+        NeuralVoicePreset(
+            id = "zh-TW-HsiaoYuNeural",
+            name = "晓雨",
+            tomatoTag = "清甜台湾腔 · 软萌日常风",
+            gender = "女声"
+        ),
+        NeuralVoicePreset(
+            id = "zh-HK-HiuGaaiNeural",
+            name = "晓佳",
+            tomatoTag = "自然粤语 · 港风剧场感",
             gender = "女声"
         )
     )
@@ -294,7 +358,10 @@ data class ChapterEntity(
     val audioVoiceLabel: String? = null,
     val audioLocalPath: String? = null,
     val audioAlignmentJson: String? = null,
-    val audioAlignmentMode: String? = null
+    val audioAlignmentMode: String? = null,
+    val lastAudioPositionMs: Long = 0L,
+    val lastAudioParagraphIndex: Int = 0,
+    val lastAudioUpdatedAt: Long = 0L
 )
 
 @Entity(

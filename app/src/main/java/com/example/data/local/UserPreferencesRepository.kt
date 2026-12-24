@@ -46,6 +46,11 @@ data class AppPreferences(
     val ttsEngineType: TtsEngineType = TtsEngineType.EDGE_TTS_PROXY,
     val ttsSpeechRate: Float = 1.0f,
     val neuralVoiceId: String = "zh-CN-XiaoxiaoNeural",
+    val edgeTtsStyle: String = EdgeTtsStylePreset.DEFAULT.name,
+    val edgeTtsStyleIntensity: Float = 1.0f,
+    val edgeTtsRatePercent: Int = 0,
+    val edgeTtsPitchHz: Int = 0,
+    val edgeTtsVolumePercent: Int = 0,
     val systemVoiceName: String = "",
     val azureApiKey: String = "",
     val azureRegion: String = "eastasia",
@@ -117,6 +122,11 @@ class UserPreferencesRepository(private val context: Context) {
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
         val TTS_RATE = floatPreferencesKey("tts_rate")
         val NEURAL_VOICE_ID = stringPreferencesKey("neural_voice_id")
+        val EDGE_TTS_STYLE = stringPreferencesKey("edge_tts_style")
+        val EDGE_TTS_STYLE_INTENSITY = floatPreferencesKey("edge_tts_style_intensity")
+        val EDGE_TTS_RATE_PERCENT = intPreferencesKey("edge_tts_rate_percent")
+        val EDGE_TTS_PITCH_HZ = intPreferencesKey("edge_tts_pitch_hz")
+        val EDGE_TTS_VOLUME_PERCENT = intPreferencesKey("edge_tts_volume_percent")
         val SYSTEM_VOICE_NAME = stringPreferencesKey("system_voice_name")
         val AZURE_KEY = stringPreferencesKey("azure_api_key")
         val AZURE_REGION = stringPreferencesKey("azure_region")
@@ -177,6 +187,11 @@ class UserPreferencesRepository(private val context: Context) {
             } ?: TtsEngineType.EDGE_TTS_PROXY,
             ttsSpeechRate = (prefs[Keys.TTS_RATE] ?: 1.0f).coerceIn(0.5f, 3.0f),
             neuralVoiceId = prefs[Keys.NEURAL_VOICE_ID] ?: "zh-CN-XiaoxiaoNeural",
+            edgeTtsStyle = prefs[Keys.EDGE_TTS_STYLE] ?: EdgeTtsStylePreset.DEFAULT.name,
+            edgeTtsStyleIntensity = (prefs[Keys.EDGE_TTS_STYLE_INTENSITY] ?: 1.0f).coerceIn(0.5f, 2.0f),
+            edgeTtsRatePercent = (prefs[Keys.EDGE_TTS_RATE_PERCENT] ?: 0).coerceIn(-50, 100),
+            edgeTtsPitchHz = (prefs[Keys.EDGE_TTS_PITCH_HZ] ?: 0).coerceIn(-40, 40),
+            edgeTtsVolumePercent = (prefs[Keys.EDGE_TTS_VOLUME_PERCENT] ?: 0).coerceIn(-50, 50),
             systemVoiceName = prefs[Keys.SYSTEM_VOICE_NAME] ?: "",
             azureApiKey = prefs[Keys.AZURE_KEY] ?: "",
             azureRegion = prefs[Keys.AZURE_REGION] ?: "eastasia",
@@ -374,6 +389,11 @@ class UserPreferencesRepository(private val context: Context) {
         engineType: TtsEngineType? = null,
         speechRate: Float? = null,
         neuralVoiceId: String? = null,
+        edgeTtsStyle: String? = null,
+        edgeTtsStyleIntensity: Float? = null,
+        edgeTtsRatePercent: Int? = null,
+        edgeTtsPitchHz: Int? = null,
+        edgeTtsVolumePercent: Int? = null,
         systemVoiceName: String? = null,
         azureApiKey: String? = null,
         azureRegion: String? = null,
@@ -395,6 +415,11 @@ class UserPreferencesRepository(private val context: Context) {
             engineType?.let { prefs[Keys.TTS_ENGINE] = it.name }
             speechRate?.let { prefs[Keys.TTS_RATE] = it.coerceIn(0.5f, 3.0f) }
             neuralVoiceId?.let { prefs[Keys.NEURAL_VOICE_ID] = it }
+            edgeTtsStyle?.let { prefs[Keys.EDGE_TTS_STYLE] = EdgeTtsStylePreset.fromName(it).name }
+            edgeTtsStyleIntensity?.let { prefs[Keys.EDGE_TTS_STYLE_INTENSITY] = it.coerceIn(0.5f, 2.0f) }
+            edgeTtsRatePercent?.let { prefs[Keys.EDGE_TTS_RATE_PERCENT] = it.coerceIn(-50, 100) }
+            edgeTtsPitchHz?.let { prefs[Keys.EDGE_TTS_PITCH_HZ] = it.coerceIn(-40, 40) }
+            edgeTtsVolumePercent?.let { prefs[Keys.EDGE_TTS_VOLUME_PERCENT] = it.coerceIn(-50, 50) }
             systemVoiceName?.let { prefs[Keys.SYSTEM_VOICE_NAME] = it }
             azureApiKey?.let { prefs[Keys.AZURE_KEY] = it.trim() }
             azureRegion?.let { prefs[Keys.AZURE_REGION] = it.trim().ifEmpty { "eastasia" } }

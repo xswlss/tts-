@@ -297,6 +297,21 @@ class BookRepository(
         }
     }
 
+    suspend fun saveChapterAudioProgress(
+        bookId: String,
+        chapterIndex: Int,
+        positionMs: Long,
+        paragraphIndex: Int
+    ) = withContext(Dispatchers.IO) {
+        database.chapterDao().updateChapterAudioProgress(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            positionMs = positionMs.coerceAtLeast(0L),
+            paragraphIndex = paragraphIndex.coerceAtLeast(0),
+            updatedAt = System.currentTimeMillis()
+        )
+    }
+
     suspend fun saveProgress(
         bookId: String,
         chapterIndex: Int,

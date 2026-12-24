@@ -1439,11 +1439,14 @@ app.post("/api/tts/edge", deviceAuthMiddleware, async (req: Request, res: Respon
       typeof req.body?.voice === "string" && req.body.voice.trim()
         ? req.body.voice.trim()
         : "zh-CN-XiaoxiaoNeural";
+    const rate = typeof req.body?.rate === "string" ? req.body.rate : undefined;
+    const pitch = typeof req.body?.pitch === "string" ? req.body.pitch : undefined;
+    const volume = typeof req.body?.volume === "string" ? req.body.volume : undefined;
     if (!text.trim()) {
       res.status(400).json({ ok: false, error: "朗读文本不能为空" });
       return;
     }
-    const audioBuf = await synthesizeEdgeTts(text, voice);
+    const audioBuf = await synthesizeEdgeTts(text, voice, { rate, pitch, volume });
     res.setHeader("Content-Type", "audio/mpeg");
     res.setHeader("Content-Length", String(audioBuf.length));
     res.setHeader("Cache-Control", "private, max-age=3600");

@@ -230,7 +230,28 @@ function splitChunks(text: string, maxChars = 750): string[] {
 const audioCache = new Map<string, Buffer>();
 const MAX_CACHE_ENTRIES = 40;
 
-async function synthChunkOnce(text: string, voiceId: string, format = DEFAULT_FORMAT): Promise<Buffer> {
+export interface EdgeTtsProsodyOptions {
+  rate?: string;
+  pitch?: string;
+  volume?: string;
+}
+
+function sanitizeProsodyAttr(raw: string | undefined, unit: "%" | "Hz", min: number, max: number): string {
+  const def = `+0${unit}`;
+  if (!raw || typeof raw !== "string") return def;
+  const m = raw.trim().match(/^([+-]?\d{1,3})(?:%|Hz)?$/i);
+  if (!m) return def;
+  const num = Math.max(min, Math.min(max, Number(m[1])));
+  if (!Number.isFinite(num)) return def;
+  return `${num >= 0 ? "+" : ""}${Math.round(num)}${unit}`;
+}
+
+function synthChunkOnce(
+  text: string,
+  voiceId: string,
+  prosody: { rate: string; pitch: string; volume: string },
+  format = DEFAULT_FORMAT
+): Promise<Buffer> {
   const connId = crypto.randomUUID().replace(/-/g, "");
   const reqId = crypto.randomUUID().replace(/-/g, "");
   const gec = generateSecMsGecV2();
@@ -276,7 +297,7 @@ async function synthChunkOnce(text: string, voiceId: string, format = DEFAULT_FO
         `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n` +
           `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>` +
           `<voice name='${formatVoiceName(voiceId)}'>` +
-          `<prosody pitch='+0Hz' rate='+0%' volume='+0%'>${escapeXml(text)}</prosody>` +
+          `<prosody pitch='${prosody.pitch}' rate='${prosody.rate}' volume='${prosody.volume}'>${escapeXml(text)}</prosody>` +
           `</voice></speak>`
       );
     });
@@ -307,19 +328,32 @@ async function synthChunkOnce(text: string, voiceId: string, format = DEFAULT_FO
   });
 }
 
-export async function synthesizeEdgeTts(rawText: string, voiceId = "zh-CN-XiaoxiaoNeural"): Promise<Buffer> {
+export async function synthesizeEdgeTts(
+  rawText: string,
+  voiceId = "zh-CN-XiaoxiaoNeural",
+  options?: EdgeTtsProsodyOptions
+): Promise<Buffer> {
   const text = (rawText ?? "").trim();
   if (!text) throw new Error("朗读文本不能为空");
   if (text.length > 5000) throw new Error("单次朗读文本过长（上限 5000 字）");
 
-  const cacheKey = crypto.createHash("md5").update(`${voiceId}|${text}`).digest("hex");
+  const prosody = {
+    rate: sanitizeProsodyAttr(options?.rate, "%", -60, 100),
+    pitch: sanitizeProsodyAttr(options?.pitch, "Hz", -50, 50),
+    volume: sanitizeProsodyAttr(options?.volume, "%", -60, 60),
+  };
+
+  const cacheKey = crypto
+    .createHash("md5")
+    .update(`${voiceId}|${prosody.rate}|${prosody.pitch}|${prosody.volume}|${text}`)
+    .digest("hex");
   const cached = audioCache.get(cacheKey);
   if (cached) return cached;
 
   const parts = splitChunks(text, 750);
   const buffers: Buffer[] = [];
   for (const p of parts) {
-    buffers.push(await synthChunkOnce(p, voiceId));
+    buffers.push(await synthChunkOnce(p, voiceId, prosody));
   }
   const result = Buffer.concat(buffers);
   if (audioCache.size >= MAX_CACHE_ENTRIES) {

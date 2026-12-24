@@ -846,6 +846,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateTtsConfig(
         engineType: TtsEngineType? = null,
         neuralVoiceId: String? = null,
+        edgeTtsStyle: String? = null,
+        edgeTtsStyleIntensity: Float? = null,
+        edgeTtsRatePercent: Int? = null,
+        edgeTtsPitchHz: Int? = null,
+        edgeTtsVolumePercent: Int? = null,
         systemVoiceName: String? = null,
         azureKey: String? = null,
         azureRegion: String? = null,
@@ -869,6 +874,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.preferences.updateTtsSettings(
                 engineType = engineType,
                 neuralVoiceId = neuralVoiceId,
+                edgeTtsStyle = edgeTtsStyle,
+                edgeTtsStyleIntensity = edgeTtsStyleIntensity,
+                edgeTtsRatePercent = edgeTtsRatePercent,
+                edgeTtsPitchHz = edgeTtsPitchHz,
+                edgeTtsVolumePercent = edgeTtsVolumePercent,
                 systemVoiceName = systemVoiceName,
                 azureApiKey = azureKey,
                 azureRegion = azureRegion,

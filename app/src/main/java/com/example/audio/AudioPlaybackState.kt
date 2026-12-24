@@ -1,5 +1,6 @@
 package com.example.audio
 
+import com.example.data.local.EdgeTtsStylePreset
 import com.example.data.local.SleepTimerMode
 import com.example.data.local.TtsEngineType
 
@@ -39,6 +40,11 @@ data class AudioPlaybackState(
     val voiceId: String = "zh-CN-XiaoxiaoNeural",
     val voiceDisplayName: String = "晓晓 · 甜美清脆",
     val speechRate: Float = 1.0f,
+    val edgeTtsStyle: String = EdgeTtsStylePreset.DEFAULT.name,
+    val edgeTtsStyleIntensity: Float = 1.0f,
+    val edgeTtsRatePercent: Int = 0,
+    val edgeTtsPitchHz: Int = 0,
+    val edgeTtsVolumePercent: Int = 0,
     val sleepTimerMode: SleepTimerMode = SleepTimerMode.OFF,
     val sleepRemainingSeconds: Int = 0,
     val errorMessage: String? = null,

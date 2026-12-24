@@ -35,6 +35,9 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
     fun synthesize(
         rawText: String,
         voiceId: String,
+        rate: String = "+0%",
+        pitch: String = "+0Hz",
+        volume: String = "+0%",
         outputFormat: String = DEFAULT_OUTPUT_FORMAT
     ): ByteArray {
         val cleaned = sanitizeText(rawText)
@@ -42,12 +45,12 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
 
         val chunks = splitIntoSafeChunks(cleaned, MAX_CHUNK_CHARS)
         if (chunks.size == 1) {
-            return synthesizeChunkWithRetry(chunks[0], voiceId, outputFormat)
+            return synthesizeChunkWithRetry(chunks[0], voiceId, rate, pitch, volume, outputFormat)
         }
 
         val combined = ByteArrayOutputStream()
         for (chunk in chunks) {
-            val part = synthesizeChunkWithRetry(chunk, voiceId, outputFormat)
+            val part = synthesizeChunkWithRetry(chunk, voiceId, rate, pitch, volume, outputFormat)
             if (part.isNotEmpty()) {
                 combined.write(part)
             }
@@ -58,12 +61,15 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
     private fun synthesizeChunkWithRetry(
         text: String,
         voiceId: String,
+        rate: String,
+        pitch: String,
+        volume: String,
         outputFormat: String
     ): ByteArray {
         var lastError: Throwable? = null
         for (attempt in 0 until 2) {
             try {
-                return synthesizeOnce(text, voiceId, outputFormat)
+                return synthesizeOnce(text, voiceId, rate, pitch, volume, outputFormat)
             } catch (skew: ClockSkewRetryException) {
                 lastError = skew
             } catch (e: Throwable) {
@@ -81,6 +87,9 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
     private fun synthesizeOnce(
         text: String,
         voiceId: String,
+        rate: String,
+        pitch: String,
+        volume: String,
         outputFormat: String
     ): ByteArray {
         val connectionId = uuidHex()
@@ -127,7 +136,7 @@ class EdgeTtsClient(private val httpClient: OkHttpClient) {
                 val ssmlBody = buildString {
                     append("<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>")
                     append("<voice name='").append(fullVoiceName).append("'>")
-                    append("<prosody pitch='+0Hz' rate='+0%' volume='+0%'>")
+                    append("<prosody pitch='").append(pitch).append("' rate='").append(rate).append("' volume='").append(volume).append("'>")
                     append(escapedText)
                     append("</prosody></voice></speak>")
                 }

@@ -90,7 +90,8 @@ interface ChapterDao {
         """
         SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached,
                hasCloudAudio, audioDurationMs, audioVoiceLabel, audioLocalPath,
-               NULL as audioAlignmentJson, audioAlignmentMode
+               NULL as audioAlignmentJson, audioAlignmentMode,
+               lastAudioPositionMs, lastAudioParagraphIndex, lastAudioUpdatedAt
         FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
         """
     )
@@ -100,7 +101,8 @@ interface ChapterDao {
         """
         SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached,
                hasCloudAudio, audioDurationMs, audioVoiceLabel, audioLocalPath,
-               NULL as audioAlignmentJson, audioAlignmentMode
+               NULL as audioAlignmentJson, audioAlignmentMode,
+               lastAudioPositionMs, lastAudioParagraphIndex, lastAudioUpdatedAt
         FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
         """
     )
@@ -145,6 +147,23 @@ interface ChapterDao {
 
     @Query("UPDATE chapters SET audioLocalPath = NULL WHERE bookId = :bookId AND chapterIndex = :chapterIndex")
     suspend fun clearChapterAudioLocalPath(bookId: String, chapterIndex: Int)
+
+    @Query(
+        """
+        UPDATE chapters
+        SET lastAudioPositionMs = :positionMs,
+            lastAudioParagraphIndex = :paragraphIndex,
+            lastAudioUpdatedAt = :updatedAt
+        WHERE bookId = :bookId AND chapterIndex = :chapterIndex
+        """
+    )
+    suspend fun updateChapterAudioProgress(
+        bookId: String,
+        chapterIndex: Int,
+        positionMs: Long,
+        paragraphIndex: Int,
+        updatedAt: Long = System.currentTimeMillis()
+    )
 
     @Query("UPDATE chapters SET audioLocalPath = NULL WHERE bookId = :bookId AND chapterIndex IN (:chapterIndices)")
     suspend fun clearChaptersAudioLocalPaths(bookId: String, chapterIndices: List<Int>)

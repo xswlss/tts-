@@ -5,9 +5,11 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.example.data.local.ActivitySessionType
 import com.example.data.local.AppPreferences
+import com.example.data.local.EdgeTtsStylePreset
 import com.example.data.local.SleepTimerMode
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
+import java.util.concurrent.ConcurrentHashMap
 import com.example.data.parser.TextSegmenter
 import com.example.data.repository.BookRepository
 import com.example.data.repository.ResolvedChapterAudio
@@ -53,7 +55,10 @@ class TtsPlaybackController(
     private var currentTimeline: ChapterAudioTimeline? = null
     private var activeResolvedAudio: ResolvedChapterAudio? = null
     private var lastSavedParagraph: Int = -1
+    private var lastSavedChapterSecond: Long = -1L
     private var lastProgressSaveAt: Long = 0L
+    // In-memory cache of per-chapter (positionMs, paragraphIndex) so rapid chapter switches never read stale DB rows
+    private val chapterProgressCache = ConcurrentHashMap<String, Pair<Long, Int>>()
 
     private var activeListeningSessionId: Long = 0L
     private var activeListeningBookId: String = ""
@@ -78,6 +83,11 @@ class TtsPlaybackController(
                         engineType = prefs.ttsEngineType,
                         voiceId = if (prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP) prefs.customTtsVoice else prefs.neuralVoiceId,
                         speechRate = prefs.ttsSpeechRate,
+                        edgeTtsStyle = prefs.edgeTtsStyle,
+                        edgeTtsStyleIntensity = prefs.edgeTtsStyleIntensity,
+                        edgeTtsRatePercent = prefs.edgeTtsRatePercent,
+                        edgeTtsPitchHz = prefs.edgeTtsPitchHz,
+                        edgeTtsVolumePercent = prefs.edgeTtsVolumePercent,
                         voiceDisplayName = resolveVoiceDisplayName(prefs, current.availableSystemVoices),
                         availableEngines = availableEngines
                     )
@@ -97,9 +107,15 @@ class TtsPlaybackController(
                     ?: "系统默认语音"
             }
             TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.AZURE_SPEECH -> {
-                TtsVoicePresets.neuralVoices.firstOrNull { it.id == prefs.neuralVoiceId }
+                val baseName = TtsVoicePresets.neuralVoices.firstOrNull { it.id == prefs.neuralVoiceId }
                     ?.let { "${it.name} · ${it.tomatoTag.substringBefore(" ·")}" }
                     ?: prefs.neuralVoiceId
+                val stylePreset = EdgeTtsStylePreset.fromName(prefs.edgeTtsStyle)
+                if (stylePreset != EdgeTtsStylePreset.DEFAULT) {
+                    "$baseName · ${stylePreset.displayName}"
+                } else {
+                    baseName
+                }
             }
             TtsEngineType.CUSTOM_HTTP -> {
                 val name = prefs.customTtsName.ifBlank { "自定义接口" }
@@ -109,15 +125,43 @@ class TtsPlaybackController(
         }
     }
 
+    private fun chapterProgressKey(bookId: String, chapterIndex: Int): String = "$bookId#$chapterIndex"
+
+    private fun persistCurrentChapterAudioProgress(resetToZero: Boolean = false) {
+        val s = _state.value
+        if (!s.isActive || s.bookId.isBlank()) return
+        val key = chapterProgressKey(s.bookId, s.chapterIndex)
+        val dur = s.audioDurationMs.coerceAtLeast(currentTimeline?.totalDurationMs ?: 0L)
+        val rawPosMs = when {
+            resetToZero -> 0L
+            s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO -> {
+                if (dur > 3_000L && s.audioPositionMs >= dur - 1_500L) 0L
+                else s.audioPositionMs.coerceAtLeast(0L)
+            }
+            else -> chapterProgressCache[key]?.first ?: 0L
+        }
+        val paraIdx = if (resetToZero) 0 else s.currentParagraphIndex.coerceAtLeast(0)
+        chapterProgressCache[key] = rawPosMs to paraIdx
+        scope.launch {
+            repository.saveChapterAudioProgress(
+                bookId = s.bookId,
+                chapterIndex = s.chapterIndex,
+                positionMs = rawPosMs,
+                paragraphIndex = paraIdx
+            )
+        }
+    }
+
     fun startBookPlayback(
         bookId: String,
         chapterIndex: Int? = null,
         paragraphIndex: Int? = null
     ) {
         scope.launch {
+            persistCurrentChapterAudioProgress()
             val book = repository.getBookById(bookId) ?: return@launch
             val targetChapter = (chapterIndex ?: book.currentChapterIndex).coerceAtLeast(0)
-            val targetParagraph = (paragraphIndex ?: book.currentParagraphIndex).coerceAtLeast(0)
+            val fallbackParagraph = (paragraphIndex ?: book.currentParagraphIndex).coerceAtLeast(0)
 
             _state.update {
                 it.copy(
@@ -133,24 +177,49 @@ class TtsPlaybackController(
                 )
             }
 
-            loadAndPlayChapter(book.id, targetChapter, targetParagraph, autoStart = true)
+            loadAndPlayChapter(
+                bookId = book.id,
+                chapterIndex = targetChapter,
+                explicitStartParagraph = paragraphIndex,
+                fallbackParagraph = fallbackParagraph,
+                autoStart = true,
+                resumeSavedChapterProgress = (paragraphIndex == null)
+            )
         }
     }
 
     private suspend fun loadAndPlayChapter(
         bookId: String,
         chapterIndex: Int,
-        startParagraph: Int,
-        autoStart: Boolean
+        explicitStartParagraph: Int? = null,
+        fallbackParagraph: Int = 0,
+        autoStart: Boolean = true,
+        resumeSavedChapterProgress: Boolean = true
     ) {
         currentTimeline = null
         activeResolvedAudio = null
         lastSavedParagraph = -1
+        lastSavedChapterSecond = -1L
 
         val result = repository.loadChapterContent(bookId, chapterIndex)
         result.onSuccess { chapter ->
             val paragraphs = TextSegmenter.splitParagraphs(chapter.content)
-            val safePara = startParagraph.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
+            val maxParaIdx = (paragraphs.size - 1).coerceAtLeast(0)
+            val cached = chapterProgressCache[chapterProgressKey(bookId, chapterIndex)]
+            val savedPosMs = (cached?.first ?: chapter.lastAudioPositionMs).coerceAtLeast(0L)
+            val savedParaIdx = (cached?.second ?: chapter.lastAudioParagraphIndex).coerceIn(0, maxParaIdx)
+
+            val initialPara = when {
+                explicitStartParagraph != null -> explicitStartParagraph.coerceIn(0, maxParaIdx)
+                resumeSavedChapterProgress && savedParaIdx > 0 -> savedParaIdx
+                else -> fallbackParagraph.coerceIn(0, maxParaIdx)
+            }
+            val resumePosMs = if (explicitStartParagraph == null && resumeSavedChapterProgress && savedPosMs > 0L) {
+                savedPosMs
+            } else {
+                0L
+            }
+
             val book = repository.getBookById(bookId)
             val totalChapters = book?.totalChapters ?: _state.value.totalChapters
             val prefs = repository.preferences.preferencesFlow.first()
@@ -162,11 +231,11 @@ class TtsPlaybackController(
                     chapterTitle = chapter.title,
                     totalChapters = totalChapters,
                     paragraphs = paragraphs,
-                    currentParagraphIndex = safePara,
+                    currentParagraphIndex = initialPara,
                     activeHighlightStart = 0,
-                    activeHighlightEnd = paragraphs.getOrNull(safePara)?.length ?: 0,
-                    audioPositionMs = 0L,
-                    audioDurationMs = 0L,
+                    activeHighlightEnd = paragraphs.getOrNull(initialPara)?.length ?: 0,
+                    audioPositionMs = resumePosMs,
+                    audioDurationMs = chapter.audioDurationMs.coerceAtLeast(0L),
                     playbackMode = AudioPlaybackMode.TTS_STREAM,
                     isExactTimelineAligned = false,
                     activeSourceBadge = "",
@@ -193,7 +262,9 @@ class TtsPlaybackController(
                     chapterTitle = chapter.title,
                     totalChapters = totalChapters,
                     paragraphs = paragraphs,
-                    startParagraph = safePara,
+                    startParagraph = initialPara,
+                    savedPositionMs = resumePosMs,
+                    explicitStartParagraph = explicitStartParagraph,
                     resolvedAudio = resolvedAudio,
                     prefs = prefs
                 )
@@ -221,6 +292,8 @@ class TtsPlaybackController(
         totalChapters: Int,
         paragraphs: List<String>,
         startParagraph: Int,
+        savedPositionMs: Long,
+        explicitStartParagraph: Int?,
         resolvedAudio: ResolvedChapterAudio,
         prefs: AppPreferences
     ) {
@@ -233,7 +306,20 @@ class TtsPlaybackController(
         )
         currentTimeline = initialTimeline
 
-        val startMs = if (startParagraph > 0) initialTimeline.startMsForParagraph(startParagraph) else 0L
+        val safeSavedMs = if (savedPositionMs > 0L) {
+            val totalDur = initialTimeline.totalDurationMs
+            if (totalDur > 3_000L && savedPositionMs >= totalDur - 1_500L) 0L else savedPositionMs
+        } else {
+            0L
+        }
+        val startMs = when {
+            explicitStartParagraph != null && explicitStartParagraph > 0 ->
+                initialTimeline.startMsForParagraph(explicitStartParagraph)
+            safeSavedMs > 0L -> safeSavedMs
+            startParagraph > 0 -> initialTimeline.startMsForParagraph(startParagraph)
+            else -> 0L
+        }
+        lastSavedChapterSecond = startMs / 1000L
         val initSeg = initialTimeline.findSegmentAt(startMs)
         val alignBadge = if (initialTimeline.isExactAligned) "精准时间轴" else "智能语速对齐"
         val badge = "${resolvedAudio.voiceLabel.ifBlank { "云端音轨" }} · $alignBadge"
@@ -326,6 +412,19 @@ class TtsPlaybackController(
         }
 
         val now = System.currentTimeMillis()
+        val posSec = posMs / 1000L
+        if (posSec != lastSavedChapterSecond) {
+            lastSavedChapterSecond = posSec
+            chapterProgressCache[chapterProgressKey(s.bookId, s.chapterIndex)] = posMs to newPara
+            scope.launch {
+                repository.saveChapterAudioProgress(
+                    bookId = s.bookId,
+                    chapterIndex = s.chapterIndex,
+                    positionMs = posMs,
+                    paragraphIndex = newPara
+                )
+            }
+        }
         if (newPara != lastSavedParagraph && (now - lastProgressSaveAt >= 3000L || lastSavedParagraph < 0)) {
             lastSavedParagraph = newPara
             lastProgressSaveAt = now
@@ -338,11 +437,13 @@ class TtsPlaybackController(
     private fun handleChapterAudioCompleted() {
         val s = _state.value
         if (!s.isPlaying) return
+        // Reset finished chapter progress to 0 so re-entering it later starts cleanly from the beginning
+        persistCurrentChapterAudioProgress(resetToZero = true)
         if (s.sleepTimerMode == SleepTimerMode.END_OF_CHAPTER) {
             pause()
             _state.update { it.copy(sleepTimerMode = SleepTimerMode.OFF) }
         } else {
-            nextChapter()
+            nextChapter(saveOutgoingProgress = false)
         }
     }
 
@@ -371,6 +472,7 @@ class TtsPlaybackController(
 
     fun pause() {
         val s = _state.value
+        persistCurrentChapterAudioProgress()
         if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && engineManager.isChapterAudioActive) {
             engineManager.pauseChapterAudio()
         } else {
@@ -381,6 +483,7 @@ class TtsPlaybackController(
     }
 
     fun stopAndDismiss() {
+        persistCurrentChapterAudioProgress()
         engineManager.stopCurrent()
         stopListeningTracker(exitedBook = true)
         cancelSleepTimer()
@@ -419,6 +522,7 @@ class TtsPlaybackController(
                     )
                 }
                 engineManager.seekChapterAudio(targetMs)
+                persistCurrentChapterAudioProgress()
                 if (!s.isPlaying) resume()
                 return
             }
@@ -432,6 +536,7 @@ class TtsPlaybackController(
                 errorMessage = null
             )
         }
+        persistCurrentChapterAudioProgress()
         playCurrentParagraph()
     }
 
@@ -451,7 +556,9 @@ class TtsPlaybackController(
                 errorMessage = null
             )
         }
+        lastSavedChapterSecond = clamped / 1000L
         engineManager.seekChapterAudio(clamped)
+        persistCurrentChapterAudioProgress()
     }
 
     fun stepAudioSeconds(deltaSec: Int) {
@@ -481,9 +588,12 @@ class TtsPlaybackController(
         }
     }
 
-    fun nextChapter() {
+    fun nextChapter(saveOutgoingProgress: Boolean = true) {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank()) return
+        if (saveOutgoingProgress) {
+            persistCurrentChapterAudioProgress()
+        }
         val next = s.chapterIndex + 1
         if (s.totalChapters > 0 && next >= s.totalChapters) {
             pause()
@@ -493,36 +603,71 @@ class TtsPlaybackController(
         scope.launch {
             engineManager.stopCurrent()
             _state.update { it.copy(isBuffering = true, errorMessage = null) }
-            loadAndPlayChapter(s.bookId, next, 0, autoStart = true)
+            loadAndPlayChapter(
+                bookId = s.bookId,
+                chapterIndex = next,
+                explicitStartParagraph = null,
+                fallbackParagraph = 0,
+                autoStart = true,
+                resumeSavedChapterProgress = true
+            )
         }
     }
 
     fun previousChapter() {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank()) return
+        persistCurrentChapterAudioProgress()
         val prev = (s.chapterIndex - 1).coerceAtLeast(0)
         scope.launch {
             engineManager.stopCurrent()
             _state.update { it.copy(isBuffering = true, errorMessage = null) }
-            loadAndPlayChapter(s.bookId, prev, 0, autoStart = true)
+            loadAndPlayChapter(
+                bookId = s.bookId,
+                chapterIndex = prev,
+                explicitStartParagraph = null,
+                fallbackParagraph = 0,
+                autoStart = true,
+                resumeSavedChapterProgress = true
+            )
         }
     }
 
     fun jumpToChapter(chapterIndex: Int) {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank()) return
+        persistCurrentChapterAudioProgress()
         val safeIdx = chapterIndex.coerceAtLeast(0)
         scope.launch {
             engineManager.stopCurrent()
             _state.update { it.copy(isBuffering = true, errorMessage = null) }
-            loadAndPlayChapter(s.bookId, safeIdx, 0, autoStart = true)
+            loadAndPlayChapter(
+                bookId = s.bookId,
+                chapterIndex = safeIdx,
+                explicitStartParagraph = null,
+                fallbackParagraph = 0,
+                autoStart = true,
+                resumeSavedChapterProgress = true
+            )
         }
     }
 
     suspend fun getCurrentBookChapters(): List<com.example.data.local.ChapterEntity> {
-        val bookId = _state.value.bookId
+        val s = _state.value
+        val bookId = s.bookId
         if (bookId.isBlank()) return emptyList()
-        return repository.getBookChapters(bookId)
+        persistCurrentChapterAudioProgress()
+        return repository.getBookChapters(bookId).map { ch ->
+            val cached = chapterProgressCache[chapterProgressKey(bookId, ch.chapterIndex)]
+            if (cached != null) {
+                ch.copy(
+                    lastAudioPositionMs = cached.first,
+                    lastAudioParagraphIndex = cached.second
+                )
+            } else {
+                ch
+            }
+        }
     }
 
     fun setSleepTimer(mode: SleepTimerMode) {
@@ -654,6 +799,8 @@ class TtsPlaybackController(
             )
             if (resolved != null) {
                 engineManager.stopCurrent()
+                val key = chapterProgressKey(s.bookId, s.chapterIndex)
+                val cachedPos = chapterProgressCache[key]?.first ?: 0L
                 startChapterAudioPlayback(
                     bookId = s.bookId,
                     chapterIndex = s.chapterIndex,
@@ -661,6 +808,8 @@ class TtsPlaybackController(
                     totalChapters = s.totalChapters,
                     paragraphs = s.paragraphs,
                     startParagraph = s.currentParagraphIndex,
+                    savedPositionMs = cachedPos,
+                    explicitStartParagraph = if (cachedPos > 0L) null else s.currentParagraphIndex,
                     resolvedAudio = resolved,
                     prefs = prefs
                 )
@@ -676,6 +825,43 @@ class TtsPlaybackController(
         scope.launch {
             repository.preferences.updateTtsSettings(speechRate = rounded)
         }
+    }
+
+    fun updateEdgeVoiceTuning(
+        style: String? = null,
+        styleIntensity: Float? = null,
+        ratePercent: Int? = null,
+        pitchHz: Int? = null,
+        volumePercent: Int? = null,
+        replayNow: Boolean = true
+    ) {
+        scope.launch {
+            repository.preferences.updateTtsSettings(
+                edgeTtsStyle = style,
+                edgeTtsStyleIntensity = styleIntensity,
+                edgeTtsRatePercent = ratePercent,
+                edgeTtsPitchHz = pitchHz,
+                edgeTtsVolumePercent = volumePercent
+            )
+            val s = _state.value
+            if (replayNow && s.isActive && s.isPlaying &&
+                s.playbackMode == AudioPlaybackMode.TTS_STREAM &&
+                (s.engineType == TtsEngineType.EDGE_TTS_PROXY || s.engineType == TtsEngineType.AZURE_SPEECH)
+            ) {
+                playCurrentParagraph()
+            }
+        }
+    }
+
+    fun resetEdgeVoiceTuning(replayNow: Boolean = true) {
+        updateEdgeVoiceTuning(
+            style = EdgeTtsStylePreset.DEFAULT.name,
+            styleIntensity = 1.0f,
+            ratePercent = 0,
+            pitchHz = 0,
+            volumePercent = 0,
+            replayNow = replayNow
+        )
     }
 
     private fun playCurrentParagraph(forceSystemFallback: Boolean = false) {
@@ -699,6 +885,10 @@ class TtsPlaybackController(
 
         scope.launch {
             repository.saveProgress(s.bookId, s.chapterIndex, idx, 0)
+            val key = chapterProgressKey(s.bookId, s.chapterIndex)
+            val keepPosMs = chapterProgressCache[key]?.first ?: 0L
+            chapterProgressCache[key] = keepPosMs to idx
+            repository.saveChapterAudioProgress(s.bookId, s.chapterIndex, keepPosMs, idx)
             val prefs = repository.preferences.preferencesFlow.first()
             val badge = when {
                 forceSystemFallback -> "在线接口异常 · 已切系统语音兜底"
@@ -751,10 +941,12 @@ class TtsPlaybackController(
             playCurrentParagraph()
         } else {
             if (s.sleepTimerMode == SleepTimerMode.END_OF_CHAPTER) {
+                persistCurrentChapterAudioProgress(resetToZero = true)
                 pause()
                 _state.update { it.copy(sleepTimerMode = SleepTimerMode.OFF) }
             } else {
-                nextChapter()
+                persistCurrentChapterAudioProgress(resetToZero = true)
+                nextChapter(saveOutgoingProgress = false)
             }
         }
     }
