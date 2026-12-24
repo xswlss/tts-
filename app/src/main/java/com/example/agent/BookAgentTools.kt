@@ -106,6 +106,8 @@ class BookAgentTools(
         .followSslRedirects(true)
         .build()
 
+    private val searchEngine = BookSearchEngine(crawlClient, gson)
+
     // Fast short-timeout client for concurrent pre-probing candidate novel mirrors
     private val probeClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
@@ -118,7 +120,9 @@ class BookAgentTools(
     fun humanLabel(toolName: String): String = when (toolName) {
         "web_search" -> "全网联网搜索"
         "search_novel_sources" -> "并发探活找可用书源"
-        "discover_books_by_tags" -> "按标签全网发现新书"
+        "discover_books_by_tags" -> "按真实标签发现书籍/漫画"
+        "search_comics_and_mirrors" -> "搜漫画与镜像/盗版书源"
+        "crawl_fanqie_novel" -> "番茄解码直抓（含镜像补全）"
         "search_book_sources" -> "自定义书源检索"
         "fetch_webpage" -> "智能解析网页与目录"
         "crawl_novel_to_local" -> "按站点/书源规则爬书"
@@ -142,14 +146,45 @@ class BookAgentTools(
         arr.add(
             fnTool(
                 name = "discover_books_by_tags",
-                description = "按题材、风格、流派或完本状态等【多标签】全网找新书！会自动检索已导入书源的分类发现页（exploreUrl）与全网高口碑书单，按标签重合度排序、过滤排除标签，并提取真实候选书名与来源。当用户按标签/类型求推书（如「无限流+悬疑+完本」「玄幻+无女主」）时首选调用！",
+                description = "【按真实标签搜书引擎】直接对接番茄小说260官方标签书库、晋江文学城精准分类书库、Bangumi真实Tag库、MangaDex 77标签中文漫画库及已导入 Legado 书源分类页！例如传 tags=['纯爱'] 会拉出真正打着纯爱标签的高口碑小说和漫画（绝不是标题凑字搜索）。支持小说/漫画/电子书类型与完结过滤。",
                 props = mapOf(
-                    "tags" to propArray("string", "必填：要匹配的标签列表，例如 ['无限流', '悬疑', '智斗']"),
-                    "status" to prop("string", "可选：连载状态筛选，any（默认不限）| completed（完本）| ongoing（连载）"),
+                    "tags" to propArray("string", "必填：要匹配的真实标签列表，例如 ['纯爱']、['无限流', '悬疑']、['百合']、['无CP']、['甜宠']"),
+                    "media_type" to prop("string", "可选：媒介类型，all（默认，小说+漫画）| novel（仅小说）| comic（仅漫画）| ebook（电子书直链）"),
+                    "status" to prop("string", "可选：连载状态筛选，any（默认不限）| completed（完本/完结）| ongoing（连载）"),
+                    "sort" to prop("string", "可选：排序方式，hot（默认最热）| rating（高分）| new（最新）"),
+                    "page" to prop("integer", "可选：页码，默认 1（换一批传 2, 3...）"),
                     "exclude_tags" to propArray("string", "可选：要排雷/排除的标签，例如 ['后宫', '虐主']"),
-                    "max_results" to prop("integer", "返回候选书籍条数，默认 10，最大 18")
+                    "max_results" to prop("integer", "返回候选书籍条数，默认 14，最大 25")
                 ),
                 required = listOf("tags")
+            )
+        )
+        arr.add(
+            fnTool(
+                name = "crawl_fanqie_novel",
+                description = "【番茄小说正文直抓引擎】传入番茄 book_id、fanqienovel.com/page/... 链接或书名，直接解析明文目录与章节，并用内置 dc027189e0ba4cd 字体解码器100%离线还原明文正文存入本地书架！开启 mirror_fallback=true（默认）时，若番茄后段章节在网页端被截断成200字试读，自动全网搜同名镜像站按章对齐补抓完整正文！",
+                props = mapOf(
+                    "book_id" to prop("string", "番茄小说数字 book_id 或 fanqienovel.com/page/... 链接（若只知道书名可留空并传 title）"),
+                    "title" to prop("string", "可选：书名（当未提供 book_id 时自动在全网定位该书的番茄 book_id）"),
+                    "start_chapter" to prop("integer", "起始章节索引（0 表示第 1 章，默认 0）"),
+                    "max_chapters" to prop("integer", "本次最多抓取章数（默认 30，上限 300）"),
+                    "mirror_fallback" to prop("boolean", "遇番茄网页端后段200字试读截断时，是否自动切镜像站补齐完整章节（默认 true）"),
+                    "append_to_book_id" to prop("string", "可选：传入已有本地 bookId 时，将新抓章节追加到该书末尾"),
+                    "category" to prop("string", "分类标签，默认 '番茄直抓'")
+                )
+            )
+        )
+        arr.add(
+            fnTool(
+                name = "search_comics_and_mirrors",
+                description = "【漫画与镜像/盗版书专搜引擎】同时检索 MangaDex 中文漫画、Bangumi 漫画、中文免费漫画镜像站、镜像电子书/盗版小说站与 Gutendex 直链书库，支持按关键词或标签搜索漫画与全网镜像电子书。",
+                props = mapOf(
+                    "query" to prop("string", "书名、漫画名或题材关键词"),
+                    "tags" to propArray("string", "可选：漫画/书源标签，例如 ['纯爱'] 或 ['百合']"),
+                    "target_type" to prop("string", "检索目标：all（默认）| comic（漫画与漫画镜像站）| mirror_ebook（镜像书/盗版TXT/EPUB站）"),
+                    "max_results" to prop("integer", "返回条数，默认 12，上限 20")
+                ),
+                required = listOf("query")
             )
         )
         arr.add(
@@ -382,6 +417,8 @@ class BookAgentTools(
 
             when (toolName) {
                 "discover_books_by_tags" -> execDiscoverBooksByTags(args, onStatusUpdate)
+                "crawl_fanqie_novel" -> execCrawlFanqieNovel(args, onStatusUpdate)
+                "search_comics_and_mirrors" -> execSearchComicsAndMirrors(args, onStatusUpdate)
                 "search_book_sources" -> execSearchBookSources(args, onStatusUpdate)
                 "web_search" -> execWebSearch(args, onStatusUpdate)
                 "search_novel_sources" -> execSearchNovelSources(args, onStatusUpdate)
@@ -403,25 +440,54 @@ class BookAgentTools(
         }
     }
 
-    // ==================== 0A. Discover New Books by Multi-Tags (Imported Sources + Web Booklists) ====================
+    // ==================== 0A. Discover New Books by Real Platform Tags (Fanqie/JJWXC/Bangumi/MangaDex + Legado Sources) ====================
     private suspend fun execDiscoverBooksByTags(args: JsonObject, onStatus: (String) -> Unit): String {
         val rawTags = args.stringList("tags")
-        require(rawTags.isNotEmpty()) { "请至少提供一个标签 tags，例如 ['无限流', '悬疑']" }
+        require(rawTags.isNotEmpty()) { "请至少提供一个标签 tags，例如 ['纯爱'] 或 ['无限流', '悬疑']" }
+        val mediaType = args.str("media_type").lowercase(Locale.US).ifBlank { "all" }
         val status = args.str("status").lowercase(Locale.US).ifBlank { "any" }
+        val sort = args.str("sort").lowercase(Locale.US).ifBlank { "hot" }
+        val page = args.int("page", 1).coerceAtLeast(1)
         val excludeTags = args.stringList("exclude_tags")
-        val maxResults = args.int("max_results", 10).coerceIn(3, 18)
+        val maxResults = args.int("max_results", 14).coerceIn(3, 25)
 
-        val statusKeyword = when (status) {
-            "completed", "完本", "完结" -> "完本"
-            "ongoing", "连载" -> "连载"
+        val engineStatus = when (status) {
+            "completed", "finished", "完本", "完结" -> "finished"
+            "ongoing", "serial", "连载" -> "ongoing"
+            else -> "all"
+        }
+        val statusKeyword = when (engineStatus) {
+            "finished" -> "完本"
+            "ongoing" -> "连载"
             else -> ""
         }
         val effectiveTags = (rawTags + listOfNotNull(statusKeyword.takeIf { it.isNotBlank() })).distinct()
 
-        // Step 1: Query matching exploreUrl categories from enabled custom Legado book sources
+        // Step 1 (Primary): Real Structured Tag Databases (Fanqie 260 tags + JJWXC bookbase + Bangumi real tags + MangaDex 77 tags)
+        val structuredResult = runCatching {
+            searchEngine.discoverByTags(
+                tags = rawTags,
+                mediaType = mediaType,
+                status = engineStatus,
+                sort = sort,
+                page = page,
+                limit = maxResults,
+                onStatus = onStatus
+            )
+        }.getOrNull()
+
+        @Suppress("UNCHECKED_CAST")
+        val rawPlatformBooks = (structuredResult?.get("books") as? List<Map<String, Any>>).orEmpty()
+        val platformBooks = rawPlatformBooks.filter { b ->
+            if (excludeTags.isEmpty()) return@filter true
+            val combined = "${b["title"]} ${b["tags"]} ${b["summary"]}".lowercase(Locale.US)
+            excludeTags.none { ex -> combined.contains(ex.lowercase(Locale.US)) }
+        }
+
+        // Step 2: Query matching exploreUrl categories from enabled custom Legado book sources
         val sourceHits = mutableListOf<Map<String, Any>>()
         val enabledSources = bookSourceStore.getEnabledSources()
-        if (enabledSources.isNotEmpty()) {
+        if (enabledSources.isNotEmpty() && mediaType != "comic") {
             onStatus("正在检索已导入书源的分类发现页（${effectiveTags.joinToString("/")}）...")
             val explored = queryBookSourcesByTags(enabledSources, effectiveTags, limitPerSource = 8)
             for (item in explored) {
@@ -442,52 +508,389 @@ class BookAgentTools(
             }
         }
 
-        // Step 2: Run targeted multi-tag web discovery queries (booklists, rankings, genre hubs)
-        val tagQueryBase = effectiveTags.joinToString(" ")
-        val queries = listOf(
-            "$tagQueryBase 小说 推荐 书单",
-            "$tagQueryBase 高分 小说 排行 必看",
-            "$tagQueryBase 小说 笔趣阁 OR 全本小说网"
-        )
-        val webRawHits = mutableListOf<Map<String, String>>()
-        val seenUrls = mutableSetOf<String>()
-        for ((idx, q) in queries.withIndex()) {
-            onStatus("正在按标签全网搜书单 (${idx + 1}/${queries.size})：$q")
-            val hits = runMultiEngineSearch(q, 8, filterBookPollution = true).kept
-            for (h in hits) {
-                val u = h["url"].orEmpty()
-                if (u.isNotBlank() && seenUrls.add(u)) {
-                    webRawHits.add(h)
+        // Step 3 (Fallback only when structured real-tag databases returned < 4 results): targeted web booklists
+        val discoveredFromWeb = if (platformBooks.size + sourceHits.size < 4 && mediaType != "comic") {
+            val tagQueryBase = effectiveTags.joinToString(" ")
+            val queries = listOf(
+                "$tagQueryBase 小说 推荐 书单",
+                "$tagQueryBase 高分 小说 排行 必看"
+            )
+            val webRawHits = mutableListOf<Map<String, String>>()
+            val seenUrls = mutableSetOf<String>()
+            for ((idx, q) in queries.withIndex()) {
+                onStatus("结构化标签命中较少，补充检索书单 (${idx + 1}/${queries.size})：$q")
+                val hits = runMultiEngineSearch(q, 8, filterBookPollution = true).kept
+                for (h in hits) {
+                    val u = h["url"].orEmpty()
+                    if (u.isNotBlank() && seenUrls.add(u)) webRawHits.add(h)
                 }
             }
+            extractBookTitlesFromSearchResults(
+                results = webRawHits,
+                requestedTags = effectiveTags,
+                excludeTags = excludeTags,
+                limit = maxResults
+            )
+        } else {
+            emptyList()
         }
-
-        val discoveredFromWeb = extractBookTitlesFromSearchResults(
-            results = webRawHits,
-            requestedTags = effectiveTags,
-            excludeTags = excludeTags,
-            limit = maxResults
-        )
 
         return gson.toJson(
             mapOf(
                 "ok" to true,
                 "tags" to rawTags,
+                "mediaType" to mediaType,
                 "status" to status,
                 "excludeTags" to excludeTags,
+                "matchedPlatformTags" to (structuredResult?.get("matchedPlatformTags") ?: emptyList<String>()),
+                "sourceStats" to (structuredResult?.get("sourceStats") ?: emptyMap<String, Int>()),
+                "platformTagBooksCount" to platformBooks.size,
+                "platformTagBooks" to platformBooks.take(maxResults),
                 "importedSourceCount" to enabledSources.size,
                 "fromBookSourcesCount" to sourceHits.size,
                 "fromBookSources" to sourceHits.take(maxResults),
                 "webDiscoveredCount" to discoveredFromWeb.size,
                 "webDiscoveredBooks" to discoveredFromWeb,
-                "hint" to when {
-                    sourceHits.isNotEmpty() ->
-                        "已从导入的自定义书源分类页直接发现 ${sourceHits.size} 本可抓书籍，并从全网书单提取 ${discoveredFromWeb.size} 本推荐书。可直接向用户推荐清单，用户选定后对书源书可直接 fetch_webpage/crawl_novel_to_local，对书单书可调用 search_novel_sources 并发探活找源。"
-                    discoveredFromWeb.isNotEmpty() ->
-                        "已按标签提取 ${discoveredFromWeb.size} 本候选书单（当前未导入自定义书源）。请整理清晰书单给用户挑选，选定某本书后再调用 search_novel_sources 并发探活获取可用书源。"
-                    else ->
-                        "当前标签组合较冷门，建议减少 1-2 个限定标签再搜，或在设置中导入自定义书源获得精准分类发现。"
+                "hint" to "platformTagBooks 全部来自番茄260官方标签库、晋江分类书库、Bangumi真实Tag库、MangaDex漫画标签库（非标题凑字搜索）。番茄书可直接调用 crawl_fanqie_novel(book_id=...) 离线解码抓正文并自动镜像补全；晋江/Bangumi 书可用 search_novel_sources 并发探活找免费镜像或TXT直链；漫画可用 search_comics_and_mirrors 查在线源。"
+            )
+        )
+    }
+
+    // ==================== 0A-2. Direct Fanqie Novel Crawler with Built-in Font Decoder + Mirror Fallback ====================
+    private suspend fun execCrawlFanqieNovel(args: JsonObject, onStatus: (String) -> Unit): String {
+        var rawBookId = searchEngine.extractFanqieBookId(args.str("book_id"))
+        val titleHint = args.str("title")
+        val startIdx = args.int("start_chapter", 0).coerceAtLeast(0)
+        val maxChapters = args.int("max_chapters", 30).coerceIn(1, 300)
+        val mirrorFallback = args.bool("mirror_fallback", true)
+        val appendBookId = args.str("append_to_book_id")
+        val category = args.str("category").ifBlank { "番茄直抓" }
+
+        if (rawBookId.isBlank() && titleHint.isNotBlank()) {
+            onStatus("正在定位《$titleHint》的番茄小说 book_id...")
+            val hits = runMultiEngineSearch("site:fanqienovel.com/page $titleHint", 6, filterBookPollution = false).kept +
+                runMultiEngineSearch("fanqienovel $titleHint 番茄小说", 6, filterBookPollution = false).kept
+            rawBookId = hits.firstNotNullOfOrNull { h ->
+                searchEngine.extractFanqieBookId(h["url"].orEmpty()).takeIf { it.isNotBlank() }
+            }.orEmpty()
+        }
+        require(rawBookId.isNotBlank()) { "请提供番茄 book_id、fanqienovel.com/page/... 链接或准确的书名 title" }
+
+        onStatus("正在解析番茄小说目录与明文元信息 (#$rawBookId)...")
+        val detail = searchEngine.fetchFanqieBookDetail(rawBookId)
+        require(detail.chapters.isNotEmpty()) { "番茄页面未解析到章节目录，bookId=$rawBookId" }
+
+        val slice = detail.chapters.drop(startIdx).take(maxChapters)
+        require(slice.isNotEmpty()) { "start_chapter=$startIdx 超出番茄总章数 (${detail.chapters.size})" }
+
+        val existingBook = appendBookId.takeIf { it.isNotBlank() }?.let { repository.getBookById(it) }
+        val existingChapters = if (existingBook != null) {
+            repository.database.chapterDao().getAllChaptersOnce(existingBook.id)
+        } else {
+            emptyList()
+        }
+        val localBookId = existingBook?.id ?: "fanqie_${detail.bookId}"
+        val indexOffset = existingChapters.size
+
+        var mirrorCatalog: List<Pair<String, String>>? = null
+        var mirrorSiteName = ""
+        var mirrorSearchAttempted = false
+
+        val crawledChapters = mutableListOf<ChapterEntity>()
+        var fanqieDirectCount = 0
+        var mirrorFilledCount = 0
+        var truncatedKeptCount = 0
+        var failedCount = 0
+        var newWords = 0L
+
+        for ((offset, chMeta) in slice.withIndex()) {
+            onStatus("正在解码抓取番茄第 ${offset + 1}/${slice.size} 章：${chMeta.title}")
+            val fqRes = runCatching {
+                searchEngine.fetchFanqieChapterPlaintext(chMeta.itemId, chMeta.title)
+            }.getOrNull()
+
+            var finalBody = fqRes?.text.orEmpty()
+            var finalTitle = fqRes?.title?.ifBlank { chMeta.title } ?: chMeta.title
+            var sourceUrl = chMeta.url
+
+            if (fqRes != null && !fqRes.isTruncatedPreview && fqRes.wordCount >= 120) {
+                fanqieDirectCount++
+            } else if (mirrorFallback) {
+                if (!mirrorSearchAttempted) {
+                    mirrorSearchAttempted = true
+                    onStatus("检测到番茄网页后段试读截断，正在自动寻找《${detail.title}》完整镜像源补全...")
+                    val found = findBestMirrorCatalogForFanqie(detail.title, detail.author)
+                    if (found != null) {
+                        mirrorSiteName = found.first
+                        mirrorCatalog = found.second
+                    }
                 }
+                val mirrorUrl = mirrorCatalog?.let { findMatchingMirrorChapterUrl(it, chMeta.index, chMeta.title) }
+                if (mirrorUrl != null) {
+                    onStatus("正在从镜像源($mirrorSiteName)补全第 ${offset + 1}/${slice.size} 章：${chMeta.title}")
+                    val mirRes = crawlSingleChapterWithPagination(
+                        chUrl = mirrorUrl,
+                        chTitleHint = chMeta.title,
+                        referer = null,
+                        viaServer = false
+                    )
+                    if (!mirRes.blocked && mirRes.body.replace(Regex("\\s+"), "").length > finalBody.length + 120) {
+                        finalBody = mirRes.body
+                        finalTitle = mirRes.title.ifBlank { chMeta.title }
+                        sourceUrl = mirrorUrl
+                        mirrorFilledCount++
+                    } else if (finalBody.length >= 60) {
+                        truncatedKeptCount++
+                    }
+                } else if (finalBody.length >= 60) {
+                    truncatedKeptCount++
+                }
+            } else if (finalBody.length >= 60) {
+                truncatedKeptCount++
+            }
+
+            if (finalBody.replace(Regex("\\s+"), "").length < 30) {
+                failedCount++
+                continue
+            }
+
+            val wc = finalBody.count { !it.isWhitespace() }
+            newWords += wc
+            crawledChapters.add(
+                ChapterEntity(
+                    bookId = localBookId,
+                    chapterIndex = indexOffset + crawledChapters.size,
+                    title = finalTitle,
+                    remoteUrl = sourceUrl,
+                    content = finalBody,
+                    wordCount = wc,
+                    isCached = true
+                )
+            )
+            if (offset < slice.lastIndex) delay(160L)
+        }
+
+        require(crawledChapters.isNotEmpty()) { "未能抓取到有效番茄正文，请尝试用 search_novel_sources 换源" }
+
+        val now = System.currentTimeMillis()
+        val totalChaptersNow = existingChapters.size + crawledChapters.size
+        val totalWordsNow = (existingBook?.totalWordCount ?: 0L) + newWords
+        val descNote = buildString {
+            append("番茄直抓解密（官网直解 ${fanqieDirectCount} 章")
+            if (mirrorFilledCount > 0) append("，镜像源 $mirrorSiteName 补全 $mirrorFilledCount 章")
+            append("），共 $totalChaptersNow 章")
+            if (detail.description.isNotBlank()) append("。").append(detail.description.take(120))
+        }
+
+        val book = if (existingBook != null) {
+            existingBook.copy(
+                description = descNote,
+                totalWordCount = totalWordsNow,
+                totalChapters = totalChaptersNow,
+                lastReadTime = now
+            )
+        } else {
+            BookEntity(
+                id = localBookId,
+                title = detail.title,
+                author = detail.author,
+                coverColorSeed = abs(detail.title.hashCode()),
+                description = descNote,
+                sourceType = BookSourceType.LOCAL_TXT.name,
+                remoteBookUrl = detail.pageUrl,
+                totalWordCount = totalWordsNow,
+                totalChapters = totalChaptersNow,
+                lastReadTime = now,
+                addedTime = now,
+                category = category
+            )
+        }
+
+        repository.database.bookDao().upsertBook(book)
+        if (existingBook == null) {
+            repository.database.chapterDao().deleteChaptersForBook(localBookId)
+        }
+        repository.database.chapterDao().insertChapters(crawledChapters)
+
+        val nextStart = startIdx + slice.size
+        return gson.toJson(
+            mapOf(
+                "ok" to true,
+                "savedTo" to "手机本地书架",
+                "bookId" to localBookId,
+                "fanqieBookId" to detail.bookId,
+                "title" to detail.title,
+                "author" to detail.author,
+                "tags" to detail.tags,
+                "chaptersCrawled" to crawledChapters.size,
+                "fanqieDirectDecodedChapters" to fanqieDirectCount,
+                "mirrorSupplementedChapters" to mirrorFilledCount,
+                "mirrorSourceUsed" to mirrorSiteName,
+                "truncatedPreviewChapters" to truncatedKeptCount,
+                "failedChapters" to failedCount,
+                "totalCatalogLinks" to detail.chapters.size,
+                "hasMoreChapters" to (nextStart < detail.chapters.size),
+                "nextStartChapter" to if (nextStart < detail.chapters.size) nextStart else null,
+                "totalWordCount" to totalWordsNow
+            )
+        )
+    }
+
+    private fun findBestMirrorCatalogForFanqie(title: String, author: String): Pair<String, List<Pair<String, String>>>? {
+        val clean = NovelSiteRules.cleanBookTitle(title).ifBlank { title }
+        val q = if (author.isNotBlank() && author != "佚名") "\"$clean\" $author 笔趣阁 最新章节 目录" else "\"$clean\" 笔趣阁 最新章节 目录"
+        val hits = runMultiEngineSearch(q, 8, filterBookPollution = true).kept
+            .filterNot { NovelSiteRules.isProtectedOfficialHost(it["url"].orEmpty()) }
+            .sortedByDescending { NovelSiteRules.classifySourceUrl(it["url"].orEmpty(), it["title"].orEmpty(), it["snippet"].orEmpty()).second }
+
+        for (hit in hits.take(4)) {
+            val url = hit["url"].orEmpty()
+            val rule = NovelSiteRules.matchRule(url)
+            val fetched = runCatching { fetchTextAutoCharset(url) }.getOrNull() ?: continue
+            if (fetched.statusCode !in 200..299) continue
+            val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
+            val catalog = NovelSiteRules.extractCatalog(doc, fetched.finalUrl, rule)
+            if (catalog.chapters.size >= 10) {
+                val pairs = catalog.chapters.mapNotNull { m ->
+                    val t = m["text"].orEmpty()
+                    val u = m["url"].orEmpty()
+                    if (t.isNotBlank() && u.startsWith("http")) t to u else null
+                }
+                if (pairs.size >= 10) return rule.name to pairs
+            }
+        }
+        return null
+    }
+
+    private fun findMatchingMirrorChapterUrl(
+        mirrorCatalog: List<Pair<String, String>>,
+        expectedIndex: Int,
+        expectedTitle: String
+    ): String? {
+        val normExpected = normalizeChapterTitleKey(expectedTitle)
+        if (normExpected.length >= 2) {
+            val byTitle = mirrorCatalog.firstOrNull { (t, _) ->
+                val nt = normalizeChapterTitleKey(t)
+                nt == normExpected || (nt.length >= 3 && (nt.contains(normExpected) || normExpected.contains(nt)))
+            }
+            if (byTitle != null) return byTitle.second
+        }
+        return mirrorCatalog.getOrNull(expectedIndex)?.second
+    }
+
+    private fun normalizeChapterTitleKey(raw: String): String =
+        raw.replace(Regex("第[零〇一二三四五六七八九十百千万两0-9]+[章回节话]\\s*"), "")
+            .replace(Regex("[\\s\\p{Punct}【】《》：:、，。！？]"), "")
+            .lowercase(Locale.US)
+
+    // ==================== 0A-3. Comics & Mirror/Pirate Ebook Hub Search ====================
+    private fun execSearchComicsAndMirrors(args: JsonObject, onStatus: (String) -> Unit): String {
+        val query = args.str("query")
+        val tags = args.stringList("tags")
+        require(query.isNotBlank() || tags.isNotEmpty()) { "请提供搜索关键词 query 或标签 tags" }
+        val targetType = args.str("target_type").lowercase(Locale.US).ifBlank { "all" }
+        val maxResults = args.int("max_results", 12).coerceIn(3, 20)
+
+        val results = mutableListOf<Map<String, Any>>()
+        val seenUrls = mutableSetOf<String>()
+
+        if (targetType == "all" || targetType == "comic") {
+            onStatus("正在检索 MangaDex 中文漫画与漫画镜像站...")
+            val mdList = runCatching {
+                if (tags.isNotEmpty() && query.isBlank()) {
+                    searchEngine.discoverMangaDexByTags(tags, page = 1, limit = 6)
+                } else {
+                    searchEngine.searchMangaDexByTitle(query.ifBlank { tags.first() }, limit = 6)
+                }
+            }.getOrDefault(emptyList())
+            for (item in mdList) {
+                if (seenUrls.add(item.url)) {
+                    results.add(
+                        mapOf(
+                            "title" to item.title,
+                            "platform" to item.platform,
+                            "mediaType" to "comic",
+                            "tags" to item.tags,
+                            "status" to item.status,
+                            "summary" to item.summary,
+                            "url" to item.url
+                        )
+                    )
+                }
+            }
+
+            val comicQuery = "${query.ifBlank { tags.joinToString(" ") }} 漫画 免费在线阅读 包子漫画 OR 拷贝漫画 OR 漫蛙 OR 动漫之家"
+            onStatus("正在检索中文漫画镜像站点...")
+            for (hit in runMultiEngineSearch(comicQuery, 8, filterBookPollution = false).kept) {
+                val u = hit["url"].orEmpty()
+                if (seenUrls.add(u)) {
+                    results.add(
+                        mapOf(
+                            "title" to hit["title"].orEmpty(),
+                            "platform" to "漫画镜像站",
+                            "mediaType" to "comic",
+                            "tags" to tags,
+                            "summary" to hit["snippet"].orEmpty(),
+                            "url" to u
+                        )
+                    )
+                }
+            }
+        }
+
+        if (targetType == "all" || targetType == "mirror_ebook") {
+            val baseQ = query.ifBlank { tags.joinToString(" ") }
+            onStatus("正在检索镜像电子书库与盗版 TXT/EPUB 站...")
+            val mirrorQueries = listOf(
+                "$baseQ epub OR txt 全本下载 电子书 镜像",
+                "$baseQ 笔趣阁 OR 69书吧 OR 知轩藏书 OR 爱下电子书 OR 全本小说网"
+            )
+            for (mq in mirrorQueries) {
+                for (hit in runMultiEngineSearch(mq, 8, filterBookPollution = true).kept) {
+                    val u = hit["url"].orEmpty()
+                    if (!seenUrls.add(u)) continue
+                    val (tier, score) = NovelSiteRules.classifySourceUrl(u, hit["title"].orEmpty(), hit["snippet"].orEmpty())
+                    val rule = NovelSiteRules.matchRule(u)
+                    results.add(
+                        mapOf(
+                            "title" to hit["title"].orEmpty(),
+                            "platform" to rule.name,
+                            "mediaType" to "mirror_ebook",
+                            "sourceTier" to tier,
+                            "score" to score,
+                            "summary" to hit["snippet"].orEmpty(),
+                            "url" to u
+                        )
+                    )
+                }
+            }
+
+            runCatching {
+                for (g in searchEngine.searchGutendex(baseQ, 3)) {
+                    if (seenUrls.add(g.url)) {
+                        results.add(
+                            mapOf(
+                                "title" to g.title,
+                                "platform" to g.platform,
+                                "mediaType" to "ebook",
+                                "sourceTier" to "direct_download",
+                                "summary" to g.crawlHint,
+                                "url" to g.url
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        return gson.toJson(
+            mapOf(
+                "ok" to true,
+                "query" to query,
+                "tags" to tags,
+                "targetType" to targetType,
+                "count" to results.take(maxResults).size,
+                "results" to results.take(maxResults)
             )
         )
     }

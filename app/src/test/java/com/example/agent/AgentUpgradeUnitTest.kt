@@ -144,15 +144,35 @@ class AgentUpgradeUnitTest {
     }
 
     @Test
-    fun novelSiteRules_detectsFanqieFontObfuscationAndVipAndTriggersMirrorQueries() {
-        val obfuscated = "齐夏\uE012\uE013\uE014\uE015\uE016\uE017\uE018\uE019\uE01A睁开眼睛，发现自己身处陌生房间。"
+    fun fanqieFontDecoder_decodesDc02ObfuscatedTextToPlaintext() {
+        val obfuscated = "蒋\uE53B燃浑\uE489\uE4F0抖，冷汗\uE4C0湿\uE436\uE48E\uE4F3\uE428背。"
+        val decoded = FanqieFontDecoder.decode(obfuscated)
+        assertEquals("蒋明燃浑身发抖，冷汗打湿了他的后背。", decoded)
+        assertEquals(0, FanqieFontDecoder.countRemainingPua(decoded))
+
         val fanqieHtml = """
-            <html><head><title>十日终焉_番茄小说</title></head>
-            <body><h1>十日终焉</h1><div class="author-name-text">杀虫队队员</div>
-            <div class="muye-reader-content">$obfuscated</div></body></html>
+            <html><head><title>骇夜_番茄小说</title></head>
+            <body><div class="muye-reader-box"><h1>第2章 游戏开始</h1></div>
+            <div class="muye-reader-content"><p>$obfuscated</p></div></body></html>
         """.trimIndent()
-        val url = "https://fanqienovel.com/reader/123456"
+        val url = "https://fanqienovel.com/reader/7617748150744269374"
         val doc = Jsoup.parse(fanqieHtml, url)
+        val rule = NovelSiteRules.matchRule(url)
+        val chapter = NovelSiteRules.extractChapter(doc, url, rule)
+        assertEquals("fanqie", rule.id)
+        assertTrue(chapter.text.contains("蒋明燃浑身发抖，冷汗打湿了他的后背。"))
+    }
+
+    @Test
+    fun novelSiteRules_detectsFanqieFontObfuscationAndVipAndTriggersMirrorQueries() {
+        val obfuscated = "齐夏\uE812\uE813\uE814\uE815\uE816\uE817\uE818\uE819\uE81A睁开眼睛，发现自己身处陌生房间。"
+        val qidianHtml = """
+            <html><head><title>十日终焉_起点中文网</title></head>
+            <body><h1>十日终焉</h1><div class="writer">杀虫队队员</div>
+            <div class="read-content">$obfuscated</div></body></html>
+        """.trimIndent()
+        val url = "https://www.qidian.com/chapter/123456"
+        val doc = Jsoup.parse(qidianHtml, url)
         val analysis = NovelSiteRules.analyzeBlockOrProtection(url, doc, obfuscated, 200)
 
         assertTrue(analysis.blocked)
@@ -161,11 +181,11 @@ class AgentUpgradeUnitTest {
         assertTrue(analysis.suggestedMirrorQueries.any { it.contains("十日终焉") && it.contains("笔趣阁") })
 
         // Direct TXT & matched free sites must rank strictly above protected official platforms
-        val (_, fanqieScore) = NovelSiteRules.classifySourceUrl("https://fanqienovel.com/page/123", "十日终焉")
+        val (_, qidianScore) = NovelSiteRules.classifySourceUrl("https://www.qidian.com/book/123", "十日终焉")
         val (_, biquScore) = NovelSiteRules.classifySourceUrl("https://www.xbiquge.example/123/", "十日终焉最新章节")
         val (_, txtScore) = NovelSiteRules.classifySourceUrl("https://dl.example.com/books/shiri.txt", "十日终焉全本")
         assertTrue(txtScore > biquScore)
-        assertTrue(biquScore > fanqieScore)
+        assertTrue(biquScore > qidianScore)
     }
 
     @Test

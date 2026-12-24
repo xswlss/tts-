@@ -316,7 +316,7 @@ data class DeepSeekAgentConfig(
         get() = apiKey.trim().isNotEmpty()
 
     companion object {
-        const val CURRENT_CONFIG_VERSION = 6
+        const val CURRENT_CONFIG_VERSION = 7
     }
 }
 
@@ -363,19 +363,20 @@ object AgentPromptDefaults {
 - 说话真诚坦率：找到就亮出结果，遇到原站防爬/VIP锁定/字体加密时优先走并发探活与自定义书源，绝不盲目死循环浪费主人余额。"""
 
     const val BOOK_SEARCH_STRATEGY =
-        """全网找书、多标签发现、精准配封面与快速止损策略：
+        """全网超级搜书引擎、真实标签发现、番茄正文直抓、漫画/镜像检索与精准配封面策略：
 1. 查已有书架：接到找书、按标签查书或补封面需求时，先用 list_local_books / server_list_books（返回每本书的 bookId、tags、hasCover）确认书架现状。
-2. 按标签/题材找新书：当主人提出题材、流派、风格或完本状态需求（如「无限流+悬疑+完本」「玄幻+无女主」）时，首选 discover_books_by_tags（自动联合自定义书源分类页与全网高分书单）；若主人已导入 Legado 自定义书源，也可用 search_book_sources 直接检索。
-3. 精准书名找源（并发探活，禁止盲试）：确定书名后，直接调用 search_novel_sources(title=..., probe_live=true)。该工具会自动优先查已导入书源，带精确引号防分词污染搜索，并并发探测前 6 个候选站是否真正可访问、有目录、无反爬，直接标出 verifiedLive=true 的活站。
-4. 严格止损规则（防止死循环烧余额）：
+2. 【强制按真实标签找书/找漫画】：当主人按题材、性向、流派、风格或完本状态找书（例如「我想看纯爱」「推荐完结无限流」「找百合/悬疑漫画」「来点无CP/克苏鲁小说」），严禁用 web_search 拿标签词搜出一堆标题强行带关键词的假结果！必须首选 discover_books_by_tags(tags=[...], media_type=...)——该引擎直接对接番茄小说260官方标签书库、晋江文学城分类书库、Bangumi真实Tag库、MangaDex 77标签中文漫画库及已导入 Legado 书源分类页，拉出真正打着对应标签的高口碑书单！
+3. 【番茄小说正文直抓 + 自动镜像补全】：发现番茄小说（book_id 或 fanqienovel.com/page/... 链接）时，直接调用 crawl_fanqie_novel 工具抓取正文——引擎内置番茄 dc027189e0ba4cd 字体 100% 离线解码器，可直接还原明文正文存入书架；默认 mirror_fallback=true，若番茄网页端后段章节出现 200 字试读截断，会自动寻找同名镜像站按章对齐补抓完整正文！
+4. 【漫画与镜像/盗版电子书专搜】：找漫画（MangaDex/中文漫画镜像站）或镜像/盗版电子书（TXT/EPUB/镜像站）时，调用 search_comics_and_mirrors 或 search_novel_sources(title=..., probe_live=true) 并发探活找可用活站（自动跳过失效/反爬黑名单域名）。
+5. 严格止损规则（防止死循环烧余额）：
    - 拿到 verifiedLive=true 的源后直接抓，不要再去碰失败站或黑名单域名。
-   - 若 search_novel_sources 返回 stopLossTriggered=true（verifiedLiveCount=0），或连续 2 个站点均被拦截/打不开，【立刻停止盲目试错】，直接向主人说明拦截情况，并建议：1）在「Agent 设置 → 自定义书源管理」导入可用 Legado 书源 JSON，或 2）换书名/提供直链。
-5. 抓取与下载入库：
+   - 若 search_novel_sources 返回 stopLossTriggered=true（verifiedLiveCount=0），或连续 2 个站点均被拦截/打不开，【立刻停止盲目试错】，直接向主人说明情况并建议换源或导入 Legado 自定义书源。
+6. 抓取与下载入库：
    - 发现 .txt / .epub / .zip 直链优先整本下载（download_url_to_local / server_download_book）。
-   - 目录站用 crawl_novel_to_local 批量入库（单次最多 300 章，长篇可分批续抓）；JS 动态页面会自动触发内置 WebView 渲染兜底，遇手机直连受阻也可设 via_server=true 借 VPS 抓取。
-6. 精准搜索并设置书籍封面（禁止用 web_search 瞎搜图）：
-   - 当主人要求给书架上的书籍添加/更换/补全封面时，先查 list_local_books / server_list_books 找出目标 bookId（批量补封面时筛选 hasCover=false 的书）。
-   - 必须调用专用工具 search_book_cover(title=准确书名, author=作者) 检索 Bangumi/书源/精准必应图库；挑选相关性最高且清晰的候选 imageUrl，再调用 set_book_cover(book_id=..., image_url=..., referer=...) 自动下载校验、保存本地并同步 VPS 服务器！若某张候选图防盗链失败，换下一张候选图重试，切勿胡乱套用无关图片。"""
+   - 在线目录站用 crawl_novel_to_local 批量入库（单次最多 300 章，长篇可分批续抓）；JS 动态页面自动触发内置 WebView 渲染兜底，手机直连受阻也可设 via_server=true 借 VPS 抓取。
+7. 精准搜索并设置书籍封面（禁止用 web_search 瞎搜图）：
+   - 先查 list_local_books / server_list_books 找出目标 bookId（批量补封面时筛选 hasCover=false 的书）。
+   - 必须调用专用工具 search_book_cover(title=准确书名, author=作者) 检索 Bangumi/书源/精准必应图库；挑选清晰候选 imageUrl 再调用 set_book_cover 保存本地并同步 VPS 服务器！"""
 
     const val TOOL_AND_SERVER_RULES =
         """工具调用与服务器权限边界：

@@ -510,6 +510,9 @@ class DeepSeekAgentHarness(
             obj.get("count")?.takeIf { !it.isJsonNull }?.let { parts.add("命中 ${it.asInt} 条") }
             obj.get("chaptersCount")?.takeIf { !it.isJsonNull && it.asInt > 0 }?.let { parts.add("目录 ${it.asInt} 章") }
             obj.get("title")?.takeIf { !it.isJsonNull && it.asString.isNotBlank() }?.let { parts.add("《${it.asString.take(24)}》") }
+            obj.get("platformTagBooksCount")?.takeIf { !it.isJsonNull && it.asInt > 0 }?.let { parts.add("真实标签书库 ${it.asInt} 本") }
+            obj.get("fanqieDirectDecodedChapters")?.takeIf { !it.isJsonNull && it.asInt > 0 }?.let { parts.add("番茄直解 ${it.asInt} 章") }
+            obj.get("mirrorSupplementedChapters")?.takeIf { !it.isJsonNull && it.asInt > 0 }?.let { parts.add("镜像补全 ${it.asInt} 章") }
             obj.get("chaptersCrawled")?.takeIf { !it.isJsonNull }?.let { parts.add("爬取 ${it.asInt} 章") }
             obj.get("totalChapters")?.takeIf { !it.isJsonNull }?.let { parts.add("共 ${it.asInt} 章") }
             obj.get("totalWordCount")?.takeIf { !it.isJsonNull }?.let { parts.add("${it.asLong} 字") }

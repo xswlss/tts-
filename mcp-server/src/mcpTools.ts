@@ -5,6 +5,11 @@ import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
 import { importBookFromUrl, pushBookText } from "./downloader.js";
 import { attachChapterAudio } from "./chapterAudio.js";
+import {
+  crawlFanqieBookToServer,
+  discoverBooksByTags,
+  fetchFanqieBookDetail,
+} from "./bookSearchEngine.js";
 import { setBookCover } from "./bookCover.js";
 
 export function createAudiobookMcpServer(
@@ -837,6 +842,74 @@ export function createAudiobookMcpServer(
             },
           ],
         };
+      }
+    }
+  );
+
+  // 18. Structured Real-Tag Book & Comic Discovery Engine
+  server.tool(
+    "discover_books_by_tags",
+    "【按真实分类/标签搜书引擎】对接番茄小说260官方标签库、晋江文学城分类书库、Bangumi真实Tag库、MangaDex 77标签漫画库，按真实标签筛选小说/漫画（如传 tags=['纯爱'] 返回真正打着纯爱标签的书籍，而非标题含关键词的假结果）。",
+    {
+      tags: z.array(z.string()).min(1).describe("1-3个真实标签，如 ['纯爱']、['纯爱','无限流']、['百合']、['无CP']"),
+      mediaType: z.enum(["all", "novel", "comic", "ebook"]).default("all").describe("媒介类型"),
+      status: z.enum(["all", "finished", "ongoing"]).default("all").describe("完结/连载状态"),
+      sort: z.enum(["hot", "rating", "new"]).default("hot").describe("排序方式"),
+      page: z.number().int().min(1).default(1),
+      limit: z.number().int().min(3).max(25).default(15),
+    },
+    async (args) => {
+      try {
+        const res = await discoverBooksByTags(args);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (err: any) {
+        return { isError: true, content: [{ type: "text", text: `按标签搜书失败：${err?.message ?? String(err)}` }] };
+      }
+    }
+  );
+
+  // 19. Direct Fanqie Novel Crawler (Offline Font Decoder + Server Library Import)
+  server.tool(
+    "crawl_fanqie_novel",
+    "【番茄小说正文直抓入库】传入番茄 bookId 或 fanqienovel.com/page/... 链接，内置 dc027189e0ba4cd 字体解码器100%还原明文正文并直接存入服务器书架与云盘（同步到手机端）。",
+    {
+      bookId: z.string().describe("番茄小说数字 bookId 或 fanqienovel.com/page/... 链接"),
+      startChapter: z.number().int().min(0).default(0).describe("起始章索引（0为第一章）"),
+      maxChapters: z.number().int().min(1).max(200).default(25).describe("本次抓取章数"),
+      category: z.string().optional().describe("分类标签，默认 '番茄直抓'"),
+      inspectOnly: z.boolean().default(false).describe("若为 true 仅查看明文详情与目录不抓取正文"),
+    },
+    async ({ bookId, startChapter, maxChapters, category, inspectOnly }) => {
+      try {
+        if (inspectOnly) {
+          const detail = await fetchFanqieBookDetail(bookId);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    ok: true,
+                    ...detail,
+                    totalChapters: detail.chapters.length,
+                    chaptersPreview: detail.chapters.slice(0, 30),
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
+        const res = await crawlFanqieBookToServer(store, scanner, cloudStorage, {
+          bookId,
+          startChapter,
+          maxChapters,
+          category,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (err: any) {
+        return { isError: true, content: [{ type: "text", text: `番茄抓取失败：${err?.message ?? String(err)}` }] };
       }
     }
   );

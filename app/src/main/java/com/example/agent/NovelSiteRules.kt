@@ -84,13 +84,15 @@ object NovelSiteRules {
         // ==================== Protected Official Platforms (Extract Meta + Trigger Mirror Switch) ====================
         NovelSiteRule(
             id = "fanqie",
-            name = "番茄小说（加密保护站）",
+            name = "番茄小说（内置字体解密规则）",
             hostKeywords = listOf("fanqienovel.com", "changdunovel.com"),
-            isProtectedPlatform = true,
-            protectionHint = "番茄小说使用自定义字体混淆与全文防爬保护，无法直接抓取完整无乱码正文",
+            isProtectedPlatform = false,
+            protectionHint = "番茄正文已支持内置 dc027189e0ba4cd 字体实时解密；若后段章节网页仅展示200字试读，可自动镜像补全",
             bookTitleSelectors = listOf("h1", ".info-name h1", ".book-name"),
             authorSelectors = listOf(".author-name-text", ".info-author", "a[href*='author']"),
-            contentSelectors = listOf(".muye-reader-content", ".reader-content", "article")
+            tocLinkSelectors = listOf("a[href*='/reader/']"),
+            contentSelectors = listOf(".muye-reader-content", ".reader-content", "article"),
+            chapterTitleSelectors = listOf(".muye-reader-box h1", "h1.muye-reader-title", "h1")
         ),
         NovelSiteRule(
             id = "qidian",
@@ -625,12 +627,14 @@ object NovelSiteRules {
             }
         }
 
-        val cleaned = filterNoiseLines(rawBody, chapterTitle, rule.noiseLineRegexes)
+        val cleanedRaw = filterNoiseLines(rawBody, chapterTitle, rule.noiseLineRegexes)
+        val cleaned = if (rule.id == "fanqie") FanqieFontDecoder.decode(cleanedRaw) else cleanedRaw
+        val decodedTitle = if (rule.id == "fanqie") FanqieFontDecoder.decode(chapterTitle) else chapterTitle
 
         return ChapterExtractResult(
             ruleId = rule.id,
             ruleName = rule.name,
-            chapterTitle = chapterTitle,
+            chapterTitle = decodedTitle,
             text = cleaned,
             nextSubPageUrl = nextSubPageUrl
         )

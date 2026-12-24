@@ -11,6 +11,11 @@ import { CloudStorageManager } from "./cloudStorage.js";
 import { AppUpdateManager } from "./appUpdate.js";
 import { createAudiobookMcpServer } from "./mcpTools.js";
 import { fetchWebPageSafe, importBookFromUrl, pushBookText } from "./downloader.js";
+import {
+  crawlFanqieBookToServer,
+  discoverBooksByTags,
+  fetchFanqieBookDetail,
+} from "./bookSearchEngine.js";
 import { attachChapterAudio, syncDriveAudioForBooks } from "./chapterAudio.js";
 import { resolveHostedCoverFile, setBookCover } from "./bookCover.js";
 import { AudioJobManager } from "./audioJobs.js";
@@ -1268,6 +1273,47 @@ app.patch("/api/agent/books/:id", deviceAuthMiddleware, (req: Request, res: Resp
   };
   const saved = store.upsertBook(updatedRecord, { forceOverwriteMeta: true, emitReason: "book_updated" });
   res.json({ ok: Boolean(saved), book: saved, revision: store.getRevision() });
+});
+
+app.post("/api/agent/search-engine/discover", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const tags = Array.isArray(req.body?.tags) ? req.body.tags.map(String) : [];
+    const result = await discoverBooksByTags({
+      tags,
+      mediaType: req.body?.mediaType,
+      status: req.body?.status,
+      sort: req.body?.sort,
+      page: Number(req.body?.page ?? 1) || 1,
+      limit: Number(req.body?.limit ?? 15) || 15,
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
+app.post("/api/agent/search-engine/fanqie/crawl", deviceAuthMiddleware, async (req: Request, res: Response) => {
+  try {
+    const bookId = typeof req.body?.bookId === "string" ? req.body.bookId.trim() : "";
+    if (!bookId) {
+      res.status(400).json({ ok: false, error: "缺少番茄 bookId" });
+      return;
+    }
+    if (req.body?.inspectOnly) {
+      const detail = await fetchFanqieBookDetail(bookId);
+      res.json({ ok: true, ...detail, totalChapters: detail.chapters.length });
+      return;
+    }
+    const result = await crawlFanqieBookToServer(store, scanner, cloudStorage, {
+      bookId,
+      startChapter: Number(req.body?.startChapter ?? 0) || 0,
+      maxChapters: Number(req.body?.maxChapters ?? 25) || 25,
+      category: typeof req.body?.category === "string" ? req.body.category : undefined,
+    });
+    res.json({ ...result, revision: store.getRevision() });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message ?? String(err) });
+  }
 });
 
 app.post("/api/agent/books/:id/cover", deviceAuthMiddleware, async (req: Request, res: Response) => {
