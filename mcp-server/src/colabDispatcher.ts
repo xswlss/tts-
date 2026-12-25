@@ -20,7 +20,9 @@ const execFileAsync = promisify(execFile);
 const SESSION_NAME = "audiobook-tts";
 const COLAB_BIN = process.env.COLAB_CLI_BIN || "/usr/local/bin/colab";
 const WORKER_DIR = process.env.COLAB_WORKER_DIR || "/opt/ai-audiobook/colab-worker";
-const MAX_JOB_MS = Number(process.env.COLAB_MAX_JOB_MINUTES ?? 60) * 60 * 1000;
+// Anti-CU-burn guard is strictly based on NO-OUTPUT STALL (never kills productive long jobs like 50-300 chapters!)
+const NO_OUTPUT_STALL_MS = Math.max(5, Number(process.env.COLAB_NO_OUTPUT_STALL_MINUTES ?? 15)) * 60 * 1000;
+const MAX_CONSECUTIVE_CHAPTER_FAILURES = Math.max(1, Number(process.env.COLAB_MAX_CONSECUTIVE_FAILURES ?? 2));
 const IDLE_SHUTDOWN_MS = Math.max(30, Number(process.env.COLAB_IDLE_SHUTDOWN_SECONDS ?? 180)) * 1000;
 const FAST2X_CHAR_THRESHOLD = Math.max(300, Number(process.env.COLAB_FAST2X_CHAR_THRESHOLD ?? 800));
 const VLLM_CHAR_THRESHOLD = Math.max(2000, Number(process.env.COLAB_VLLM_CHAR_THRESHOLD ?? 8000));
@@ -961,7 +963,7 @@ export class ColabHeadlessDispatcher {
     if (this.busy) return;
     this.busy = true;
     this.stopRequested = false;
-    const startTs = Date.now();
+    let shouldForceStopGpu = false;
 
     try {
       while (!this.stopRequested) {
@@ -972,14 +974,6 @@ export class ColabHeadlessDispatcher {
         if (pending.length === 0) break;
 
         const job = pending[0];
-        if (Date.now() - startTs > MAX_JOB_MS) {
-          this.audioJobs.updateFromHeartbeat(job.jobId, {
-            status: "failed",
-            error: "已达到单次预算时长上限，已自动关机防空烧",
-          });
-          break;
-        }
-
         this.activeJobId = job.jobId;
         try {
           const book = this.store.getBook(job.bookId);
@@ -1034,14 +1028,23 @@ export class ColabHeadlessDispatcher {
           });
 
           let completed = 0;
+          let lastProductiveAt = Date.now();
+          let consecutiveFailures = 0;
           for (const chIdx of targetIndices) {
-            if (this.stopRequested || Date.now() - startTs > MAX_JOB_MS) {
-              throw new Error(this.stopRequested ? "用户已手动停止" : "达到单次最大时长上限，安全停止");
+            if (this.stopRequested) {
+              throw new Error("用户已手动停止");
+            }
+            if (Date.now() - lastProductiveAt > NO_OUTPUT_STALL_MS) {
+              shouldForceStopGpu = true;
+              throw new Error(
+                `超过 ${Math.round(NO_OUTPUT_STALL_MS / 60_000)} 分钟无新章节音频产出，触发防空烧保护并释放显卡`
+              );
             }
 
             const ch = this.scanner.getLocalChapterContent(book, chIdx);
             if (!ch || !ch.content.trim()) {
               completed++;
+              lastProductiveAt = Date.now();
               this.audioJobs.updateFromHeartbeat(job.jobId, {
                 status: "running",
                 completedChapters: completed,
@@ -1054,6 +1057,7 @@ export class ColabHeadlessDispatcher {
             const existing = this.store.getChapterAudio(book.id, chIdx);
             if (existing && existing.cloudAudioPath) {
               completed++;
+              lastProductiveAt = Date.now();
               this.audioJobs.updateFromHeartbeat(job.jobId, {
                 status: "running",
                 completedChapters: completed,
@@ -1074,105 +1078,144 @@ export class ColabHeadlessDispatcher {
             const tmpOgg = `/tmp/colab_out_${job.jobId}_${chIdx}.ogg`;
             const tmpCues = `/tmp/colab_out_${job.jobId}_${chIdx}.cues.json`;
 
-            try {
-              const isQwen3 = resolvedEngine === "qwen3_t4";
-              const synthScript = this.resolveWorkerScript(isQwen3 ? "synth_qwen3_chapter.py" : "synth_one_chapter.py");
+            // Keep heartbeat fresh every 60s during long chapter synthesis so UI never falsely marks stalled
+            const chapterKeepAlive = setInterval(() => {
+              if (!this.stopRequested) {
+                this.audioJobs.updateFromHeartbeat(job.jobId, {
+                  status: "running",
+                  completedChapters: completed,
+                  currentChapterIndex: chIdx,
+                  currentChapterTitle: `压制中: ${ch.title}`,
+                });
+              }
+            }, 60_000);
+            chapterKeepAlive.unref();
 
-              fs.writeFileSync(
-                tmpIn,
-                JSON.stringify({
+            let chapterDone = false;
+            for (let attempt = 0; attempt < 2 && !chapterDone; attempt++) {
+              try {
+                const isQwen3 = resolvedEngine === "qwen3_t4";
+                const synthScript = this.resolveWorkerScript(isQwen3 ? "synth_qwen3_chapter.py" : "synth_one_chapter.py");
+
+                fs.writeFileSync(
+                  tmpIn,
+                  JSON.stringify({
+                    bookId: book.id,
+                    chapterIndex: chIdx,
+                    chapterTitle: ch.title,
+                    content: ch.content,
+                    voiceLabel: job.voiceLabel || modelMeta.defaultVoiceLabel,
+                    ttsModel: isQwen3 ? "qwen3_tts" : "cosyvoice2",
+                    ttsModelLabel: isQwen3 ? TTS_MODEL_CATALOG.qwen3_tts.label : TTS_MODEL_CATALOG.cosyvoice2.label,
+                    engineMode: resolvedEngine,
+                  }),
+                  "utf8"
+                );
+
+                const chStartTs = Date.now();
+                await this.runColab(["upload", "-s", SESSION_NAME, tmpIn, "/content/ch_in.json"], 60_000);
+                const execOut = await this.runColabSsh(
+                  synthScript,
+                  { COLAB_ENGINE_MODE: resolvedEngine },
+                  `synth_${chIdx}`,
+                  NO_OUTPUT_STALL_MS
+                );
+                console.log(`[ColabDispatcher] ch[${chIdx}] (${resolvedEngine}) output:`, execOut.slice(-360));
+
+                // Parse synthesis telemetry & runtime fallback (e.g. t4_vllm -> t4_2x)
+                let synthElapsedSec = (Date.now() - chStartTs) / 1000;
+                let effectiveTier: EngineTier = resolvedEngine;
+                let runtimeFallbackReason: string | undefined;
+                const metricMatch = execOut.match(/\[ColabSynthMetric\]\s*(\{[^\n]+\})/);
+                if (metricMatch) {
+                  try {
+                    const m = JSON.parse(metricMatch[1]);
+                    if (typeof m.synthSec === "number" && m.synthSec > 0) {
+                      synthElapsedSec = m.synthSec;
+                    } else if (typeof m.elapsedSec === "number" && m.elapsedSec > 0) {
+                      synthElapsedSec = m.elapsedSec;
+                    }
+                    if (m.engine && ALL_TIERS.includes(m.engine as EngineTier)) {
+                      effectiveTier = m.engine as EngineTier;
+                      if (effectiveTier !== resolvedEngine) {
+                        runtimeFallbackReason = m.fallbackReason || `${resolvedEngine} 加载异常，已无感回落 ${effectiveTier}`;
+                        resolvedEngine = effectiveTier;
+                        this.warmSessionEngine = effectiveTier;
+                      }
+                    }
+                  } catch {
+                    // ignore
+                  }
+                }
+
+                await this.runColab(["download", "-s", SESSION_NAME, "/content/ch_out.ogg", tmpOgg], 120_000);
+                await this.runColab(["download", "-s", SESSION_NAME, "/content/ch_out.cues.json", tmpCues], 60_000);
+
+                const cuesMeta = JSON.parse(fs.readFileSync(tmpCues, "utf8"));
+                const durationMs = typeof cuesMeta?.durationMs === "number" ? cuesMeta.durationMs : undefined;
+                if (!durationMs || durationMs < 200) {
+                  throw new Error(`第 ${chIdx + 1} 章产出音频为空或时长异常`);
+                }
+                this.recordTierRtf(effectiveTier, synthElapsedSec, durationMs);
+
+                const effectiveModel = TIER_MODEL[effectiveTier];
+                const effectiveModelMeta = TTS_MODEL_CATALOG[effectiveModel];
+                await attachChapterAudio(this.store, this.scanner, this.cloudStorage, this.booksDir, {
                   bookId: book.id,
                   chapterIndex: chIdx,
                   chapterTitle: ch.title,
-                  content: ch.content,
-                  voiceLabel: job.voiceLabel || modelMeta.defaultVoiceLabel,
-                  ttsModel: isQwen3 ? "qwen3_tts" : "cosyvoice2",
-                  ttsModelLabel: isQwen3 ? TTS_MODEL_CATALOG.qwen3_tts.label : TTS_MODEL_CATALOG.cosyvoice2.label,
-                  engineMode: resolvedEngine,
-                }),
-                "utf8"
-              );
+                  serverFilePath: tmpOgg,
+                  mimeType: "audio/ogg",
+                  durationMs,
+                  voiceLabel: job.voiceLabel || effectiveModelMeta.defaultVoiceLabel,
+                  ttsModel: typeof cuesMeta?.ttsModel === "string" ? cuesMeta.ttsModel : effectiveModel,
+                  ttsModelLabel:
+                    typeof cuesMeta?.ttsModelLabel === "string" ? cuesMeta.ttsModelLabel : effectiveModelMeta.label,
+                  ttsEngine: effectiveTier,
+                  cues: Array.isArray(cuesMeta?.cues) ? cuesMeta.cues : undefined,
+                });
 
-              const chStartTs = Date.now();
-              await this.runColab(["upload", "-s", SESSION_NAME, tmpIn, "/content/ch_in.json"], 60_000);
-              const execOut = await this.runColabSsh(
-                synthScript,
-                { COLAB_ENGINE_MODE: resolvedEngine },
-                `synth_${chIdx}`,
-                1800_000
-              );
-              console.log(`[ColabDispatcher] ch[${chIdx}] (${resolvedEngine}) output:`, execOut.slice(-360));
-
-              // Parse synthesis telemetry & runtime fallback (e.g. t4_vllm -> t4_2x)
-              let synthElapsedSec = (Date.now() - chStartTs) / 1000;
-              let effectiveTier: EngineTier = resolvedEngine;
-              let runtimeFallbackReason: string | undefined;
-              const metricMatch = execOut.match(/\[ColabSynthMetric\]\s*(\{[^\n]+\})/);
-              if (metricMatch) {
-                try {
-                  const m = JSON.parse(metricMatch[1]);
-                  if (typeof m.synthSec === "number" && m.synthSec > 0) {
-                    synthElapsedSec = m.synthSec;
-                  } else if (typeof m.elapsedSec === "number" && m.elapsedSec > 0) {
-                    synthElapsedSec = m.elapsedSec;
-                  }
-                  if (m.engine && ALL_TIERS.includes(m.engine as EngineTier)) {
-                    effectiveTier = m.engine as EngineTier;
-                    if (effectiveTier !== resolvedEngine) {
-                      runtimeFallbackReason = m.fallbackReason || `${resolvedEngine} 加载异常，已无感回落 ${effectiveTier}`;
-                      resolvedEngine = effectiveTier;
-                      this.warmSessionEngine = effectiveTier;
-                    }
-                  }
-                } catch {
-                  // ignore
+                // Valid chapter audio produced & synced -> reset anti-burn stall clock!
+                completed++;
+                consecutiveFailures = 0;
+                lastProductiveAt = Date.now();
+                chapterDone = true;
+                this.audioJobs.updateFromHeartbeat(job.jobId, {
+                  status: "running",
+                  completedChapters: completed,
+                  resolvedEngine,
+                  fallbackReason: runtimeFallbackReason ?? fallbackReason,
+                  currentChapterIndex: chIdx,
+                  currentChapterTitle: ch.title,
+                });
+              } catch (chErr: any) {
+                consecutiveFailures++;
+                console.error(
+                  `[ColabDispatcher] Chapter ${chIdx} synthesis error (attempt=${attempt + 1}, consecutive=${consecutiveFailures}/${MAX_CONSECUTIVE_CHAPTER_FAILURES}):`,
+                  chErr?.message ?? chErr
+                );
+                if (this.stopRequested || attempt >= 1 || consecutiveFailures >= MAX_CONSECUTIVE_CHAPTER_FAILURES) {
+                  shouldForceStopGpu = true;
+                  throw chErr;
                 }
-              }
-
-              await this.runColab(["download", "-s", SESSION_NAME, "/content/ch_out.ogg", tmpOgg], 120_000);
-              await this.runColab(["download", "-s", SESSION_NAME, "/content/ch_out.cues.json", tmpCues], 60_000);
-
-              const cuesMeta = JSON.parse(fs.readFileSync(tmpCues, "utf8"));
-              const durationMs = typeof cuesMeta?.durationMs === "number" ? cuesMeta.durationMs : undefined;
-              if (durationMs && durationMs > 0) {
-                this.recordTierRtf(effectiveTier, synthElapsedSec, durationMs);
-              }
-
-              const effectiveModel = TIER_MODEL[effectiveTier];
-              const effectiveModelMeta = TTS_MODEL_CATALOG[effectiveModel];
-              await attachChapterAudio(this.store, this.scanner, this.cloudStorage, this.booksDir, {
-                bookId: book.id,
-                chapterIndex: chIdx,
-                chapterTitle: ch.title,
-                serverFilePath: tmpOgg,
-                mimeType: "audio/ogg",
-                durationMs,
-                voiceLabel: job.voiceLabel || effectiveModelMeta.defaultVoiceLabel,
-                ttsModel: typeof cuesMeta?.ttsModel === "string" ? cuesMeta.ttsModel : effectiveModel,
-                ttsModelLabel:
-                  typeof cuesMeta?.ttsModelLabel === "string" ? cuesMeta.ttsModelLabel : effectiveModelMeta.label,
-                ttsEngine: effectiveTier,
-                cues: Array.isArray(cuesMeta?.cues) ? cuesMeta.cues : undefined,
-              });
-
-              completed++;
-              this.audioJobs.updateFromHeartbeat(job.jobId, {
-                status: "running",
-                completedChapters: completed,
-                resolvedEngine,
-                fallbackReason: runtimeFallbackReason ?? fallbackReason,
-                currentChapterIndex: chIdx,
-                currentChapterTitle: ch.title,
-              });
-            } finally {
-              for (const f of [tmpIn, tmpOgg, tmpCues]) {
-                try {
-                  if (fs.existsSync(f)) fs.unlinkSync(f);
-                } catch {
-                  /* ignore */
+                // Single transient glitch (e.g. Colab runtime timeout after hours): reprovision once and retry this chapter
+                console.warn(`[ColabDispatcher] Reprovisioning Colab runtime once and retrying chapter ${chIdx}...`);
+                this.warmSessionActive = false;
+                this.warmSessionEngine = null;
+                const rec = await this.ensureWarmSession(resolvedEngine, Math.max(2000, ch.content.length), false);
+                resolvedEngine = rec.engine;
+                lastProductiveAt = Date.now();
+              } finally {
+                for (const f of [tmpIn, tmpOgg, tmpCues]) {
+                  try {
+                    if (fs.existsSync(f)) fs.unlinkSync(f);
+                  } catch {
+                    /* ignore */
+                  }
                 }
               }
             }
+            clearInterval(chapterKeepAlive);
           }
 
           this.audioJobs.updateFromHeartbeat(job.jobId, {
@@ -1195,7 +1238,7 @@ export class ColabHeadlessDispatcher {
     } finally {
       this.activeJobId = null;
       this.busy = false;
-      if (this.stopRequested) {
+      if (this.stopRequested || shouldForceStopGpu) {
         this.warmSessionActive = false;
         this.warmSessionEngine = null;
         await this.runColab(["stop", "--all"], 45_000).catch(() => {});

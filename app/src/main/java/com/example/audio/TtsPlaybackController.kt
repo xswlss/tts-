@@ -696,6 +696,34 @@ class TtsPlaybackController(
         persistCurrentChapterAudioProgress()
     }
 
+    /**
+     * Unified seek entry point invoked by system MediaSession / Honor MagicOS Control Center scrub bar.
+     * Supports true millisecond scrubbing in CHAPTER_AUDIO mode and proportional paragraph scrubbing in TTS_STREAM mode.
+     */
+    fun seekFromMediaSession(positionMs: Long) {
+        val s = _state.value
+        if (!s.isActive) return
+        if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && currentTimeline != null) {
+            seekAudioPosition(positionMs)
+            return
+        }
+        if (s.paragraphs.isNotEmpty()) {
+            val targetIdx = (positionMs.coerceAtLeast(0L) / 10_000L)
+                .toInt()
+                .coerceIn(0, s.paragraphs.lastIndex)
+            jumpToParagraph(targetIdx)
+        }
+    }
+
+    fun setSpeechRateFromMediaSession(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 3.0f)
+        _state.update { it.copy(speechRate = clamped) }
+        engineManager.updateSpeechRate(clamped)
+        scope.launch {
+            repository.preferences.updateTtsSettings(speechRate = clamped)
+        }
+    }
+
     fun stepAudioSeconds(deltaSec: Int) {
         val s = _state.value
         if (!s.isActive) return
