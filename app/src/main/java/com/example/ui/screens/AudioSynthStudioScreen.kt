@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,25 +21,25 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -46,9 +47,8 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -70,24 +70,26 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.audio.ChapterBatchPlan
+import com.example.audio.AudioSynthRecommender
+import com.example.data.local.BookEntity
 import com.example.data.local.CloudTtsModels
-import com.example.data.network.AudioSynthJobDto
 import com.example.data.network.ColabUsageStatusDto
+import com.example.data.repository.BookRepository
 import com.example.ui.components.AudioOrderTab
-import com.example.ui.components.AudioSynthChapterSection
 import com.example.ui.components.BookCoverCard
+import com.example.ui.components.ChapterAudioWorkbenchSheet
+import com.example.ui.components.ColabTelemetryDetailSheet
+import com.example.ui.components.ModelAndEnginePickerSheet
 import com.example.ui.components.OrderStyleJobCard
 import com.example.ui.components.StudioBookPickerSheet
 import com.example.ui.components.matchesOrderTab
 import com.example.ui.components.menuButtonMotion
-import com.example.ui.components.pressScaleFeedback
 import com.example.ui.components.rememberSecondaryEntranceDriver
-import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.MewcpBellGold
 import com.example.ui.theme.MewcpCatEarBlush
@@ -99,6 +101,13 @@ import java.util.Locale
 import kotlin.math.max
 
 private val DangerRed = Color(0xFFD32F2F)
+private val Qwen3Accent = Color(0xFF2E7D32)
+private val CosyAccent = Color(0xFF3949AB)
+
+private enum class StudioPrimaryTab(val label: String) {
+    CREATE("制作音频"),
+    QUEUE("任务队列")
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -123,20 +132,32 @@ fun AudioSynthStudioScreen(
         books.filter { (!it.isLocal || it.audioChaptersCount > 0) && !it.id.startsWith("builtin_") }
     }
 
+    var primaryTab by remember { mutableStateOf(StudioPrimaryTab.CREATE) }
     var selectedBookId by remember { mutableStateOf("") }
-    var showBookPicker by remember { mutableStateOf(false) }
     var startChapterIndex by remember { mutableIntStateOf(0) }
-    var desiredCount by remember { mutableIntStateOf(10) }
+    var desiredCount by remember { mutableIntStateOf(20) }
     var initializedRecBookId by remember { mutableStateOf("") }
-    var latestPlan by remember { mutableStateOf<ChapterBatchPlan?>(null) }
+    // Non-null when user hand-picked arbitrary chapters inside the Scheme C Workbench
+    var customSelectedIndices by remember { mutableStateOf<Set<Int>?>(null) }
+
     var selectedTtsModel by remember(prefs.cloudTtsModel) { mutableStateOf(prefs.cloudTtsModel) }
     var enginePreference by remember { mutableStateOf("auto") }
-    var selectedOrderTab by remember { mutableStateOf(AudioOrderTab.RUNNING) }
+    var selectedOrderTab by remember { mutableStateOf(AudioOrderTab.ALL) }
+
+    // Clean bottom sheets
+    var showBookPicker by remember { mutableStateOf(false) }
+    var showChapterWorkbench by remember { mutableStateOf(false) }
+    var showModelPicker by remember { mutableStateOf(false) }
+    var showTelemetrySheet by remember { mutableStateOf(false) }
+    var showCustomCountDialog by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     val isApproved = prefs.isCloudApproved
-    val hasActiveJob = jobs.any { it.status == "pending" || it.status == "running" }
+    val runningJobsCount = remember(jobs) {
+        jobs.count { it.status == "pending" || it.status == "running" || it.status == "stalled" }
+    }
+    val hasActiveJob = runningJobsCount > 0
     val isWarmStandby = colabStatus?.warmSessionActive == true && !hasActiveJob
 
     LaunchedEffect(isApproved) {
@@ -146,7 +167,6 @@ fun AudioSynthStudioScreen(
         }
     }
 
-    // 10s live telemetry polling while active or warm-standby
     LaunchedEffect(isApproved, hasActiveJob, isWarmStandby) {
         while (isApproved && (hasActiveJob || isWarmStandby)) {
             delay(10_000L)
@@ -154,7 +174,6 @@ fun AudioSynthStudioScreen(
         }
     }
 
-    // Refresh clock whenever status updates; tick 1s during warm standby or 15s during L4 cooldown
     LaunchedEffect(isWarmStandby, colabStatus?.idleShutdownAt, colabStatus?.l4CooldownUntil) {
         nowMs = System.currentTimeMillis()
         while (true) {
@@ -183,8 +202,102 @@ fun AudioSynthStudioScreen(
         val maxIdx = max(0, book.totalChapters - 1)
         startChapterIndex = book.currentChapterIndex.coerceIn(0, maxIdx)
         initializedRecBookId = ""
+        customSelectedIndices = null
         if (isApproved) {
             viewModel.refreshBookAudioStatus(book.id, refreshRemote = true)
+        }
+    }
+
+    val selectedAudioStatus = selectedBook?.let { audioStatusMap[it.id] }
+    val existingAudioIndices = remember(selectedAudioStatus) {
+        selectedAudioStatus?.allDownloadedOrSynthesized ?: emptySet()
+    }
+    val activeQueuedIndices = remember(jobs, selectedBook?.id) {
+        val id = selectedBook?.id ?: return@remember emptySet()
+        AudioSynthRecommender.collectActiveQueuedChapters(jobs, id)
+    }
+
+    val recommendation = remember(
+        selectedBook?.id,
+        selectedBook?.totalChapters,
+        selectedBook?.totalWordCount,
+        sessions,
+        prefs.ttsSpeechRate,
+        existingAudioIndices,
+        activeQueuedIndices,
+        startChapterIndex,
+        colabStatus?.balanceUnits
+    ) {
+        val book = selectedBook
+        if (book == null) {
+            AudioSynthRecommender.recommendSweetSpot(
+                book = BookEntity(id = "", title = ""),
+                sessions = emptyList(),
+                speechRate = 1.0f,
+                existingAudioIndices = emptySet(),
+                activeQueuedIndices = emptySet(),
+                startChapterIndex = 0,
+                remainingCuBalance = null
+            )
+        } else {
+            AudioSynthRecommender.recommendSweetSpot(
+                book = book,
+                sessions = sessions,
+                speechRate = prefs.ttsSpeechRate,
+                existingAudioIndices = existingAudioIndices,
+                activeQueuedIndices = activeQueuedIndices,
+                startChapterIndex = startChapterIndex,
+                remainingCuBalance = colabStatus?.balanceUnits
+            )
+        }
+    }
+
+    LaunchedEffect(selectedBook?.id, recommendation.recommendedCount) {
+        val book = selectedBook ?: return@LaunchedEffect
+        if (initializedRecBookId != book.id && recommendation.recommendedCount > 0) {
+            initializedRecBookId = book.id
+            desiredCount = recommendation.recommendedCount
+        }
+    }
+
+    val rangeBatchPlan = remember(
+        selectedBook?.totalChapters,
+        startChapterIndex,
+        desiredCount,
+        existingAudioIndices,
+        activeQueuedIndices
+    ) {
+        val total = max(1, selectedBook?.totalChapters ?: 1)
+        AudioSynthRecommender.computeChapterBatchPlan(
+            totalChapters = total,
+            startChapterIndex = startChapterIndex,
+            desiredCount = desiredCount,
+            existingAudioIndices = existingAudioIndices,
+            activeQueuedIndices = activeQueuedIndices
+        )
+    }
+
+    // Effective chapter targets: either custom picked in Scheme C workbench OR rangeBatchPlan
+    val effectiveTargets: List<Int> = remember(customSelectedIndices, rangeBatchPlan, existingAudioIndices, activeQueuedIndices) {
+        val custom = customSelectedIndices
+        if (custom != null) {
+            custom.filter { it !in existingAudioIndices && it !in activeQueuedIndices }.sorted()
+        } else {
+            rangeBatchPlan.targetIndices
+        }
+    }
+
+    val activeModelOpt = remember(selectedTtsModel) { CloudTtsModels.optionFor(selectedTtsModel) }
+    val estimatedCuForTargets = remember(effectiveTargets.size, selectedBook?.totalWordCount, selectedBook?.totalChapters, selectedTtsModel) {
+        val count = effectiveTargets.size
+        if (count <= 0) 0.0
+        else {
+            val avgWords = if (selectedBook != null && selectedBook.totalChapters > 0 && selectedBook.totalWordCount > 0L) {
+                (selectedBook.totalWordCount.toDouble() / selectedBook.totalChapters.toDouble()).coerceIn(800.0, 8000.0)
+            } else 2800.0
+            val audioHours = (count * avgWords) / 17400.0
+            val cuPerAudioHr = if (selectedTtsModel == CloudTtsModels.QWEN3_TTS) 0.28 else 0.58
+            audioHours * cuPerAudioHr + 0.02
         }
     }
 
@@ -205,18 +318,31 @@ fun AudioSynthStudioScreen(
         jobs.count { it.status in set }
     }
 
+    fun submitTargets(targets: List<Int>) {
+        val book = selectedBook ?: return
+        if (targets.isEmpty()) return
+        viewModel.createAudioJob(
+            bookId = book.id,
+            chapterStart = targets.first(),
+            chapterEnd = targets.last(),
+            ttsModel = activeModelOpt.id,
+            enginePreference = if (activeModelOpt.id == CloudTtsModels.QWEN3_TTS) "qwen3_t4" else enginePreference,
+            targetChapterIndices = targets
+        ) { res ->
+            if (res.isSuccess) {
+                customSelectedIndices = null
+                showChapterWorkbench = false
+                primaryTab = StudioPrimaryTab.QUEUE
+                selectedOrderTab = AudioOrderTab.RUNNING
+            }
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("语音压制合成台", fontWeight = FontWeight.Bold)
-                        Text(
-                            text = "Colab 极速压制 · 支持 Qwen3-TTS 1.7B / CosyVoice2 切换",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text("语音合成台", fontWeight = FontWeight.Bold)
                 },
                 navigationIcon = {
                     IconButton(
@@ -229,15 +355,11 @@ fun AudioSynthStudioScreen(
                 actions = {
                     if (isApproved) {
                         IconButton(
-                            onClick = { viewModel.refreshAudioJobs(refreshFromDrive = false) },
-                            enabled = !isLoading,
-                            modifier = Modifier.menuButtonMotion(
-                                progressProvider = entrance,
-                                index = 1,
-                                enabled = !isLoading,
-                                slideOffsetDp = 8.dp,
-                                pressedScale = 0.88f
-                            )
+                            onClick = {
+                                viewModel.refreshAudioJobs(refreshFromDrive = false)
+                                selectedBook?.let { viewModel.refreshBookAudioStatus(it.id, refreshRemote = true) }
+                            },
+                            enabled = !isLoading
                         ) {
                             if (isLoading) {
                                 CircularProgressIndicator(
@@ -246,7 +368,7 @@ fun AudioSynthStudioScreen(
                                     color = MewcpWarmWood
                                 )
                             } else {
-                                Icon(Icons.Filled.Refresh, contentDescription = "刷新仪表盘")
+                                Icon(Icons.Filled.Refresh, contentDescription = "刷新状态")
                             }
                         }
                     }
@@ -255,536 +377,244 @@ fun AudioSynthStudioScreen(
                     containerColor = MaterialTheme.colorScheme.background
                 )
             )
+        },
+        bottomBar = {
+            if (isApproved && primaryTab == StudioPrimaryTab.CREATE && selectedBook != null) {
+                StudioStickyDispatchBar(
+                    modelShort = activeModelOpt.shortBadge,
+                    isQwen3 = activeModelOpt.id == CloudTtsModels.QWEN3_TTS,
+                    targetCount = effectiveTargets.size,
+                    estimatedCu = estimatedCuForTargets,
+                    isCreating = isCreating,
+                    onOpenModelPicker = { showModelPicker = true },
+                    onSubmit = { submitTargets(effectiveTargets) }
+                )
+            }
         }
     ) { innerPadding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
                 .padding(innerPadding)
-                .navigationBarsPadding(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Security Auth Guard
             if (!isApproved) {
-                item {
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Lock,
-                                contentDescription = null,
-                                tint = MewcpWarmWood,
-                                modifier = Modifier.size(36.dp)
-                            )
-                            Text(
-                                text = "合成台已锁定（需通过服务端审批）",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "为保护你的 Google Colab 算力点数不被未授权设备消耗，请先前往「我的 → 云端连接」绑定你的 VPS 并完成 SSH 设备审批。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                return@LazyColumn
-            }
-
-            // 1. Telemetry Hero Dashboard Card (CU Balance + Estimated Audio Hours + Emergency Stop)
-            item {
-                DashboardTelemetryHeroCard(
-                    status = colabStatus,
-                    hasActiveJob = hasActiveJob,
-                    nowMs = nowMs,
-                    isStopping = isStopping,
-                    entrance = entrance,
-                    onEmergencyStop = { viewModel.stopColabNow() }
-                )
-            }
-
-            // 2. Smart Dispatch & Engine Auto-Routing Card
-            item {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .staggeredMenuEntrance(entrance, index = 3)
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    contentAlignment = Alignment.TopCenter
                 ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = null,
-                                tint = MewcpWarmWood,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "新建压制任务",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        if (cloudBooks.isEmpty()) {
-                            Text(
-                                text = "书架暂无云端书籍，请先在书架同步云端小说后再发起压制。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            // 1. Searchable Book Selector Card (handles 100+ books cleanly)
-                            Text(
-                                text = "1. 选择书籍（共 ${cloudBooks.size} 本云端书）",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable { showBookPicker = true }
-                                    .testTag("studio_select_book_card")
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (selectedBook != null) {
-                                        BookCoverCard(
-                                            title = selectedBook.title,
-                                            author = selectedBook.author,
-                                            coverUrl = selectedBook.coverUrl,
-                                            colorSeed = selectedBook.coverColorSeed,
-                                            modifier = Modifier.size(width = 44.dp, height = 60.dp)
-                                        )
-                                        Spacer(Modifier.width(12.dp))
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                                        ) {
-                                            Text(
-                                                text = selectedBook.title,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = "${selectedBook.author.ifBlank { "未知作者" }} · 共 ${selectedBook.totalChapters} 章",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            val curAudioCount = audioStatusMap[selectedBook.id]
-                                                ?.allDownloadedOrSynthesized?.size
-                                                ?: selectedBook.audioChaptersCount
-                                            Text(
-                                                text = "读至第 ${selectedBook.currentChapterIndex + 1} 章 · 已压制 $curAudioCount 章",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MewcpWarmWood,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        }
-                                    } else {
-                                        Text(
-                                            text = "点击选择要压制的书籍",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = MewcpWarmWood.copy(alpha = 0.14f)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.SwapHoriz,
-                                                contentDescription = "更换书籍",
-                                                tint = MewcpWarmWood,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(
-                                                text = "换书",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MewcpWarmWood,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 2. Smart Chapter Sweet-Spot Recommender + Visualized Chapter Audio Map + Deletion
-                            if (selectedBook != null) {
-                                AudioSynthChapterSection(
-                                    book = selectedBook,
-                                    audioStatus = audioStatusMap[selectedBook.id],
-                                    isLoadingAudioStatus = isLoadingAudioStatus,
-                                    isDeletingAudio = isDeletingAudio,
-                                    activeJobs = jobs,
-                                    sessions = sessions,
-                                    speechRate = prefs.ttsSpeechRate,
-                                    remainingCuBalance = colabStatus?.balanceUnits,
-                                    startChapterIndex = startChapterIndex,
-                                    onStartChapterChange = { startChapterIndex = it },
-                                    desiredCount = desiredCount,
-                                    onDesiredCountChange = { desiredCount = it },
-                                    onRefreshAudioStatus = {
-                                        viewModel.refreshBookAudioStatus(selectedBook.id, refreshRemote = true)
-                                    },
-                                    onDeleteChapterAudios = { indices, deleteCloudToo ->
-                                        viewModel.deleteChapterAudios(selectedBook.id, indices, deleteCloudToo)
-                                    },
-                                    onPlanUpdated = { plan, rec ->
-                                        latestPlan = plan
-                                        if (initializedRecBookId != selectedBook.id) {
-                                            initializedRecBookId = selectedBook.id
-                                            desiredCount = rec.recommendedCount
-                                        }
-                                    }
-                                )
-                            }
-
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                            // 2.5 Cloud TTS Model Selector (Qwen3-TTS 1.7B vs CosyVoice2-0.5B)
-                            Text(
-                                text = "2. 选择云端语音模型（可随时切换）",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                CloudTtsModels.all.forEach { modelOpt ->
-                                    val isSelected = selectedTtsModel == modelOpt.id
-                                    val accent = if (modelOpt.id == CloudTtsModels.QWEN3_TTS) EmeraldOnline else MewcpMidnightBlue
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = if (isSelected) accent.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
-                                        border = BorderStroke(
-                                            width = if (isSelected) 1.5.dp else 1.dp,
-                                            color = if (isSelected) accent else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                                        ),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .clickable {
-                                                selectedTtsModel = modelOpt.id
-                                                viewModel.setCloudTtsModel(modelOpt.id)
-                                            }
-                                            .testTag("studio_model_${modelOpt.id}")
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = modelOpt.label,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = if (isSelected) accent else MaterialTheme.colorScheme.onSurface
-                                                )
-                                                Spacer(Modifier.width(6.dp))
-                                                if (modelOpt.recommended) {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(6.dp),
-                                                        color = EmeraldOnline.copy(alpha = 0.18f)
-                                                    ) {
-                                                        Text(
-                                                            text = "主力推荐",
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = Color(0xFF1B5E20),
-                                                            fontWeight = FontWeight.Bold,
-                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                        )
-                                                    }
-                                                }
-                                                Spacer(Modifier.weight(1f))
-                                                Surface(
-                                                    shape = RoundedCornerShape(6.dp),
-                                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
-                                                ) {
-                                                    Text(
-                                                        text = modelOpt.speedHighlight,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = accent,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                    )
-                                                }
-                                            }
-                                            Text(
-                                                text = modelOpt.subtitle,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (selectedTtsModel == CloudTtsModels.QWEN3_TTS) {
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = EmeraldOnline.copy(alpha = 0.08f),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = "Qwen3-TTS 1.7B 专属极速通道：固定使用常年有货的标准 T4（1.32 CU/hr，不抢 L4），复用系统 PyTorch 44s 极速冷启 + 预烘焙甜美桃子 2.0 音色 + Length-Bucketed Batch=16（实测 RTF≈0.20，约 0.26 CU/音频小时）。连续压制时 3 分钟热机 0 秒复开。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(10.dp)
-                                    )
-                                }
-                            } else {
-                                Text(
-                                    text = "3. CosyVoice2 推理加速策略（四档动态算力调度）",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    listOf(
-                                        "auto" to "动态最优（推荐）",
-                                        "t4_1x" to "T4 单进程",
-                                        "t4_2x" to "T4 双进程",
-                                        "t4_vllm" to "T4 vLLM",
-                                        "l4_4x" to "L4 四进程"
-                                    ).forEachIndexed { idx, (key, label) ->
-                                        FilterChip(
-                                            selected = enginePreference == key,
-                                            onClick = { enginePreference = key },
-                                            label = { Text(label) },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = MewcpMidnightBlue.copy(alpha = 0.14f),
-                                                selectedLabelColor = MewcpMidnightBlue
-                                            ),
-                                            modifier = Modifier.menuButtonMotion(entrance, index = 6 + idx, slideOffsetDp = 8.dp)
-                                        )
-                                    }
-                                }
-
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    val vllmHint = if (colabStatus?.vllmCacheReady == true) "vLLM 快照已就绪" else "待建 vLLM 快照时自动回落双进程"
-                                    Text(
-                                        text = when (enginePreference) {
-                                            "auto" -> "动态最优：按实测费率与 RTF 计算预期 CU；极短单走 T4 单进程；长单优先对比 L4 与 T4 vLLM，L4 抢卡超时 60s 或开机 5s 高价即熔断切回 T4 最优档（$vllmHint）。3 分钟热机向下兼容复用。"
-                                            "t4_1x" -> "T4 单进程 FP16：仅加载 1 份模型，启动最快、空闲成本最低，适合 < 800 字或短试听。"
-                                            "t4_2x" -> "T4 双进程 FP16：双子进程并发压制（~6.5GB VRAM），零依赖风险的稳健主力。"
-                                            "t4_vllm" -> "T4 vLLM（py3.11 隔离快照）：长任务 T4 最优备胎，若快照未就绪或加载异常自动无感回落 T4 双进程。"
-                                            else -> "L4 四进程 BF16：四子进程并发（~13GB/22.5GB VRAM），有卡且划算时的长任务最高效率档；60s 抢不到自动切回 T4 最优档。"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(10.dp)
-                                    )
-                                }
-                            }
-
-                            val targetIndices = latestPlan?.targetIndices.orEmpty()
-                            val canSubmit = selectedBook != null && targetIndices.isNotEmpty() && !isCreating
-                            val activeModelOpt = remember(selectedTtsModel) { CloudTtsModels.optionFor(selectedTtsModel) }
-
-                            Button(
-                                onClick = {
-                                    val book = selectedBook ?: return@Button
-                                    val plan = latestPlan ?: return@Button
-                                    if (plan.targetIndices.isEmpty()) return@Button
-                                    viewModel.createAudioJob(
-                                        bookId = book.id,
-                                        chapterStart = plan.targetIndices.first(),
-                                        chapterEnd = plan.targetIndices.last(),
-                                        ttsModel = activeModelOpt.id,
-                                        enginePreference = if (activeModelOpt.id == CloudTtsModels.QWEN3_TTS) "qwen3_t4" else enginePreference,
-                                        targetChapterIndices = plan.targetIndices
-                                    ) { res ->
-                                        if (res.isSuccess) {
-                                            selectedOrderTab = AudioOrderTab.RUNNING
-                                        }
-                                    }
-                                },
-                                enabled = canSubmit,
-                                colors = ButtonDefaults.buttonColors(containerColor = MewcpWarmWood),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("studio_submit_job_button")
-                                    .menuButtonMotion(
-                                        progressProvider = entrance,
-                                        index = 8,
-                                        enabled = canSubmit
-                                    )
-                            ) {
-                                if (isCreating) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp,
-                                        color = Color.White
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("正在向 VPS 派发任务...")
-                                } else {
-                                    Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        text = if (targetIndices.isEmpty()) {
-                                            "所选区间均已压制完成"
-                                        } else {
-                                            "用 ${activeModelOpt.shortBadge} 压制（${targetIndices.size} 章未压）"
-                                        },
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Order-Style Task Monitor Header + Tabs (运行中 / 已完成 / 失败 / 全部)
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = "压制任务订单中心",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (hasActiveJob) {
-                                Text(
-                                    text = "运行中任务每 10 秒自动同步进度",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = EmeraldOnline
-                                )
-                            }
-                        }
-                        if (clearableCount > 0) {
-                            TextButton(
-                                onClick = { showClearDialog = true },
-                                modifier = Modifier.testTag("studio_clear_orders_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.DeleteSweep,
-                                    contentDescription = "清理记录",
-                                    tint = DangerRed,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = "清空(${clearableCount})",
-                                    color = DangerRed,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        AudioOrderTab.entries.forEach { tab ->
-                            val count = tabCounts[tab] ?: 0
-                            val isSelected = selectedOrderTab == tab
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = { selectedOrderTab = tab },
-                                label = {
-                                    Text(
-                                        text = "${tab.label} ($count)",
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MewcpMidnightBlue,
-                                    selectedLabelColor = Color.White
-                                ),
-                                modifier = Modifier.testTag("studio_order_tab_${tab.name.lowercase()}")
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (filteredJobs.isEmpty()) {
-                item {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surface,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = when (selectedOrderTab) {
-                                AudioOrderTab.RUNNING -> "当前没有运行中或排队的压制任务。已完成和失败的记录已自动归类到对应分栏。"
-                                AudioOrderTab.COMPLETED -> "暂无已完成的压制记录。"
-                                AudioOrderTab.FAILED -> "暂无失败或中断的任务记录，运行很顺利喵~"
-                                AudioOrderTab.ALL -> "暂无压制订单记录。在上方选书并点击启动后，这里会实时显示每章进度与算力状态。"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Filled.Lock, contentDescription = null, tint = MewcpWarmWood, modifier = Modifier.size(36.dp))
+                            Text("合成台已锁定（需服务端审批）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = "请先前往「我的 → 云端连接」绑定你的 VPS 并完成 SSH 设备审批，即可远程调度 Colab 显卡压制语音。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
-            } else {
-                items(filteredJobs, key = { it.jobId }) { job ->
-                    OrderStyleJobCard(
-                        job = job,
-                        isStopping = isStopping,
-                        onStopJob = if (job.status == "running" || job.status == "pending" || job.status == "stalled") {
-                            { viewModel.stopColabNow() }
-                        } else null,
-                        onDeleteJob = { viewModel.deleteAudioJob(job.jobId) }
-                    )
+                return@Column
+            }
+
+            // 1. Compact Single-Row Colab Status Pill (replaces bulky hero dashboard!)
+            CompactColabStatusBar(
+                status = colabStatus,
+                hasActiveJob = hasActiveJob,
+                nowMs = nowMs,
+                isStopping = isStopping,
+                onOpenDetails = { showTelemetrySheet = true },
+                onEmergencyStop = { viewModel.stopColabNow() },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            // 2. Scheme A Dual Segmented Tabs: [制作音频] | [任务队列]
+            StudioSegmentedTabs(
+                selectedTab = primaryTab,
+                runningJobsCount = runningJobsCount,
+                totalJobsCount = jobs.size,
+                onSelectTab = { primaryTab = it },
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+
+            Spacer(Modifier.height(12.dp))
+
+            // 3. Tab Body
+            when (primaryTab) {
+                StudioPrimaryTab.CREATE -> {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (cloudBooks.isEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "书架暂无云端书籍，请先在书架同步云端小说后再发起压制。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(18.dp)
+                                )
+                            }
+                        } else if (selectedBook != null) {
+                            // Card 1: Clean Book Card with per-model progress bar
+                            CompactBookHeroCard(
+                                book = selectedBook,
+                                audioStatus = selectedAudioStatus,
+                                onChangeBook = { showBookPicker = true }
+                            )
+
+                            // Card 2: Chapter Range Card + Scheme C Chapter Workbench Entry
+                            CompactChapterSelectionCard(
+                                book = selectedBook,
+                                audioStatus = selectedAudioStatus,
+                                startChapterIndex = startChapterIndex,
+                                desiredCount = desiredCount,
+                                recommendationCount = recommendation.recommendedCount,
+                                remainingMissingCount = rangeBatchPlan.remainingMissingCount,
+                                skippedInRangeCount = rangeBatchPlan.skippedInRange.size,
+                                effectiveTargets = effectiveTargets,
+                                isCustomMode = customSelectedIndices != null,
+                                isLoadingStatus = isLoadingAudioStatus,
+                                onSelectPresetCount = { cnt ->
+                                    customSelectedIndices = null
+                                    desiredCount = cnt
+                                },
+                                onResetCustom = { customSelectedIndices = null },
+                                onOpenCustomCountDialog = { showCustomCountDialog = true },
+                                onOpenWorkbench = { showChapterWorkbench = true }
+                            )
+
+                            // Card 3: Single-Line Model & Voice Card (opens clean picker sheet)
+                            CompactModelSummaryCard(
+                                selectedTtsModel = selectedTtsModel,
+                                enginePreference = enginePreference,
+                                onClick = { showModelPicker = true }
+                            )
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                    }
+                }
+
+                StudioPrimaryTab.QUEUE -> {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                    ) {
+                        // Filter row + Clear button
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                AudioOrderTab.entries.forEach { tab ->
+                                    val count = tabCounts[tab] ?: 0
+                                    val isSel = selectedOrderTab == tab
+                                    FilterChip(
+                                        selected = isSel,
+                                        onClick = { selectedOrderTab = tab },
+                                        label = {
+                                            Text(
+                                                text = "${tab.label} $count",
+                                                fontSize = 12.sp,
+                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MewcpMidnightBlue,
+                                            selectedLabelColor = Color.White
+                                        ),
+                                        modifier = Modifier.height(34.dp)
+                                    )
+                                }
+                            }
+                            if (clearableCount > 0) {
+                                IconButton(onClick = { showClearDialog = true }) {
+                                    Icon(
+                                        imageVector = Icons.Filled.DeleteSweep,
+                                        contentDescription = "清理记录",
+                                        tint = DangerRed,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+
+                        if (filteredJobs.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = when (selectedOrderTab) {
+                                        AudioOrderTab.RUNNING -> "当前没有运行中或排队的压制任务"
+                                        AudioOrderTab.COMPLETED -> "暂无已完成的压制记录"
+                                        AudioOrderTab.FAILED -> "暂无失败或中断记录"
+                                        AudioOrderTab.ALL -> "暂无压制记录，切到「制作音频」即可发起"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                items(filteredJobs, key = { it.jobId }) { job ->
+                                    OrderStyleJobCard(
+                                        job = job,
+                                        isStopping = isStopping,
+                                        onStopJob = if (job.status == "running" || job.status == "pending" || job.status == "stalled") {
+                                            { viewModel.stopColabNow() }
+                                        } else null,
+                                        onDeleteJob = { viewModel.deleteAudioJob(job.jobId) }
+                                    )
+                                }
+                                item { Spacer(Modifier.height(12.dp)) }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
+    // ==================== Bottom Sheets & Dialogs ====================
     if (showBookPicker) {
         StudioBookPickerSheet(
             books = cloudBooks,
@@ -797,14 +627,98 @@ fun AudioSynthStudioScreen(
         )
     }
 
+    if (showChapterWorkbench && selectedBook != null) {
+        ChapterAudioWorkbenchSheet(
+            book = selectedBook,
+            audioStatus = selectedAudioStatus,
+            activeQueuedIndices = activeQueuedIndices,
+            recommendation = recommendation,
+            rangeBatchPlan = rangeBatchPlan,
+            startChapterIndex = startChapterIndex,
+            desiredCount = desiredCount,
+            customSelectedIndices = customSelectedIndices,
+            selectedTtsModel = selectedTtsModel,
+            isLoadingAudioStatus = isLoadingAudioStatus,
+            isDeletingAudio = isDeletingAudio,
+            isCreatingJob = isCreating,
+            onStartChapterChange = { startChapterIndex = it },
+            onDesiredCountChange = { desiredCount = it },
+            onCustomSelectedChange = { customSelectedIndices = it },
+            onOpenModelPicker = { showModelPicker = true },
+            onRefreshAudioStatus = { viewModel.refreshBookAudioStatus(selectedBook.id, refreshRemote = true) },
+            onDeleteChapterAudios = { indices, deleteCloud ->
+                viewModel.deleteChapterAudios(selectedBook.id, indices, deleteCloudToo = deleteCloud)
+            },
+            onDirectSubmit = { targets -> submitTargets(targets) },
+            onDismiss = { showChapterWorkbench = false }
+        )
+    }
+
+    if (showModelPicker) {
+        ModelAndEnginePickerSheet(
+            selectedTtsModel = selectedTtsModel,
+            enginePreference = enginePreference,
+            vllmCacheReady = colabStatus?.vllmCacheReady == true,
+            onSelectModel = { modelId ->
+                selectedTtsModel = modelId
+                viewModel.setCloudTtsModel(modelId)
+            },
+            onSelectEngine = { enginePreference = it },
+            onDismiss = { showModelPicker = false }
+        )
+    }
+
+    if (showTelemetrySheet) {
+        ColabTelemetryDetailSheet(
+            status = colabStatus,
+            hasActiveJob = hasActiveJob,
+            nowMs = nowMs,
+            isStopping = isStopping,
+            onEmergencyStop = { viewModel.stopColabNow() },
+            onDismiss = { showTelemetrySheet = false }
+        )
+    }
+
+    if (showCustomCountDialog) {
+        var input by remember { mutableStateOf(desiredCount.toString()) }
+        AlertDialog(
+            onDismissRequest = { showCustomCountDialog = false },
+            title = { Text("自定义压制章数") },
+            text = {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it.filter { c -> c.isDigit() }.take(4) },
+                    label = { Text("从第 ${startChapterIndex + 1} 章起新压章数") },
+                    suffix = { Text("章") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val n = input.toIntOrNull()
+                        if (n != null && n > 0) {
+                            customSelectedIndices = null
+                            desiredCount = n.coerceAtMost(max(1, rangeBatchPlan.remainingMissingCount))
+                        }
+                        showCustomCountDialog = false
+                    }
+                ) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomCountDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
     if (showClearDialog) {
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
             title = { Text("清理历史压制记录") },
             text = {
-                Text(
-                    "确定要清空当前分栏下 $clearableCount 条历史记录吗？（仅删除任务订单日志，已压制好的云端和本地音频不会被删除）"
-                )
+                Text("确定清空当前分栏下 $clearableCount 条历史记录吗？（仅删除任务日志，已压制好的音频不会受影响）")
             },
             confirmButton = {
                 Button(
@@ -813,406 +727,664 @@ fun AudioSynthStudioScreen(
                         viewModel.clearAudioJobs(clearableStatuses)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
-                ) {
-                    Text("确认清理")
-                }
+                ) { Text("确认清理") }
             },
             dismissButton = {
-                TextButton(onClick = { showClearDialog = false }) {
-                    Text("取消")
-                }
+                TextButton(onClick = { showClearDialog = false }) { Text("取消") }
             }
         )
     }
 }
 
 @Composable
-private fun DashboardTelemetryHeroCard(
+private fun CompactColabStatusBar(
     status: ColabUsageStatusDto?,
     hasActiveJob: Boolean,
     nowMs: Long,
     isStopping: Boolean,
-    entrance: () -> Float,
-    onEmergencyStop: () -> Unit
+    onOpenDetails: () -> Unit,
+    onEmergencyStop: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val balance = status?.balanceUnits
-    val progress = ((balance ?: 0.0) / 200.0).toFloat().coerceIn(0f, 1f)
     val activeGpus = status?.activeAssignments ?: 0
     val isBusy = status?.dispatcherBusy == true
     val isWarm = status?.warmSessionActive == true && !isBusy
     val idleRemainSec = ((status?.idleShutdownAt ?: 0L) - nowMs).coerceAtLeast(0L) / 1000L
-    val canEmergencyStop = activeGpus > 0 || isBusy || hasActiveJob || isWarm
-
-    val activeGpu = status?.activeGpuType ?: when (status?.activeEngineMode) {
-        "l4_4x" -> "L4"
-        else -> "T4"
-    }
+    val canStop = activeGpus > 0 || isBusy || hasActiveJob || isWarm
     val estQwen3Hours = status?.estimatedHoursQwen3T4 ?: balance?.let { it / 0.277 }
-    val estT4VllmHours = status?.estimatedHoursT4Vllm ?: status?.estimatedHoursVllm ?: balance?.let { it / 0.56 }
-    val estL4Hours = status?.estimatedHoursL4 ?: balance?.let { it / 1.35 }
-    val lastT4Rate = status?.lastT4Rate ?: 1.32
-    val lastL4Rate = status?.lastL4Rate ?: 2.73
-    val l4CooldownRemainMin = ((status?.l4CooldownUntil ?: 0L) - nowMs).coerceAtLeast(0L) / 60_000L
-    val isL4Cooling = (status?.l4CooldownUntil ?: 0L) > nowMs
+
+    val dotColor = when {
+        isBusy -> MewcpBellGold
+        isWarm -> MewcpCatEarBlush
+        activeGpus > 0 -> DangerRed
+        else -> EmeraldOnline
+    }
+    val statusText = when {
+        isBusy -> {
+            val rateStr = String.format(Locale.US, "%.2f/hr", status?.usageRatePerHr ?: status?.lastT4Rate ?: 1.32)
+            val balStr = balance?.let { String.format(Locale.US, " · 余 %.1f CU", it) } ?: ""
+            "压制中 · $rateStr$balStr"
+        }
+        isWarm -> {
+            val balStr = balance?.let { String.format(Locale.US, " · 余 %.1f CU", it) } ?: ""
+            "热机复用 ${idleRemainSec}s$balStr"
+        }
+        balance != null -> {
+            val hrsStr = estQwen3Hours?.let { String.format(Locale.US, " · 约 %.0fh", it) } ?: ""
+            String.format(Locale.US, "%.2f CU%s", balance, hrsStr)
+        }
+        else -> "正在连接算力状态…"
+    }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .staggeredMenuEntrance(entrance, index = 2)
-            .clip(RoundedCornerShape(18.dp))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(MewcpMidnightBlue, Color(0xFF283B52))
-                )
-            )
-            .padding(18.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Brush.horizontalGradient(listOf(MewcpMidnightBlue, Color(0xFF283B52))))
+            .clickable(onClick = onOpenDetails)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("compact_colab_status_bar")
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            // Top Status Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    isBusy -> MewcpBellGold
-                                    isWarm -> MewcpCatEarBlush
-                                    activeGpus > 0 -> DangerRed
-                                    else -> EmeraldOnline
-                                }
-                            )
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    val fallbackBusyRate = if (activeGpu == "L4") lastL4Rate else lastT4Rate
-                    Text(
-                        text = when {
-                            isBusy -> "$activeGpu 运行中 · ${String.format(Locale.US, "%.2f", status?.usageRatePerHr ?: fallbackBusyRate)} CU/hr"
-                            isWarm -> "$activeGpu 热机复用 · ${idleRemainSec}s 后关机"
-                            activeGpus > 0 -> "检测到 $activeGpus 台显卡在线"
-                            else -> "显卡空闲 · 0.00 CU/hr"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White.copy(alpha = 0.92f),
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                status?.activeEngineMode?.let { mode ->
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MewcpBellGold.copy(alpha = 0.22f)
-                    ) {
-                        Text(
-                            text = when (mode) {
-                                "qwen3_t4" -> "Qwen3 1.7B · T4"
-                                "l4_4x" -> "L4 四进程"
-                                "t4_vllm", "vllm" -> "T4 vLLM"
-                                "t4_2x", "fast_2x" -> "T4 双进程"
-                                "t4_1x", "fast_1x" -> "T4 单进程"
-                                else -> mode
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MewcpBellGold,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-            }
-
-            // Big CU Balance Metric
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Google Colab 剩余算力点数",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White.copy(alpha = 0.68f)
-                )
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text(
-                        text = balance?.let { String.format(Locale.US, "%.2f", it) } ?: "--",
-                        fontSize = 34.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MewcpBellGold
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "CU / 200.00",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.72f),
-                        modifier = Modifier.padding(bottom = 5.dp)
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { progress },
-                    color = MewcpBellGold,
-                    trackColor = Color.White.copy(alpha = 0.16f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                )
-            }
-
-            // Triple Estimated Audio Duration Gauges + Measured Rates
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color.White.copy(alpha = 0.09f),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = EmeraldOnline, modifier = Modifier.size(13.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Qwen3 1.7B", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.85f), maxLines = 1)
-                        }
-                        Text(
-                            text = estQwen3Hours?.let { String.format(Locale.US, "≈%.0fh", it) } ?: "--",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = EmeraldOnline
-                        )
-                        Text(
-                            text = "T4 必有货",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.65f)
-                        )
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color.White.copy(alpha = 0.09f),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Bolt, contentDescription = null, tint = MewcpBellGold, modifier = Modifier.size(13.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("T4 vLLM", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f), maxLines = 1)
-                        }
-                        Text(
-                            text = estT4VllmHours?.let { String.format(Locale.US, "≈%.0fh", it) } ?: "--",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MewcpBellGold
-                        )
-                        Text(
-                            text = if (status?.vllmCacheReady == true) "快照已就绪" else "待建快照",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.6f)
-                        )
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color.White.copy(alpha = 0.09f),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Speed, contentDescription = null, tint = MewcpCatEarBlush, modifier = Modifier.size(13.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("L4 四进程", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f), maxLines = 1)
-                        }
-                        Text(
-                            text = estL4Hours?.let { String.format(Locale.US, "≈%.0fh", it) } ?: "--",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MewcpCatEarBlush
-                        )
-                        Text(
-                            text = String.format(Locale.US, "%.2f/hr", lastL4Rate),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.6f)
-                        )
-                    }
-                }
-            }
-
-            if (isL4Cooling) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MewcpBellGold.copy(alpha = 0.16f),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "L4 冷却保护中（剩 ${l4CooldownRemainMin + 1} 分钟）：${status?.l4CooldownReason ?: "缺卡或费率偏高"}，期间自动切回 T4 最优档。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MewcpBellGold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                    )
-                }
-            }
-
-            // Emergency Disconnect / Kill GPU Button
-            Button(
-                onClick = onEmergencyStop,
-                enabled = canEmergencyStop && !isStopping,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = DangerRed,
-                    disabledContainerColor = Color.White.copy(alpha = 0.12f),
-                    disabledContentColor = Color.White.copy(alpha = 0.45f)
-                ),
-                shape = RoundedCornerShape(12.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-                    .menuButtonMotion(
-                        progressProvider = entrance,
-                        index = 3,
-                        enabled = canEmergencyStop && !isStopping
-                    )
-            ) {
-                Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = when {
-                        isStopping -> "正在紧急断开并释放显卡..."
-                        canEmergencyStop -> "紧急断开运行中任务 & 释放显卡"
-                        else -> "当前无运行任务（5 分钟防空烧看门狗守护中）"
-                    },
-                    fontWeight = FontWeight.SemiBold,
-                    style = MaterialTheme.typography.labelLarge
-                )
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (canStop) {
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = DangerRed,
+                    modifier = Modifier.clickable(enabled = !isStopping, onClick = onEmergencyStop)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = if (isStopping) "断开中" else "断卡",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "详情",
+                style = MaterialTheme.typography.labelSmall,
+                color = MewcpBellGold,
+                fontWeight = FontWeight.SemiBold
+            )
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "算力详情",
+                tint = MewcpBellGold,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun StudioSegmentedTabs(
+    selectedTab: StudioPrimaryTab,
+    runningJobsCount: Int,
+    totalJobsCount: Int,
+    onSelectTab: (StudioPrimaryTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            StudioPrimaryTab.entries.forEach { tab ->
+                val isSelected = selectedTab == tab
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent,
+                    shadowElevation = if (isSelected) 1.dp else 0.dp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable { onSelectTab(tab) }
+                        .testTag("studio_primary_tab_${tab.name.lowercase()}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 9.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected) MewcpMidnightBlue else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (tab == StudioPrimaryTab.QUEUE && (runningJobsCount > 0 || totalJobsCount > 0)) {
+                            Spacer(Modifier.width(6.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = if (runningJobsCount > 0) Qwen3Accent else MaterialTheme.colorScheme.outlineVariant
+                            ) {
+                                Text(
+                                    text = if (runningJobsCount > 0) "$runningJobsCount" else "$totalJobsCount",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (runningJobsCount > 0) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun StudioJobCard(
-    job: AudioSynthJobDto,
-    isStopping: Boolean,
-    onStopJob: () -> Unit
+private fun CompactBookHeroCard(
+    book: BookEntity,
+    audioStatus: BookRepository.BookAudioStatusSnapshot?,
+    onChangeBook: () -> Unit
 ) {
-    val isActive = job.status == "running" || job.status == "pending"
-    val statusText = when (job.status) {
-        "pending" -> "排队中"
-        "running" -> "压制中"
-        "completed" -> "已完成·已同步"
-        "failed" -> "已停止/失败"
-        "stalled" -> "超时无心跳"
-        else -> job.status
+    val existing = audioStatus?.allDownloadedOrSynthesized ?: emptySet()
+    val totalChapters = max(1, book.totalChapters)
+    val doneCount = if (audioStatus != null) existing.size else book.audioChaptersCount
+    val modelCounts = remember(audioStatus, existing) {
+        var q3 = 0
+        var c2 = 0
+        for (idx in existing) {
+            if (CloudTtsModels.isQwen3(
+                    audioStatus?.chapterModelIds?.get(idx),
+                    audioStatus?.chapterModelLabels?.get(idx),
+                    audioStatus?.chapterVoiceLabels?.get(idx)
+                )
+            ) q3++ else c2++
+        }
+        q3 to c2
     }
-    val statusColor = when (job.status) {
-        "completed" -> EmeraldOnline
-        "running" -> MewcpWarmWood
-        "failed", "stalled" -> DangerRed
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val progress = if (job.totalChapters > 0) {
-        (job.completedChapters.toFloat() / job.totalChapters.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    val q3Frac = (modelCounts.first.toFloat() / totalChapters).coerceIn(0f, 1f)
+    val c2Frac = (modelCounts.second.toFloat() / totalChapters).coerceIn(0f, 1f - q3Frac)
 
-    Card(
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onChangeBook)
+            .testTag("studio_select_book_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BookCoverCard(
+                title = book.title,
+                author = book.author,
+                coverUrl = book.coverUrl,
+                colorSeed = book.coverColorSeed,
+                modifier = Modifier.size(width = 48.dp, height = 64.dp)
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = book.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${book.author.ifBlank { "佚名" }} · 读至第 ${book.currentChapterIndex + 1} 章",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                // Multi-model audio coverage progress bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    if (q3Frac > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .weight(q3Frac)
+                                .background(Qwen3Accent)
+                        )
+                    }
+                    if (c2Frac > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .weight(c2Frac)
+                                .background(CosyAccent)
+                        )
+                    }
+                    val rest = (1f - q3Frac - c2Frac).coerceAtLeast(0f)
+                    if (rest > 0f) {
+                        Spacer(modifier = Modifier.weight(rest))
+                    }
+                }
+                Text(
+                    text = "已压 $doneCount/$totalChapters 章" +
+                        if (doneCount > 0) "（Qwen3 ${modelCounts.first} · Cosy2 ${modelCounts.second}）" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MewcpWarmWood,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MewcpWarmWood.copy(alpha = 0.13f)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Filled.SwapHoriz, contentDescription = null, tint = MewcpWarmWood, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("换书", style = MaterialTheme.typography.labelMedium, color = MewcpWarmWood, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CompactChapterSelectionCard(
+    book: BookEntity,
+    audioStatus: BookRepository.BookAudioStatusSnapshot?,
+    startChapterIndex: Int,
+    desiredCount: Int,
+    recommendationCount: Int,
+    remainingMissingCount: Int,
+    skippedInRangeCount: Int,
+    effectiveTargets: List<Int>,
+    isCustomMode: Boolean,
+    isLoadingStatus: Boolean,
+    onSelectPresetCount: (Int) -> Unit,
+    onResetCustom: () -> Unit,
+    onOpenCustomCountDialog: () -> Unit,
+    onOpenWorkbench: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 1.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Header row + Prominent Scheme C Chapter Workbench entry
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "${job.bookTitle} · 第 ${job.chapterStart + 1}-${job.chapterEnd + 1} 章",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = statusColor,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            LinearProgressIndicator(
-                progress = { progress },
-                color = statusColor,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp))
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    val engineBadge = when (job.resolvedEngine) {
-                        "l4_4x" -> "L4 四进程"
-                        "t4_vllm", "vllm" -> "T4 vLLM"
-                        "t4_2x", "fast_2x" -> "T4 双进程"
-                        "t4_1x", "fast_1x", "fast" -> "T4 单进程"
-                        else -> "动态最优"
-                    }
-                    val charsStr = job.estimatedChars?.let { " · ${it} 字" } ?: ""
                     Text(
-                        text = "${job.completedChapters}/${job.totalChapters} 章 · $engineBadge$charsStr",
+                        text = "压制章节",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (isCustomMode) "自由多选模式" else "从第 ${startChapterIndex + 1} 章向后续压",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (!job.fallbackReason.isNullOrBlank()) {
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MewcpMidnightBlue.copy(alpha = 0.10f),
+                    border = BorderStroke(1.dp, MewcpMidnightBlue.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenWorkbench)
+                        .testTag("open_chapter_workbench_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.GridView, contentDescription = null, tint = MewcpMidnightBlue, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
-                            text = "降级说明：${job.fallbackReason}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MewcpBellGold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
+                            text = "章节地图 · 选章",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MewcpMidnightBlue,
+                            fontWeight = FontWeight.Bold
                         )
-                    }
-                    val detail = job.error ?: job.currentChapterTitle
-                    if (!detail.isNullOrBlank()) {
-                        Text(
-                            text = detail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (job.error != null) DangerRed else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MewcpMidnightBlue,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
+            }
 
-                if (isActive || job.status == "stalled") {
-                    Spacer(Modifier.width(8.dp))
-                    OutlinedButton(
-                        onClick = onStopJob,
-                        enabled = !isStopping,
-                        modifier = Modifier.pressScaleFeedback(enabled = !isStopping, pressedScale = 0.93f)
-                    ) {
-                        Text("断开", color = DangerRed)
+            // Clean one-row quick chapter presets
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (recommendationCount > 0) {
+                    val sel = !isCustomMode && desiredCount == recommendationCount
+                    FilterChip(
+                        selected = sel,
+                        onClick = { onSelectPresetCount(recommendationCount) },
+                        label = {
+                            Text(
+                                text = "推荐 ${recommendationCount} 章",
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Filled.AutoAwesome,
+                                contentDescription = null,
+                                tint = if (sel) Color.White else MewcpBellGold,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MewcpWarmWood,
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
+                listOf(20, 50, 100).forEach { cnt ->
+                    if (cnt != recommendationCount && cnt < remainingMissingCount) {
+                        val sel = !isCustomMode && desiredCount == cnt
+                        FilterChip(
+                            selected = sel,
+                            onClick = { onSelectPresetCount(cnt) },
+                            label = { Text("$cnt 章") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MewcpWarmWood,
+                                selectedLabelColor = Color.White
+                            )
+                        )
+                    }
+                }
+                if (remainingMissingCount > 0) {
+                    val sel = !isCustomMode && desiredCount >= remainingMissingCount
+                    FilterChip(
+                        selected = sel,
+                        onClick = { onSelectPresetCount(remainingMissingCount) },
+                        label = { Text("全压($remainingMissingCount)") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MewcpWarmWood,
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
+                FilterChip(
+                    selected = false,
+                    onClick = onOpenCustomCountDialog,
+                    label = { Text("自定义") }
+                )
+            }
+
+            // Single concise selection summary bar
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (effectiveTargets.isEmpty()) {
+                    MewcpCatEarBlush.copy(alpha = 0.14f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isLoadingStatus) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    val summary = when {
+                        effectiveTargets.isEmpty() -> "第 ${startChapterIndex + 1} 章起均已压制或排队中，点右上角「章节地图」可调整起点或管理已压音频"
+                        isCustomMode -> "已在章节地图精准勾选 ${effectiveTargets.size} 章（第 ${effectiveTargets.first() + 1} ~ ${effectiveTargets.last() + 1} 章）"
+                        else -> {
+                            val skipPart = if (skippedInRangeCount > 0) " · 自动跳过 $skippedInRangeCount 章已压" else ""
+                            "将新压 ${effectiveTargets.size} 章（第 ${effectiveTargets.first() + 1} ~ ${effectiveTargets.last() + 1} 章）$skipPart"
+                        }
+                    }
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (isCustomMode) {
+                        TextButton(
+                            onClick = onResetCustom,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("重置", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactModelSummaryCard(
+    selectedTtsModel: String,
+    enginePreference: String,
+    onClick: () -> Unit
+) {
+    val opt = remember(selectedTtsModel) { CloudTtsModels.optionFor(selectedTtsModel) }
+    val isQwen3 = opt.id == CloudTtsModels.QWEN3_TTS
+    val accent = if (isQwen3) Qwen3Accent else CosyAccent
+    val engineSub = if (isQwen3) {
+        "甜美桃子 2.0 · 标准 T4 秒抢 · 0.26 CU/h"
+    } else {
+        val tier = when (enginePreference) {
+            "t4_vllm" -> "T4 vLLM"
+            "t4_2x" -> "T4 双进程"
+            "t4_1x" -> "T4 单进程"
+            "l4_4x" -> "L4 四进程"
+            else -> "四档动态最优"
+        }
+        "甜美少女音 · $tier"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .testTag("studio_model_summary_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = accent.copy(alpha = 0.13f)
+            ) {
+                Text(
+                    text = if (isQwen3) "Q3" else "CV2",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = accent,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = opt.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (opt.recommended) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = Qwen3Accent.copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = "推荐",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Qwen3Accent,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = engineSub,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = "切换",
+                style = MaterialTheme.typography.labelMedium,
+                color = accent,
+                fontWeight = FontWeight.SemiBold
+            )
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "切换模型",
+                tint = accent,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun StudioStickyDispatchBar(
+    modelShort: String,
+    isQwen3: Boolean,
+    targetCount: Int,
+    estimatedCu: Double,
+    isCreating: Boolean,
+    onOpenModelPicker: () -> Unit,
+    onSubmit: () -> Unit
+) {
+    val accent = if (isQwen3) Qwen3Accent else CosyAccent
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 6.dp
+    ) {
+        Column(modifier = Modifier.navigationBarsPadding()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenModelPicker)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "$modelShort ▾",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = accent
+                    )
+                    Text(
+                        text = if (targetCount > 0) String.format(Locale.US, "预估 %.2f CU", estimatedCu) else "无需消耗",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Button(
+                    onClick = onSubmit,
+                    enabled = targetCount > 0 && !isCreating,
+                    colors = ButtonDefaults.buttonColors(containerColor = MewcpWarmWood),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp)
+                        .testTag("studio_submit_job_button")
+                ) {
+                    if (isCreating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在派发任务...")
+                    } else {
+                        Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (targetCount == 0) "所选章节均已压制" else "开始压制 $targetCount 章",
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
