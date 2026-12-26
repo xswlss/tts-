@@ -898,6 +898,62 @@ class TtsEngineManager(private val context: Context) {
             }
         }
 
+    /**
+     * Auditions a short sample sentence using the user's currently configured TTS engine
+     * (Edge TTS, System TTS, Azure Speech, or Custom HTTP) for instant pronunciation checking.
+     */
+    suspend fun auditionText(text: String, prefs: AppPreferences): Result<String> {
+        val sample = text.trim()
+        if (sample.isEmpty()) {
+            return Result.failure(IllegalArgumentException("试听文本为空"))
+        }
+        return when (prefs.ttsEngineType) {
+            TtsEngineType.SYSTEM_TTS -> {
+                withContext(Dispatchers.Main) {
+                    stopCurrent()
+                    speakWithSystemTts(sample, prefs)
+                }
+                Result.success("已使用系统 TTS 试听")
+            }
+            TtsEngineType.EDGE_TTS_PROXY -> {
+                previewEdgeVoice(
+                    voiceId = prefs.neuralVoiceId,
+                    speechRate = prefs.ttsSpeechRate,
+                    prefs = prefs,
+                    sampleText = sample
+                ).map { ms -> "微软 Edge 试听（${ms}ms）" }
+            }
+            TtsEngineType.CUSTOM_HTTP -> {
+                testCustomHttpTts(prefs, sample).map { ms -> "自定义 HTTP 试听（${ms}ms）" }
+            }
+            TtsEngineType.AZURE_SPEECH -> {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val started = System.currentTimeMillis()
+                        val bytes = requestAzureSpeech(sample, prefs)
+                        require(bytes.size > 128) { "Azure 返回音频数据为空" }
+                        val latency = System.currentTimeMillis() - started
+                        val previewFile = File(audioCacheDir, "azure_pron_preview.audio")
+                        previewFile.writeBytes(bytes)
+                        withContext(Dispatchers.Main) {
+                            stopCurrent()
+                            val player = exoPlayer
+                            if (player != null) {
+                                player.stop()
+                                player.clearMediaItems()
+                                player.setMediaItem(MediaItem.fromUri(Uri.fromFile(previewFile)))
+                                player.playbackParameters = PlaybackParameters(prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+                                player.prepare()
+                                player.play()
+                            }
+                        }
+                        "Azure 试听（${latency}ms）"
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun previewEdgeVoice(
         voiceId: String,
         speechRate: Float = 1.0f,

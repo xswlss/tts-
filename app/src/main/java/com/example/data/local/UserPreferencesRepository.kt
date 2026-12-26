@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.MediaDrm
 import android.os.Build
 import android.provider.Settings
+import com.example.audio.cleanup.PronunciationConfig
 import com.example.audio.cleanup.TextCleanupConfig
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -71,6 +72,7 @@ data class AppPreferences(
     val audioPrefetchChapterCount: Int = 2,
     val cloudTtsModel: String = CloudTtsModels.QWEN3_TTS,
     val textCleanupConfig: TextCleanupConfig = TextCleanupConfig(),
+    val pronunciationConfig: PronunciationConfig = PronunciationConfig(),
     // Cloud server & per-device approval credentials
     val mcpServerUrl: String = "",
     val mcpAuthToken: String = "",
@@ -148,6 +150,7 @@ class UserPreferencesRepository(private val context: Context) {
         val AUDIO_PREFETCH_COUNT = intPreferencesKey("audio_prefetch_chapter_count")
         val CLOUD_TTS_MODEL = stringPreferencesKey("cloud_tts_model")
         val TEXT_CLEANUP_CONFIG = stringPreferencesKey("text_cleanup_config_json")
+        val PRONUNCIATION_CONFIG = stringPreferencesKey("pronunciation_config_json")
 
         val MCP_URL = stringPreferencesKey("mcp_server_url")
         val MCP_TOKEN = stringPreferencesKey("mcp_auth_token")
@@ -216,6 +219,7 @@ class UserPreferencesRepository(private val context: Context) {
             audioPrefetchChapterCount = (prefs[Keys.AUDIO_PREFETCH_COUNT] ?: 2).coerceIn(1, 5),
             cloudTtsModel = prefs[Keys.CLOUD_TTS_MODEL]?.takeIf { it.isNotBlank() } ?: CloudTtsModels.QWEN3_TTS,
             textCleanupConfig = TextCleanupConfig.fromJson(prefs[Keys.TEXT_CLEANUP_CONFIG]),
+            pronunciationConfig = PronunciationConfig.fromJson(prefs[Keys.PRONUNCIATION_CONFIG]),
             mcpServerUrl = prefs[Keys.MCP_URL] ?: "",
             mcpAuthToken = prefs[Keys.MCP_TOKEN] ?: "",
             deviceId = prefs[Keys.DEVICE_ID] ?: "",
@@ -462,6 +466,18 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun resetTextCleanupConfig() {
         context.appDataStore.edit { prefs ->
             prefs[Keys.TEXT_CLEANUP_CONFIG] = TextCleanupConfig().toJson()
+        }
+    }
+
+    suspend fun updatePronunciationConfig(config: PronunciationConfig) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.PRONUNCIATION_CONFIG] = config.toJson()
+        }
+    }
+
+    suspend fun resetPronunciationConfig() {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.PRONUNCIATION_CONFIG] = PronunciationConfig().toJson()
         }
     }
 

@@ -1250,6 +1250,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updatePronunciationConfig(config: com.example.audio.cleanup.PronunciationConfig) {
+        viewModelScope.launch {
+            repository.preferences.updatePronunciationConfig(config)
+        }
+    }
+
+    fun resetPronunciationConfig() {
+        viewModelScope.launch {
+            repository.preferences.resetPronunciationConfig()
+            _snackbarMessage.value = "已恢复默认发音设置"
+        }
+    }
+
+    fun auditionPronunciationText(text: String) {
+        viewModelScope.launch {
+            val prefsSnapshot = repository.preferences.preferencesFlow.first()
+            playbackController.engineManager.auditionText(text, prefsSnapshot)
+                .onSuccess { msg -> _snackbarMessage.value = msg }
+                .onFailure { err -> _snackbarMessage.value = err.message ?: "试听失败" }
+        }
+    }
+
     suspend fun loadPreviewChapterForCleanup(
         preferredBookId: String? = null,
         preferredChapterIndex: Int? = null

@@ -90,7 +90,8 @@ fun TtsSettingsScreen(
     viewModel: MainViewModel,
     onBack: () -> Unit,
     onOpenAudioStudio: () -> Unit = {},
-    onOpenTextCleanup: () -> Unit = {}
+    onOpenTextCleanup: () -> Unit = {},
+    onOpenPronunciation: () -> Unit = {}
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val isTestingCustomTts by viewModel.isTestingCustomTts.collectAsStateWithLifecycle()
@@ -361,6 +362,47 @@ fun TtsSettingsScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = "进入朗读文本净化",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // 1.7 Compact Entry Row to Pronunciation Dictionary Settings
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 2)
+                        .pressScaleFeedback(pressedScale = 0.98f)
+                        .clickable { onOpenPronunciation() }
+                        .testTag("tts_settings_open_pronunciation_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "发音词典与多音字",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = prefs.pronunciationConfig.activeRuleSummary(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (prefs.pronunciationConfig.enabled) TomatoRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "进入发音词典与多音字",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }

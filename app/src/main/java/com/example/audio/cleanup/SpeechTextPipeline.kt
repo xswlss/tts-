@@ -15,7 +15,8 @@ data class SpeechPipelineContext(
     val titleHits: List<CleanupHit>,
     val rawParagraphs: List<String>,
     val entries: List<ParagraphProcessingResult>,
-    val warnings: List<String> = emptyList()
+    val warnings: List<String> = emptyList(),
+    val pronunciationConfig: PronunciationConfig = PronunciationConfig()
 )
 
 interface SpeechTextStage {
@@ -68,7 +69,8 @@ class SpeechTextPipeline(
         rawTitle: String,
         rawParagraphs: List<String>,
         config: TextCleanupConfig,
-        bookId: String? = null
+        bookId: String? = null,
+        pronunciationConfig: PronunciationConfig = PronunciationConfig()
     ): PreparedSpeechChapter {
         val seedEntries = rawParagraphs.mapIndexed { idx, text ->
             val tracked = TrackedText.identity(text)
@@ -91,7 +93,8 @@ class SpeechTextPipeline(
             titleModified = false,
             titleHits = emptyList(),
             rawParagraphs = rawParagraphs,
-            entries = seedEntries
+            entries = seedEntries,
+            pronunciationConfig = pronunciationConfig
         )
         for (stage in stages) {
             ctx = stage.process(ctx)
@@ -137,17 +140,26 @@ class SpeechTextPipeline(
         }
 
         val rawHash = ChapterContentFingerprint.computeFromParagraphs(rawParagraphs)
-        val sig = config.configSignature(bookId)
+        val cleanupSig = config.configSignature(bookId)
+        val pronSig = pronunciationConfig.configSignature(bookId)
         val anyStageChangedOutput = ctx.titleModified ||
             ctx.spokenTitle != rawTitle ||
             entries.any { it.modified || it.filteredOut || it.spokenText != it.rawText }
-        val spokenHash = if (!anyStageChangedOutput && sig.isBlank()) {
+        // Only emit a non-empty cache signature when cleanup is active OR a downstream stage
+        // actually altered spoken text. Books/chapters unaffected by any rule reuse legacy caches!
+        val effectiveSig = when {
+            cleanupSig.isNotBlank() && pronSig.isNotBlank() && anyStageChangedOutput -> "$cleanupSig+$pronSig"
+            cleanupSig.isNotBlank() -> cleanupSig
+            pronSig.isNotBlank() && anyStageChangedOutput -> pronSig
+            else -> ""
+        }
+        val spokenHash = if (!anyStageChangedOutput && effectiveSig.isBlank()) {
             rawHash
         } else {
             ChapterContentFingerprint.computeSpoken(
                 spokenTitle = ctx.spokenTitle,
                 spokenParagraphs = aligned,
-                configSignature = sig
+                configSignature = effectiveSig
             )
         }
 
@@ -164,7 +176,7 @@ class SpeechTextPipeline(
             spokenToRawIndex = spokenToRawList.toIntArray(),
             rawContentFingerprint = rawHash,
             spokenContentFingerprint = spokenHash,
-            configSignature = sig,
+            configSignature = effectiveSig,
             filteredParagraphCount = filteredCount,
             modifiedParagraphCount = modifiedCount,
             removedCharCount = removedChars,
@@ -176,7 +188,7 @@ class SpeechTextPipeline(
     companion object {
         fun defaultStages(
             cleanupEngine: NovelTextCleanupEngine = NovelTextCleanupEngine(),
-            pronunciationStage: PronunciationStage = NoOpPronunciationStage,
+            pronunciationStage: PronunciationStage = DictionaryPronunciationStage(),
             segmentationStage: SmartSegmentationStage = NoOpSmartSegmentationStage
         ): List<SpeechTextStage> = listOf(
             TextCleanupStage(cleanupEngine),

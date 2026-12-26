@@ -90,6 +90,7 @@ import com.example.ui.screens.AudioSynthStudioScreen
 import com.example.ui.screens.BookshelfScreen
 import com.example.ui.screens.McpConnectScreen
 import com.example.ui.screens.MeScreen
+import com.example.ui.screens.PronunciationSettingsScreen
 import com.example.ui.screens.ReaderScreen
 import com.example.ui.screens.ReadingImportSettingsScreen
 import com.example.ui.screens.TextCleanupSettingsScreen
@@ -105,6 +106,7 @@ private const val ROUTE_HOME = "home"
 private const val ROUTE_PLAYER = "player"
 private const val ROUTE_TTS_SETTINGS = "settings/tts"
 private const val ROUTE_TEXT_CLEANUP_SETTINGS = "settings/tts/cleanup"
+private const val ROUTE_PRONUNCIATION_SETTINGS = "settings/tts/pronunciation"
 private const val ROUTE_AUDIO_STUDIO = "studio/audio"
 private const val ROUTE_IMPORT_SETTINGS = "settings/import"
 private const val ROUTE_AGENT_CHAT = "agent/chat"
@@ -506,12 +508,22 @@ private fun AiFreeAudioBookRoot(
                 },
                 onOpenTextCleanup = {
                     navController.navigate(ROUTE_TEXT_CLEANUP_SETTINGS) { launchSingleTop = true }
+                },
+                onOpenPronunciation = {
+                    navController.navigate(ROUTE_PRONUNCIATION_SETTINGS) { launchSingleTop = true }
                 }
             )
         }
 
         composable(ROUTE_TEXT_CLEANUP_SETTINGS) {
             TextCleanupSettingsScreen(
+                viewModel = mainViewModel,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(ROUTE_PRONUNCIATION_SETTINGS) {
+            PronunciationSettingsScreen(
                 viewModel = mainViewModel,
                 onBack = { navController.popBackStack() }
             )

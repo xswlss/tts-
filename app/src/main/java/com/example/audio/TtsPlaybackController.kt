@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.example.audio.cleanup.PreparedSpeechChapter
+import com.example.audio.cleanup.PronunciationConfig
 import com.example.audio.cleanup.SpeechTextPipeline
 import com.example.audio.cleanup.TextCleanupConfig
 import com.example.data.local.ActivitySessionType
@@ -132,9 +133,36 @@ class TtsPlaybackController(
 
     internal fun isTimelinePresentForTest(): Boolean = currentTimeline != null
 
-    internal fun applyCleanupConfigChangeForTest(config: TextCleanupConfig, replayNow: Boolean = false) {
-        handleCleanupConfigChanged(config, replayNow = replayNow)
+    private fun combinedConfigSignature(
+        bookId: String,
+        cleanup: TextCleanupConfig,
+        pron: PronunciationConfig
+    ): String = "${cleanup.configSignature(bookId)}||${pron.configSignature(bookId)}"
+
+    private fun countPronunciationHits(prepared: PreparedSpeechChapter): Int {
+        var count = prepared.titleHits.count { it.ruleCode.startsWith("pron_") }
+        for (entry in prepared.entries) {
+            count += entry.hits.count { it.ruleCode.startsWith("pron_") }
+        }
+        return count
     }
+
+    internal fun applyCleanupConfigChangeForTest(config: TextCleanupConfig, replayNow: Boolean = false) {
+        handleSpeechConfigsChanged(config, lastPronunciationConfig, replayNow = replayNow)
+    }
+
+    internal fun applySpeechConfigsForTest(
+        cleanupConfig: TextCleanupConfig,
+        pronunciationConfig: PronunciationConfig,
+        replayNow: Boolean = false
+    ) {
+        handleSpeechConfigsChanged(cleanupConfig, pronunciationConfig, replayNow = replayNow)
+    }
+
+    @Volatile
+    private var lastCleanupConfig: TextCleanupConfig = TextCleanupConfig()
+    @Volatile
+    private var lastPronunciationConfig: PronunciationConfig = PronunciationConfig()
 
     internal fun loadPreparedChapterForTest(
         bookId: String,
@@ -142,15 +170,24 @@ class TtsPlaybackController(
         rawTitle: String,
         rawParagraphs: List<String>,
         config: TextCleanupConfig,
-        isCraftChapterAudio: Boolean = false
+        isCraftChapterAudio: Boolean = false,
+        pronunciationConfig: PronunciationConfig = PronunciationConfig()
     ): PreparedSpeechChapter {
-        val prepared = speechTextPipeline.prepareChapter(rawTitle, rawParagraphs, config, bookId)
+        val prepared = speechTextPipeline.prepareChapter(
+            rawTitle = rawTitle,
+            rawParagraphs = rawParagraphs,
+            config = config,
+            bookId = bookId,
+            pronunciationConfig = pronunciationConfig
+        )
         activeRawTitle = rawTitle
         activePreparedChapter = prepared
         activeChapterContentHash = prepared.rawContentFingerprint
         activeSpokenContentHash = prepared.spokenContentFingerprint
-        activeCleanupSignature = prepared.configSignature
-        val notice = buildCloudAudioCleanupNotice(isCraftChapterAudio, config, prepared)
+        activeCleanupSignature = combinedConfigSignature(bookId, config, pronunciationConfig)
+        lastCleanupConfig = config
+        lastPronunciationConfig = pronunciationConfig
+        val notice = buildCloudAudioCleanupNotice(isCraftChapterAudio, config, pronunciationConfig, prepared)
         _state.update {
             it.copy(
                 isActive = true,
@@ -163,6 +200,8 @@ class TtsPlaybackController(
                 filteredParagraphIndices = prepared.filteredRawIndices,
                 cleanupActive = config.enabled,
                 cleanupFilteredCount = prepared.filteredParagraphCount,
+                pronunciationActive = pronunciationConfig.enabled,
+                pronunciationHitCount = countPronunciationHits(prepared),
                 cloudAudioCleanupNotice = notice
             )
         }
@@ -182,12 +221,18 @@ class TtsPlaybackController(
     private fun buildCloudAudioCleanupNotice(
         isCraftAudio: Boolean,
         config: TextCleanupConfig,
+        pronConfig: PronunciationConfig,
         prepared: PreparedSpeechChapter
     ): String? {
-        if (!isCraftAudio || !config.enabled || !prepared.hasAnyEffect) return null
+        if (!isCraftAudio || (!config.enabled && !pronConfig.enabled) || !prepared.hasAnyEffect) return null
         val affected = prepared.filteredParagraphCount + prepared.modifiedParagraphCount +
             if (prepared.titleModified) 1 else 0
-        return "云端成品音频无法直接净化（检测到 ${affected} 处可净化内容）"
+        val feature = when {
+            config.enabled && pronConfig.enabled -> "净化或发音词典"
+            pronConfig.enabled -> "发音词典"
+            else -> "净化"
+        }
+        return "云端成品音频无法直接应用$feature（检测到 ${affected} 处可处理内容）"
     }
 
     private fun mapHighlightToRaw(paraIdx: Int, start: Int, end: Int): Pair<Int, Int> {
@@ -201,10 +246,14 @@ class TtsPlaybackController(
         return s to e
     }
 
-    private fun handleCleanupConfigChanged(config: TextCleanupConfig, replayNow: Boolean = true) {
+    private fun handleSpeechConfigsChanged(
+        config: TextCleanupConfig,
+        pronConfig: PronunciationConfig,
+        replayNow: Boolean = true
+    ) {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank() || s.paragraphs.isEmpty()) return
-        val newSig = config.configSignature(s.bookId)
+        val newSig = combinedConfigSignature(s.bookId, config, pronConfig)
         if (newSig == activeCleanupSignature && activePreparedChapter != null) return
 
         val myVersion = playbackLoadVersion.incrementAndGet()
@@ -227,19 +276,24 @@ class TtsPlaybackController(
                         rawTitle = snapshotTitle,
                         rawParagraphs = snapshotParagraphs,
                         config = config,
-                        bookId = snapshotBookId
+                        bookId = snapshotBookId,
+                        pronunciationConfig = pronConfig
                     )
                 }
                 if (myVersion != playbackLoadVersion.get()) return@launch
                 activePreparedChapter = prepared
                 activeSpokenContentHash = prepared.spokenContentFingerprint
                 activeCleanupSignature = newSig
-                val notice = buildCloudAudioCleanupNotice(true, config, prepared)
+                lastCleanupConfig = config
+                lastPronunciationConfig = pronConfig
+                val notice = buildCloudAudioCleanupNotice(true, config, pronConfig, prepared)
                 _state.update {
                     it.copy(
                         filteredParagraphIndices = prepared.filteredRawIndices,
                         cleanupActive = config.enabled,
                         cleanupFilteredCount = prepared.filteredParagraphCount,
+                        pronunciationActive = pronConfig.enabled,
+                        pronunciationHitCount = countPronunciationHits(prepared),
                         cloudAudioCleanupNotice = notice
                     )
                 }
@@ -256,13 +310,16 @@ class TtsPlaybackController(
                     rawTitle = snapshotTitle,
                     rawParagraphs = snapshotParagraphs,
                     config = config,
-                    bookId = snapshotBookId
+                    bookId = snapshotBookId,
+                    pronunciationConfig = pronConfig
                 )
             }
             if (myVersion != playbackLoadVersion.get()) return@launch
             activePreparedChapter = prepared
             activeSpokenContentHash = prepared.spokenContentFingerprint
             activeCleanupSignature = newSig
+            lastCleanupConfig = config
+            lastPronunciationConfig = pronConfig
 
             val targetPara = if (prepared.isEntireChapterFiltered) {
                 snapshotCurrentPara.coerceIn(0, (snapshotParagraphs.size - 1).coerceAtLeast(0))
@@ -289,6 +346,8 @@ class TtsPlaybackController(
                     filteredParagraphIndices = prepared.filteredRawIndices,
                     cleanupActive = config.enabled,
                     cleanupFilteredCount = prepared.filteredParagraphCount,
+                    pronunciationActive = pronConfig.enabled,
+                    pronunciationHitCount = countPronunciationHits(prepared),
                     cloudAudioCleanupNotice = null
                 )
             }
@@ -386,10 +445,12 @@ class TtsPlaybackController(
                 }
                 engineManager.updateSpeechRate(prefs.ttsSpeechRate)
                 val activeState = _state.value
+                lastCleanupConfig = prefs.textCleanupConfig
+                lastPronunciationConfig = prefs.pronunciationConfig
                 if (activeState.isActive && activeState.paragraphs.isNotEmpty()) {
-                    val newSig = prefs.textCleanupConfig.configSignature(activeState.bookId)
+                    val newSig = combinedConfigSignature(activeState.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
                     if (newSig != activeCleanupSignature) {
-                        handleCleanupConfigChanged(prefs.textCleanupConfig, replayNow = true)
+                        handleSpeechConfigsChanged(prefs.textCleanupConfig, prefs.pronunciationConfig, replayNow = true)
                     }
                 }
             }
@@ -523,7 +584,8 @@ class TtsPlaybackController(
                     rawTitle = chapter.title,
                     rawParagraphs = rawParas,
                     config = prefs.textCleanupConfig,
-                    bookId = bookId
+                    bookId = bookId,
+                    pronunciationConfig = prefs.pronunciationConfig
                 )
                 rawParas to prep
             }
@@ -534,7 +596,9 @@ class TtsPlaybackController(
             activePreparedChapter = prepared
             activeChapterContentHash = contentHash
             activeSpokenContentHash = prepared.spokenContentFingerprint
-            activeCleanupSignature = prepared.configSignature
+            activeCleanupSignature = combinedConfigSignature(bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+            lastCleanupConfig = prefs.textCleanupConfig
+            lastPronunciationConfig = prefs.pronunciationConfig
 
             val maxParaIdx = (paragraphs.size - 1).coerceAtLeast(0)
             val progKey = chapterProgressKey(bookId, chapterIndex)
@@ -577,6 +641,8 @@ class TtsPlaybackController(
                     filteredParagraphIndices = prepared.filteredRawIndices,
                     cleanupActive = prefs.textCleanupConfig.enabled,
                     cleanupFilteredCount = prepared.filteredParagraphCount,
+                    pronunciationActive = prefs.pronunciationConfig.enabled,
+                    pronunciationHitCount = countPronunciationHits(prepared),
                     cloudAudioCleanupNotice = null
                 )
             }
@@ -616,7 +682,7 @@ class TtsPlaybackController(
 
             if (resolvedAudio != null && autoStart) {
                 consecutiveFullyFilteredChapters = 0
-                val notice = buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, prepared)
+                val notice = buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, prefs.pronunciationConfig, prepared)
                 _state.update { it.copy(cloudAudioCleanupNotice = notice) }
                 startChapterAudioPlayback(
                     bookId = bookId,
@@ -1008,11 +1074,12 @@ class TtsPlaybackController(
                     rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
                     rawParagraphs = s.paragraphs,
                     config = prefs.textCleanupConfig,
-                    bookId = s.bookId
+                    bookId = s.bookId,
+                    pronunciationConfig = prefs.pronunciationConfig
                 ).also {
                     activePreparedChapter = it
                     activeSpokenContentHash = it.spokenContentFingerprint
-                    activeCleanupSignature = it.configSignature
+                    activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
                 }
                 if (prepared.isEntireChapterFiltered) {
                     handleEntireChapterFiltered(s.totalChapters, s.sleepTimerMode)
@@ -1358,11 +1425,12 @@ class TtsPlaybackController(
                     rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
                     rawParagraphs = s.paragraphs,
                     config = prefs.textCleanupConfig,
-                    bookId = s.bookId
+                    bookId = s.bookId,
+                    pronunciationConfig = prefs.pronunciationConfig
                 ).also {
                     activePreparedChapter = it
                     activeSpokenContentHash = it.spokenContentFingerprint
-                    activeCleanupSignature = it.configSignature
+                    activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
                 }
                 if (prepared.isEntireChapterFiltered) {
                     handleEntireChapterFiltered(s.totalChapters, s.sleepTimerMode)
@@ -1505,11 +1573,12 @@ class TtsPlaybackController(
                 rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
                 rawParagraphs = s.paragraphs,
                 config = prefs.textCleanupConfig,
-                bookId = s.bookId
+                bookId = s.bookId,
+                pronunciationConfig = prefs.pronunciationConfig
             )
             activePreparedChapter = prepared
             activeSpokenContentHash = prepared.spokenContentFingerprint
-            activeCleanupSignature = prepared.configSignature
+            activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
             if (prepared.isEntireChapterFiltered) {
                 handleEntireChapterFiltered(s.totalChapters, s.sleepTimerMode)
                 return@launch
@@ -1567,7 +1636,7 @@ class TtsPlaybackController(
                     ?.takeIf { it.contentHash == activeChapterContentHash }
                     ?.positionMs ?: 0L
                 val notice = activePreparedChapter?.let {
-                    buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, it)
+                    buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, prefs.pronunciationConfig, it)
                 }
                 _state.update { it.copy(cloudAudioCleanupNotice = notice) }
                 startChapterAudioPlayback(
