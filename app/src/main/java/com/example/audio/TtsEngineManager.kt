@@ -16,6 +16,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.local.AppPreferences
+import com.example.data.local.ChapterContentFingerprint
 import com.example.data.local.ResolvedEdgeProsody
 import com.example.data.local.TtsEngineType
 import com.google.gson.Gson
@@ -1375,17 +1376,20 @@ class TtsEngineManager(private val context: Context) {
         }
     }
 
-    private fun edgeChapterCacheKey(
+    internal fun edgeChapterCacheKey(
         bookId: String,
         chapterIndex: Int,
         paragraphs: List<String>,
         prefs: AppPreferences,
         prosody: ResolvedEdgeProsody
     ): String {
-        val contentSample = "${paragraphs.size}|${paragraphs.firstOrNull().orEmpty().take(48)}|${paragraphs.lastOrNull().orEmpty().take(48)}|${paragraphs.sumOf { it.length }}"
-        val raw = "$bookId|$chapterIndex|${prefs.neuralVoiceId}|${prosody.rateAttr}|${prosody.pitchAttr}|${prosody.volumeAttr}|$contentSample"
-        val md = MessageDigest.getInstance("MD5").digest(raw.toByteArray(Charsets.UTF_8))
-        return md.joinToString("") { "%02x".format(it) }
+        // Keyed on FULL normalized chapter content SHA-256 (NOT chapterIndex!) so:
+        // - any single character edit invalidates the old Edge audio cache immediately;
+        // - chapter insertion/deletion/reordering with unchanged text reuses the valid cache.
+        val contentFingerprint = ChapterContentFingerprint.computeFromParagraphs(paragraphs).orEmpty()
+        val raw = "$bookId|$contentFingerprint|${prefs.neuralVoiceId}|${prosody.azureStyle}|${prosody.styleIntensity}|${prosody.rateAttr}|${prosody.pitchAttr}|${prosody.volumeAttr}"
+        val md = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return md.joinToString("") { "%02x".format(it) }.take(32)
     }
 
     private fun trimEdgeChapterCacheIfNeeded(keepDir: File? = null) {

@@ -59,6 +59,9 @@ class AiAudioBookApp : Application() {
             context = this,
             repository = repository
         )
+        repository.onBookContentChangedListener = { bookId ->
+            playbackController.invalidateBookProgressCache(bookId)
+        }
         agentConfigStore = AgentConfigStore(this)
         bookSourceStore = BookSourceStore(this)
         domainHealthStore = DomainHealthStore(this)

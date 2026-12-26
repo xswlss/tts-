@@ -111,6 +111,9 @@ interface ChapterDao {
     @Query("SELECT * FROM chapters WHERE bookId = :bookId AND chapterIndex = :chapterIndex LIMIT 1")
     suspend fun getChapter(bookId: String, chapterIndex: Int): ChapterEntity?
 
+    @Query("SELECT content FROM chapters WHERE bookId = :bookId AND chapterIndex = :chapterIndex LIMIT 1")
+    suspend fun getChapterContent(bookId: String, chapterIndex: Int): String?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertChapters(chapters: List<ChapterEntity>)
 

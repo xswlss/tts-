@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.example.data.local.ActivitySessionType
 import com.example.data.local.AppPreferences
+import com.example.data.local.ChapterContentFingerprint
 import com.example.data.local.CloudTtsModels
 import com.example.data.local.EdgeTtsStylePreset
 import com.example.data.local.SleepTimerMode
@@ -60,9 +61,37 @@ class TtsPlaybackController(
     private var lastSavedParagraph: Int = -1
     private var lastSavedChapterSecond: Long = -1L
     private var lastProgressSaveAt: Long = 0L
-    // In-memory cache of per-chapter (positionMs, paragraphIndex) so rapid chapter switches never read stale DB rows
-    private val chapterProgressCache = ConcurrentHashMap<String, Pair<Long, Int>>()
-    private val onlineCircuitBreaker = OnlineTtsCircuitBreaker()
+    private data class CachedChapterProgress(
+        val positionMs: Long,
+        val paragraphIndex: Int,
+        val contentHash: String?
+    )
+
+    // In-memory cache of per-chapter (positionMs, paragraphIndex, contentHash) invalidated immediately if text changes
+    private val chapterProgressCache = ConcurrentHashMap<String, CachedChapterProgress>()
+    @Volatile
+    private var activeChapterContentHash: String? = null
+    internal val onlineCircuitBreaker = OnlineTtsCircuitBreaker()
+
+    internal fun setStateForTest(transform: (AudioPlaybackState) -> AudioPlaybackState) {
+        _state.update(transform)
+    }
+
+    internal fun getCachedProgressForTest(bookId: String, chapterIndex: Int): Pair<Long, Int>? =
+        chapterProgressCache[chapterProgressKey(bookId, chapterIndex)]?.let { it.positionMs to it.paragraphIndex }
+
+    internal fun putCachedProgressForTest(bookId: String, chapterIndex: Int, positionMs: Long, paragraphIndex: Int, contentHash: String?) {
+        chapterProgressCache[chapterProgressKey(bookId, chapterIndex)] =
+            CachedChapterProgress(positionMs, paragraphIndex, contentHash)
+    }
+
+    fun invalidateBookProgressCache(bookId: String) {
+        val prefix = "$bookId#"
+        chapterProgressCache.keys.removeAll { it.startsWith(prefix) }
+        if (_state.value.bookId == bookId) {
+            activeChapterContentHash = null
+        }
+    }
 
     private var activeListeningSessionId: Long = 0L
     private var activeListeningBookId: String = ""
@@ -142,10 +171,10 @@ class TtsPlaybackController(
                 if (dur > 3_000L && s.audioPositionMs >= dur - 1_500L) 0L
                 else s.audioPositionMs.coerceAtLeast(0L)
             }
-            else -> chapterProgressCache[key]?.first ?: 0L
+            else -> chapterProgressCache[key]?.takeIf { it.contentHash == activeChapterContentHash }?.positionMs ?: 0L
         }
         val paraIdx = if (resetToZero) 0 else s.currentParagraphIndex.coerceAtLeast(0)
-        chapterProgressCache[key] = rawPosMs to paraIdx
+        chapterProgressCache[key] = CachedChapterProgress(rawPosMs, paraIdx, activeChapterContentHash)
         scope.launch {
             repository.saveChapterAudioProgress(
                 bookId = s.bookId,
@@ -208,10 +237,19 @@ class TtsPlaybackController(
         val result = repository.loadChapterContent(bookId, chapterIndex)
         result.onSuccess { chapter ->
             val paragraphs = TextSegmenter.splitParagraphs(chapter.content)
+            val contentHash = ChapterContentFingerprint.computeFromParagraphs(paragraphs)
+            activeChapterContentHash = contentHash
             val maxParaIdx = (paragraphs.size - 1).coerceAtLeast(0)
-            val cached = chapterProgressCache[chapterProgressKey(bookId, chapterIndex)]
-            val savedPosMs = (cached?.first ?: chapter.lastAudioPositionMs).coerceAtLeast(0L)
-            val savedParaIdx = (cached?.second ?: chapter.lastAudioParagraphIndex).coerceIn(0, maxParaIdx)
+            val progKey = chapterProgressKey(bookId, chapterIndex)
+            val rawCached = chapterProgressCache[progKey]
+            val cached = if (rawCached != null && rawCached.contentHash == contentHash) {
+                rawCached
+            } else {
+                if (rawCached != null) chapterProgressCache.remove(progKey)
+                null
+            }
+            val savedPosMs = (cached?.positionMs ?: chapter.lastAudioPositionMs).coerceAtLeast(0L)
+            val savedParaIdx = (cached?.paragraphIndex ?: chapter.lastAudioParagraphIndex).coerceIn(0, maxParaIdx)
 
             val initialPara = when {
                 explicitStartParagraph != null -> explicitStartParagraph.coerceIn(0, maxParaIdx)
@@ -544,7 +582,8 @@ class TtsPlaybackController(
         val posSec = posMs / 1000L
         if (posSec != lastSavedChapterSecond) {
             lastSavedChapterSecond = posSec
-            chapterProgressCache[chapterProgressKey(s.bookId, s.chapterIndex)] = posMs to newPara
+            chapterProgressCache[chapterProgressKey(s.bookId, s.chapterIndex)] =
+                CachedChapterProgress(posMs, newPara, activeChapterContentHash)
             scope.launch {
                 repository.saveChapterAudioProgress(
                     bookId = s.bookId,
@@ -839,8 +878,8 @@ class TtsPlaybackController(
             val cached = chapterProgressCache[chapterProgressKey(bookId, ch.chapterIndex)]
             if (cached != null) {
                 ch.copy(
-                    lastAudioPositionMs = cached.first,
-                    lastAudioParagraphIndex = cached.second
+                    lastAudioPositionMs = cached.positionMs,
+                    lastAudioParagraphIndex = cached.paragraphIndex
                 )
             } else {
                 ch
@@ -1026,7 +1065,9 @@ class TtsPlaybackController(
             if (resolved != null) {
                 engineManager.stopCurrent()
                 val key = chapterProgressKey(s.bookId, s.chapterIndex)
-                val cachedPos = chapterProgressCache[key]?.first ?: 0L
+                val cachedPos = chapterProgressCache[key]
+                    ?.takeIf { it.contentHash == activeChapterContentHash }
+                    ?.positionMs ?: 0L
                 startChapterAudioPlayback(
                     bookId = s.bookId,
                     chapterIndex = s.chapterIndex,
@@ -1139,8 +1180,10 @@ class TtsPlaybackController(
         scope.launch {
             repository.saveProgress(s.bookId, s.chapterIndex, idx, 0)
             val key = chapterProgressKey(s.bookId, s.chapterIndex)
-            val keepPosMs = chapterProgressCache[key]?.first ?: 0L
-            chapterProgressCache[key] = keepPosMs to idx
+            val keepPosMs = chapterProgressCache[key]
+                ?.takeIf { it.contentHash == activeChapterContentHash }
+                ?.positionMs ?: 0L
+            chapterProgressCache[key] = CachedChapterProgress(keepPosMs, idx, activeChapterContentHash)
             repository.saveChapterAudioProgress(s.bookId, s.chapterIndex, keepPosMs, idx)
             val prefs = repository.preferences.preferencesFlow.first()
             val circuitOpen = !forceSystemFallback &&

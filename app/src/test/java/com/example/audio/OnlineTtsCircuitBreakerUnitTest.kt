@@ -8,7 +8,7 @@ import org.junit.Test
 class OnlineTtsCircuitBreakerUnitTest {
 
     @Test
-    fun opensAfterThreshold_recoversAfterCooldown_andResetsOnChapterOrSuccess() {
+    fun opensAfterThreshold_staysOpenDuringChapterSwitchInCooldown_andRecoversAfterCooldown() {
         val breaker = OnlineTtsCircuitBreaker(failureThreshold = 2, cooldownMs = 60_000L)
         val t0 = 1_000_000L
 
@@ -23,29 +23,39 @@ class OnlineTtsCircuitBreakerUnitTest {
         assertTrue(breaker.shouldBypassOnline(t0 + 3_000L))
         assertEquals(59L, breaker.remainingCooldownSeconds(t0 + 3_000L))
 
-        // Still open before cooldown expires
+        // Switching chapters while STILL inside cooldown MUST keep breaker open (prevents per-chapter timeouts!)
+        repeat(5) { idx ->
+            assertFalse(breaker.onChapterBoundary(nowMs = t0 + 5_000L + idx * 1_000L))
+            assertTrue(breaker.shouldBypassOnline(t0 + 5_000L + idx * 1_000L))
+        }
+
+        // Still open right before cooldown expires
         assertTrue(breaker.shouldBypassOnline(t0 + 61_999L))
 
-        // Auto-recovers to half-open once cooldown elapses
+        // Cooldown elapsed -> enters half-open probe state
         assertFalse(breaker.shouldBypassOnline(t0 + 62_000L))
+        assertTrue(breaker.isHalfOpen())
         assertEquals(0L, breaker.remainingCooldownSeconds(t0 + 62_000L))
 
-        // Immediate break (e.g. whole-chapter Edge stream error) opens at once
-        assertTrue(breaker.recordOnlineFailure(isImmediateBreak = true, nowMs = t0 + 70_000L))
-        assertTrue(breaker.shouldBypassOnline(t0 + 71_000L))
+        // Half-open probe failure MUST immediately re-open cooldown (no extra double-timeout)
+        assertTrue(breaker.recordOnlineFailure(nowMs = t0 + 63_000L))
+        assertFalse(breaker.isHalfOpen())
+        assertTrue(breaker.shouldBypassOnline(t0 + 64_000L))
 
-        // Chapter boundary resets breaker so next chapter retries preferred online voice
-        breaker.onChapterBoundary()
-        assertFalse(breaker.shouldBypassOnline(t0 + 71_000L))
-
-        // Success clears failure count
-        assertFalse(breaker.recordOnlineFailure(nowMs = t0 + 80_000L))
+        // Chapter boundary AFTER cooldown expires allows half-open probe
+        assertTrue(breaker.onChapterBoundary(nowMs = t0 + 125_000L))
+        assertTrue(breaker.isHalfOpen())
         breaker.recordOnlineSuccess()
-        assertFalse(breaker.recordOnlineFailure(nowMs = t0 + 81_000L))
+        assertFalse(breaker.isHalfOpen())
+        assertFalse(breaker.shouldBypassOnline(t0 + 126_000L))
+
+        // Immediate break (e.g. whole-chapter Edge stream error) opens at once
+        assertTrue(breaker.recordOnlineFailure(isImmediateBreak = true, nowMs = t0 + 130_000L))
+        assertTrue(breaker.shouldBypassOnline(t0 + 131_000L))
     }
 
     @Test
-    fun networkRestoration_immediatelyRecoversOnlineEngine() {
+    fun networkRestoration_entersHalfOpenProbe_andClosesCleanlyOnSuccess() {
         val breaker = OnlineTtsCircuitBreaker(failureThreshold = 2, cooldownMs = 180_000L)
         val t0 = 5_000_000L
 
@@ -54,10 +64,20 @@ class OnlineTtsCircuitBreakerUnitTest {
         assertTrue(breaker.recordOnlineFailure(nowMs = t0 + 1_000L))
         assertTrue(breaker.shouldBypassOnline(t0 + 2_000L))
 
-        // Restoring connectivity clears the open breaker immediately
+        // Network returns -> immediately leaves cooldown into half-open probe
         assertTrue(breaker.onNetworkAvailable())
+        assertTrue(breaker.isHalfOpen())
         assertFalse(breaker.shouldBypassOnline(t0 + 3_000L))
-        assertEquals(0L, breaker.remainingCooldownSeconds(t0 + 3_000L))
+
+        // If network is still flaky, 1 failure immediately re-opens cooldown
+        assertTrue(breaker.recordOnlineFailure(nowMs = t0 + 4_000L))
+        assertTrue(breaker.shouldBypassOnline(t0 + 5_000L))
+
+        // Network returns again and probe succeeds -> fully closed
+        assertTrue(breaker.onNetworkAvailable())
+        breaker.recordOnlineSuccess()
+        assertFalse(breaker.isHalfOpen())
+        assertFalse(breaker.shouldBypassOnline(t0 + 6_000L))
         assertFalse(breaker.onNetworkAvailable())
     }
 }

@@ -4,6 +4,8 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -121,20 +123,33 @@ class TtsPlaybackService : MediaSessionService() {
     }
 
     internal fun handleNoisyAudioIntent(intent: Intent?) {
-        if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
-            ::controller.isInitialized &&
-            controller.state.value.isPlaying
-        ) {
+        if (!::controller.isInitialized || !controller.state.value.isPlaying) return
+        val action = intent?.action ?: return
+        val shouldPause = when (action) {
+            AudioManager.ACTION_AUDIO_BECOMING_NOISY -> true
+            BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED ->
+                intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_DISCONNECTED
+            else -> false
+        }
+        if (shouldPause) {
             controller.pause()
         }
     }
 
+    internal fun setControllerForTest(testController: TtsPlaybackController) {
+        controller = testController
+    }
+
     internal fun registerNoisyReceiverIfNeeded() {
         if (noisyReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+        }
         ContextCompat.registerReceiver(
             this,
             becomingNoisyReceiver,
-            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            filter,
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         noisyReceiverRegistered = true

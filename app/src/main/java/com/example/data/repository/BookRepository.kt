@@ -9,6 +9,7 @@ import com.example.data.local.BookEntity
 import com.example.data.local.BookSourceType
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.BuiltinGuideSeeder
+import com.example.data.local.ChapterContentFingerprint
 import com.example.data.local.ChapterEntity
 import com.example.data.local.CloudTtsModels
 import com.example.data.local.ReadingActivitySessionEntity
@@ -89,7 +90,13 @@ class BookRepository(
     val preferences: UserPreferencesRepository,
     val mcpClient: McpApiClient
 ) {
-    private val importer = BookImporter(context, database)
+    var onBookContentChangedListener: ((String) -> Unit)? = null
+
+    private val importer = BookImporter(
+        context = context,
+        database = database,
+        onBookContentCommitted = { bookId -> onBookContentChangedListener?.invoke(bookId) }
+    )
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeAudioDownloads = ConcurrentHashMap<String, Deferred<ResolvedChapterAudio?>>()
     private val chapterAudioCacheDir: File by lazy {
@@ -245,15 +252,32 @@ class BookRepository(
                 ).getOrThrow()
                 if (batch.isEmpty()) break
 
+                val existingMap = database.chapterDao().getAllChaptersOnce(bookId).associateBy { it.chapterIndex }
                 val entities = batch.map { ch ->
+                    val old = existingMap[ch.index]
+                    val sameContent = old != null &&
+                        !old.content.isNullOrBlank() &&
+                        ChapterContentFingerprint.compute(old.content) == ChapterContentFingerprint.compute(ch.content)
                     ChapterEntity(
+                        id = old?.id ?: 0,
                         bookId = bookId,
                         chapterIndex = ch.index,
                         title = ch.title,
-                        remoteUrl = null,
+                        remoteUrl = old?.remoteUrl,
                         content = ch.content,
                         wordCount = ch.wordCount.takeIf { it > 0 } ?: ch.content.count { !it.isWhitespace() },
-                        isCached = true
+                        isCached = true,
+                        hasCloudAudio = if (sameContent) old!!.hasCloudAudio else false,
+                        audioDurationMs = if (sameContent) old!!.audioDurationMs else 0L,
+                        audioVoiceLabel = if (sameContent) old!!.audioVoiceLabel else null,
+                        audioTtsModel = if (sameContent) old!!.audioTtsModel else null,
+                        audioTtsModelLabel = if (sameContent) old!!.audioTtsModelLabel else null,
+                        audioLocalPath = if (sameContent) old!!.audioLocalPath else null,
+                        audioAlignmentJson = if (sameContent) old!!.audioAlignmentJson else null,
+                        audioAlignmentMode = if (sameContent) old!!.audioAlignmentMode else null,
+                        lastAudioPositionMs = if (sameContent) old!!.lastAudioPositionMs else 0L,
+                        lastAudioParagraphIndex = if (sameContent) old!!.lastAudioParagraphIndex else 0,
+                        lastAudioUpdatedAt = if (sameContent) old!!.lastAudioUpdatedAt else 0L
                     )
                 }
                 database.chapterDao().insertChapters(entities)
@@ -261,6 +285,7 @@ class BookRepository(
                 offset += batch.size
                 onProgress(downloaded.coerceAtMost(total), total)
             }
+            onBookContentChangedListener?.invoke(bookId)
             downloaded
         }
         handleAuthFailure(res)
@@ -436,6 +461,9 @@ class BookRepository(
                             val existingMap = database.chapterDao().getAllChaptersOnce(bookId).associateBy { it.chapterIndex }
                             val entities = batch.map { ch ->
                                 val old = existingMap[ch.index]
+                                val sameContent = old != null &&
+                                    !old.content.isNullOrBlank() &&
+                                    ChapterContentFingerprint.compute(old.content) == ChapterContentFingerprint.compute(ch.content)
                                 ChapterEntity(
                                     id = old?.id ?: 0,
                                     bookId = bookId,
@@ -445,17 +473,17 @@ class BookRepository(
                                     content = ch.content,
                                     wordCount = ch.wordCount.takeIf { it > 0 } ?: ch.content.count { !it.isWhitespace() },
                                     isCached = true,
-                                    hasCloudAudio = old?.hasCloudAudio ?: false,
-                                    audioDurationMs = old?.audioDurationMs ?: 0L,
-                                    audioVoiceLabel = old?.audioVoiceLabel,
-                                    audioTtsModel = old?.audioTtsModel,
-                                    audioTtsModelLabel = old?.audioTtsModelLabel,
-                                    audioLocalPath = old?.audioLocalPath,
-                                    audioAlignmentJson = old?.audioAlignmentJson,
-                                    audioAlignmentMode = old?.audioAlignmentMode,
-                                    lastAudioPositionMs = old?.lastAudioPositionMs ?: 0L,
-                                    lastAudioParagraphIndex = old?.lastAudioParagraphIndex ?: 0,
-                                    lastAudioUpdatedAt = old?.lastAudioUpdatedAt ?: 0L
+                                    hasCloudAudio = if (sameContent) old!!.hasCloudAudio else false,
+                                    audioDurationMs = if (sameContent) old!!.audioDurationMs else 0L,
+                                    audioVoiceLabel = if (sameContent) old!!.audioVoiceLabel else null,
+                                    audioTtsModel = if (sameContent) old!!.audioTtsModel else null,
+                                    audioTtsModelLabel = if (sameContent) old!!.audioTtsModelLabel else null,
+                                    audioLocalPath = if (sameContent) old!!.audioLocalPath else null,
+                                    audioAlignmentJson = if (sameContent) old!!.audioAlignmentJson else null,
+                                    audioAlignmentMode = if (sameContent) old!!.audioAlignmentMode else null,
+                                    lastAudioPositionMs = if (sameContent) old!!.lastAudioPositionMs else 0L,
+                                    lastAudioParagraphIndex = if (sameContent) old!!.lastAudioParagraphIndex else 0,
+                                    lastAudioUpdatedAt = if (sameContent) old!!.lastAudioUpdatedAt else 0L
                                 )
                             }
                             database.chapterDao().insertChapters(entities)
@@ -681,10 +709,22 @@ class BookRepository(
         forceCheckRemote: Boolean
     ): ResolvedChapterAudio? {
         val chapter = database.chapterDao().getChapter(bookId, chapterIndex)
+        val contentHash12 = ChapterContentFingerprint.compute(chapter?.content)?.take(12)
         val existingPath = chapter?.audioLocalPath
         if (!forceCheckRemote && !existingPath.isNullOrBlank()) {
             val file = File(existingPath)
-            if (file.exists() && file.length() > 256L) {
+            // Validate internal app-cached audio filename matches current full content hash (never delete user's original files)
+            val isManagedCache = runCatching {
+                file.canonicalPath.startsWith(chapterAudioCacheDir.canonicalPath)
+            }.getOrDefault(false)
+            val hashTagMatch = if (isManagedCache && contentHash12 != null) {
+                val baseName = file.nameWithoutExtension
+                val existingHashTag = Regex("_[0-9a-f]{12}$").find(baseName)?.value?.removePrefix("_")
+                existingHashTag == null || existingHashTag == contentHash12
+            } else {
+                true
+            }
+            if (hashTagMatch && file.exists() && file.length() > 256L) {
                 file.setLastModified(System.currentTimeMillis())
                 val cues = parseAlignmentCues(chapter.audioAlignmentJson)
                 val resolvedModelId = CloudTtsModels.normalizeModelId(
@@ -741,7 +781,8 @@ class BookRepository(
             meta.mimeType.contains("flac", ignoreCase = true) -> "flac"
             else -> "mp3"
         }
-        val destFile = File(safeBookDir, "ch_${chapterIndex}.$ext")
+        val hashSuffix = contentHash12?.let { "_$it" }.orEmpty()
+        val destFile = File(safeBookDir, "ch_${chapterIndex}${hashSuffix}.$ext")
         val streamPath = meta.streamPath.ifBlank {
             val encodedId = java.net.URLEncoder.encode(bookId, "UTF-8")
             "/api/books/$encodedId/chapter/$chapterIndex/audio/stream"
