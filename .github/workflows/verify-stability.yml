@@ -1,0 +1,86 @@
+name: Verify Stability Branch (Tests & APK Build Only)
+
+on:
+  push:
+    branches: ["verify/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Prepare ephemeral debug keystore (no release signing)
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkey -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Unit Tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Parse Unit Test Summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/*.xml"))
+          total = failures = errors = skipped = 0
+          lines = ["### Unit Test Summary", "| Test Suite | Total | Passed | Failed | Errors | Skipped |", "|---|---:|---:|---:|---:|---:|"]
+          for path in files:
+              root = ET.parse(path).getroot()
+              t = int(root.attrib.get("tests", 0))
+              f = int(root.attrib.get("failures", 0))
+              e = int(root.attrib.get("errors", 0))
+              s = int(root.attrib.get("skipped", 0))
+              p = t - f - e - s
+              name = root.attrib.get("name", os.path.basename(path))
+              total += t; failures += f; errors += e; skipped += s
+              lines.append(f"| `{name}` | {t} | {p} | {f} | {e} | {s} |")
+          passed = total - failures - errors - skipped
+          lines.append(f"| **TOTAL** | **{total}** | **{passed}** | **{failures}** | **{errors}** | **{skipped}** |")
+          report = "\n".join(lines)
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(report + "\n")
+          PY
+
+      - name: Upload Unit Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-stability-test-reports
+          path: |
+            app/build/test-results/testDebugUnitTest/
+            app/build/reports/tests/testDebugUnitTest/
+          retention-days: 14
+
+      - name: Build Debug APK (Verification Only - No Release)
+        run: ./gradlew :app:assembleDebug --no-daemon

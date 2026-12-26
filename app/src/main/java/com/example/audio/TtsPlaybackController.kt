@@ -62,6 +62,7 @@ class TtsPlaybackController(
     private var lastProgressSaveAt: Long = 0L
     // In-memory cache of per-chapter (positionMs, paragraphIndex) so rapid chapter switches never read stale DB rows
     private val chapterProgressCache = ConcurrentHashMap<String, Pair<Long, Int>>()
+    private val onlineCircuitBreaker = OnlineTtsCircuitBreaker()
 
     private var activeListeningSessionId: Long = 0L
     private var activeListeningBookId: String = ""
@@ -272,16 +273,21 @@ class TtsPlaybackController(
                     prefs = prefs
                 )
             } else if (autoStart && prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
-                startEdgeChapterStreamingPlayback(
-                    bookId = bookId,
-                    chapterIndex = chapterIndex,
-                    chapterTitle = chapter.title,
-                    paragraphs = paragraphs,
-                    startParagraph = initialPara,
-                    savedPositionMs = resumePosMs,
-                    explicitStartParagraph = explicitStartParagraph,
-                    prefs = prefs
-                )
+                if (prefs.autoFallbackToSystemTts && onlineCircuitBreaker.shouldBypassOnline()) {
+                    _state.update { it.copy(isBuffering = false) }
+                    playCurrentParagraph(forceSystemFallback = true)
+                } else {
+                    startEdgeChapterStreamingPlayback(
+                        bookId = bookId,
+                        chapterIndex = chapterIndex,
+                        chapterTitle = chapter.title,
+                        paragraphs = paragraphs,
+                        startParagraph = initialPara,
+                        savedPositionMs = resumePosMs,
+                        explicitStartParagraph = explicitStartParagraph,
+                        prefs = prefs
+                    )
+                }
             } else {
                 _state.update { it.copy(isBuffering = false) }
                 if (autoStart) {
@@ -468,6 +474,7 @@ class TtsPlaybackController(
             prefs = prefs,
             initialPositionMs = initialStartMs,
             onTimelineUpdated = { aligned ->
+                onlineCircuitBreaker.recordOnlineSuccess()
                 currentTimeline = aligned
                 val curPos = _state.value.audioPositionMs
                 val seg = aligned.findSegmentAt(curPos)
@@ -504,6 +511,7 @@ class TtsPlaybackController(
                     )
                 }
                 if (prefs.autoFallbackToSystemTts) {
+                    onlineCircuitBreaker.recordOnlineFailure(isImmediateBreak = true)
                     playCurrentParagraph(forceSystemFallback = true)
                 } else {
                     stopListeningTracker()
@@ -589,16 +597,20 @@ class TtsPlaybackController(
         } else if (s.engineType == TtsEngineType.EDGE_TTS_PROXY && s.paragraphs.isNotEmpty()) {
             scope.launch {
                 val prefs = repository.preferences.preferencesFlow.first()
-                startEdgeChapterStreamingPlayback(
-                    bookId = s.bookId,
-                    chapterIndex = s.chapterIndex,
-                    chapterTitle = s.chapterTitle,
-                    paragraphs = s.paragraphs,
-                    startParagraph = s.currentParagraphIndex,
-                    savedPositionMs = s.audioPositionMs.coerceAtLeast(0L),
-                    explicitStartParagraph = if (s.audioPositionMs > 0L) null else s.currentParagraphIndex,
-                    prefs = prefs
-                )
+                if (prefs.autoFallbackToSystemTts && onlineCircuitBreaker.shouldBypassOnline()) {
+                    playCurrentParagraph(forceSystemFallback = true)
+                } else {
+                    startEdgeChapterStreamingPlayback(
+                        bookId = s.bookId,
+                        chapterIndex = s.chapterIndex,
+                        chapterTitle = s.chapterTitle,
+                        paragraphs = s.paragraphs,
+                        startParagraph = s.currentParagraphIndex,
+                        savedPositionMs = s.audioPositionMs.coerceAtLeast(0L),
+                        explicitStartParagraph = if (s.audioPositionMs > 0L) null else s.currentParagraphIndex,
+                        prefs = prefs
+                    )
+                }
             }
         } else {
             playCurrentParagraph()
@@ -763,6 +775,7 @@ class TtsPlaybackController(
             _state.update { it.copy(errorMessage = "已是最后一章") }
             return
         }
+        onlineCircuitBreaker.onChapterBoundary()
         scope.launch {
             engineManager.stopCurrent()
             _state.update { it.copy(isBuffering = true, errorMessage = null) }
@@ -782,6 +795,7 @@ class TtsPlaybackController(
         if (!s.isActive || s.bookId.isBlank()) return
         persistCurrentChapterAudioProgress()
         val prev = (s.chapterIndex - 1).coerceAtLeast(0)
+        onlineCircuitBreaker.onChapterBoundary()
         scope.launch {
             engineManager.stopCurrent()
             _state.update { it.copy(isBuffering = true, errorMessage = null) }
@@ -801,6 +815,7 @@ class TtsPlaybackController(
         if (!s.isActive || s.bookId.isBlank()) return
         persistCurrentChapterAudioProgress()
         val safeIdx = chapterIndex.coerceAtLeast(0)
+        onlineCircuitBreaker.onChapterBoundary()
         scope.launch {
             engineManager.stopCurrent()
             _state.update { it.copy(isBuffering = true, errorMessage = null) }
@@ -869,6 +884,7 @@ class TtsPlaybackController(
     }
 
     fun switchEngineAndReplay(engineType: TtsEngineType, neuralVoiceId: String? = null, systemVoice: String? = null) {
+        onlineCircuitBreaker.reset()
         scope.launch {
             persistCurrentChapterAudioProgress()
             repository.preferences.updateTtsSettings(
@@ -1030,6 +1046,19 @@ class TtsPlaybackController(
         }
     }
 
+    /**
+     * Invoked by [TtsPlaybackService] when device network connectivity is restored.
+     * Clears any active online TTS circuit-breaker cooldown so playback automatically recovers
+     * to the configured online engine on the next paragraph/chapter boundary.
+     */
+    fun onNetworkRestored(): Boolean {
+        val recovered = onlineCircuitBreaker.onNetworkAvailable()
+        if (recovered && _state.value.activeSourceBadge.contains("弱网保护")) {
+            _state.update { it.copy(activeSourceBadge = "网络已恢复 · 即将切回在线语音") }
+        }
+        return recovered
+    }
+
     fun updateSpeechRate(rate: Float) {
         val rounded = (Math.round(rate * 10f) / 10f).coerceIn(0.5f, 3.0f)
         scope.launch {
@@ -1045,6 +1074,7 @@ class TtsPlaybackController(
         volumePercent: Int? = null,
         replayNow: Boolean = true
     ) {
+        onlineCircuitBreaker.reset()
         scope.launch {
             persistCurrentChapterAudioProgress()
             repository.preferences.updateTtsSettings(
@@ -1113,7 +1143,13 @@ class TtsPlaybackController(
             chapterProgressCache[key] = keepPosMs to idx
             repository.saveChapterAudioProgress(s.bookId, s.chapterIndex, keepPosMs, idx)
             val prefs = repository.preferences.preferencesFlow.first()
+            val circuitOpen = !forceSystemFallback &&
+                prefs.autoFallbackToSystemTts &&
+                prefs.ttsEngineType != TtsEngineType.SYSTEM_TTS &&
+                onlineCircuitBreaker.shouldBypassOnline()
+            val useSystemFallback = forceSystemFallback || circuitOpen
             val badge = when {
+                circuitOpen -> "弱网保护 · 系统语音续播"
                 forceSystemFallback -> "在线接口异常 · 已切系统语音兜底"
                 prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP -> prefs.customTtsName.ifBlank { "自定义 HTTP TTS" }
                 prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge 官方语音"
@@ -1126,19 +1162,23 @@ class TtsPlaybackController(
                 text = text,
                 lookaheadParagraphs = lookahead,
                 prefs = prefs,
-                forceEngineOverride = if (forceSystemFallback) TtsEngineType.SYSTEM_TTS else null,
+                forceEngineOverride = if (useSystemFallback) TtsEngineType.SYSTEM_TTS else null,
                 onBufferingChanged = { buffering ->
                     _state.update { it.copy(isBuffering = buffering) }
                 },
                 onDone = {
+                    if (!useSystemFallback && prefs.ttsEngineType != TtsEngineType.SYSTEM_TTS) {
+                        onlineCircuitBreaker.recordOnlineSuccess()
+                    }
                     handleParagraphCompleted()
                 },
                 onError = { msg ->
-                    // Tier 3 Seamless Auto-Fallback to System TTS when online engine fails
-                    val shouldFallback = !forceSystemFallback &&
+                    // Tier 3 Seamless Auto-Fallback to System TTS with circuit breaker cooldown
+                    val shouldFallback = !useSystemFallback &&
                         prefs.autoFallbackToSystemTts &&
                         prefs.ttsEngineType != TtsEngineType.SYSTEM_TTS
                     if (shouldFallback) {
+                        onlineCircuitBreaker.recordOnlineFailure()
                         playCurrentParagraph(forceSystemFallback = true)
                     } else {
                         stopListeningTracker()

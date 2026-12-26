@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -20,6 +22,10 @@ import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Looper
@@ -30,6 +36,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -92,7 +99,72 @@ class TtsPlaybackService : MediaSessionService() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var connectivityManager: ConnectivityManager? = null
     private var wasPlayingBeforeFocusLoss = false
+    internal var noisyReceiverRegistered = false
+        private set
+    internal var networkCallbackRegistered = false
+        private set
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            handleNoisyAudioIntent(intent)
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (::controller.isInitialized) {
+                controller.onNetworkRestored()
+            }
+        }
+    }
+
+    internal fun handleNoisyAudioIntent(intent: Intent?) {
+        if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
+            ::controller.isInitialized &&
+            controller.state.value.isPlaying
+        ) {
+            controller.pause()
+        }
+    }
+
+    internal fun registerNoisyReceiverIfNeeded() {
+        if (noisyReceiverRegistered) return
+        ContextCompat.registerReceiver(
+            this,
+            becomingNoisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        noisyReceiverRegistered = true
+    }
+
+    internal fun unregisterNoisyReceiverSafely() {
+        if (!noisyReceiverRegistered) return
+        runCatching { unregisterReceiver(becomingNoisyReceiver) }
+        noisyReceiverRegistered = false
+    }
+
+    internal fun registerNetworkCallbackIfNeeded() {
+        if (networkCallbackRegistered) return
+        val cm = connectivityManager ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+            ?.also { connectivityManager = it }
+            ?: return
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(request, networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    internal fun unregisterNetworkCallbackSafely() {
+        if (!networkCallbackRegistered) return
+        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+        networkCallbackRegistered = false
+    }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -136,6 +208,8 @@ class TtsPlaybackService : MediaSessionService() {
         controller = app.playbackController
         preferences = app.preferences
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        registerNoisyReceiverIfNeeded()
+        registerNetworkCallbackIfNeeded()
         createNotificationChannel()
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -576,6 +650,8 @@ class TtsPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         coverLoadJob?.cancel()
+        unregisterNoisyReceiverSafely()
+        unregisterNetworkCallbackSafely()
         releaseWakeLock()
         abandonAudioFocus()
         serviceScope.cancel()

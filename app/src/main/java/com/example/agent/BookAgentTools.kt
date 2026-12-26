@@ -463,26 +463,23 @@ class BookAgentTools(
         }
         val effectiveTags = (rawTags + listOfNotNull(statusKeyword.takeIf { it.isNotBlank() })).distinct()
 
-        // Step 1 (Primary): Real Structured Tag Databases (Fanqie 260 tags + JJWXC bookbase + Bangumi real tags + MangaDex 77 tags)
-        val structuredResult = runCatching {
-            searchEngine.discoverByTags(
-                tags = rawTags,
-                mediaType = mediaType,
-                status = engineStatus,
-                sort = sort,
-                page = page,
-                limit = maxResults,
-                onStatus = onStatus
-            )
-        }.getOrNull()
+        // Step 1 (Primary): Real Structured Tag Databases (concurrent across Fanqie / JJWXC / Bangumi / MangaDex / Gutendex)
+        val structuredResult = searchEngine.discoverByTagsAsync(
+            tags = rawTags,
+            mediaType = mediaType,
+            status = engineStatus,
+            sort = sort,
+            page = page,
+            limit = maxResults,
+            excludeTags = excludeTags,
+            onStatus = onStatus
+        )
+        val structuredOk = structuredResult["ok"] as? Boolean ?: false
 
         @Suppress("UNCHECKED_CAST")
-        val rawPlatformBooks = (structuredResult?.get("books") as? List<Map<String, Any>>).orEmpty()
-        val platformBooks = rawPlatformBooks.filter { b ->
-            if (excludeTags.isEmpty()) return@filter true
-            val combined = "${b["title"]} ${b["tags"]} ${b["summary"]}".lowercase(Locale.US)
-            excludeTags.none { ex -> combined.contains(ex.lowercase(Locale.US)) }
-        }
+        val platformBooks = (structuredResult["books"] as? List<Map<String, Any>>).orEmpty()
+        @Suppress("UNCHECKED_CAST")
+        val sourceDiagnostics = (structuredResult["sourceDiagnostics"] as? List<Map<String, Any>>).orEmpty()
 
         // Step 2: Query matching exploreUrl categories from enabled custom Legado book sources
         val sourceHits = mutableListOf<Map<String, Any>>()
@@ -535,15 +532,18 @@ class BookAgentTools(
             emptyList()
         }
 
+        val overallOk = structuredOk || sourceHits.isNotEmpty() || discoveredFromWeb.isNotEmpty()
         return gson.toJson(
             mapOf(
-                "ok" to true,
+                "ok" to overallOk,
+                "structuredOk" to structuredOk,
                 "tags" to rawTags,
                 "mediaType" to mediaType,
                 "status" to status,
                 "excludeTags" to excludeTags,
-                "matchedPlatformTags" to (structuredResult?.get("matchedPlatformTags") ?: emptyList<String>()),
-                "sourceStats" to (structuredResult?.get("sourceStats") ?: emptyMap<String, Int>()),
+                "matchedPlatformTags" to (structuredResult["matchedPlatformTags"] ?: emptyList<String>()),
+                "sourceStats" to (structuredResult["sourceStats"] ?: emptyMap<String, Int>()),
+                "sourceDiagnostics" to sourceDiagnostics,
                 "platformTagBooksCount" to platformBooks.size,
                 "platformTagBooks" to platformBooks.take(maxResults),
                 "importedSourceCount" to enabledSources.size,
@@ -551,7 +551,7 @@ class BookAgentTools(
                 "fromBookSources" to sourceHits.take(maxResults),
                 "webDiscoveredCount" to discoveredFromWeb.size,
                 "webDiscoveredBooks" to discoveredFromWeb,
-                "hint" to "platformTagBooks 全部来自番茄260官方标签库、晋江分类书库、Bangumi真实Tag库、MangaDex漫画标签库（非标题凑字搜索）。番茄书可直接调用 crawl_fanqie_novel(book_id=...) 离线解码抓正文并自动镜像补全；晋江/Bangumi 书可用 search_novel_sources 并发探活找免费镜像或TXT直链；漫画可用 search_comics_and_mirrors 查在线源。"
+                "hint" to "rawTags/tags 仅代表平台真实原始标签，不包含用户查询词；matchedQueryTags 为明确命中的条件，unverifiedQueryTags 为暂未确认的条件（必须结合简介、目录或试读验证，禁止向用户虚报为已满足）。若 sourceDiagnostics 显示部分书源超时/失败，请如实说明。"
             )
         )
     }

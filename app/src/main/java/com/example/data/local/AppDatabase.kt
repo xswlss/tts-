@@ -1,11 +1,16 @@
 package com.example.data.local
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Database(
     entities = [
@@ -15,7 +20,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ReadingStatsEntity::class,
         ReadingActivitySessionEntity::class
     ],
-    version = 6,
+    version = AppDatabase.DB_VERSION,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -26,24 +31,48 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun readingActivityDao(): ReadingActivityDao
 
     companion object {
+        const val DB_NAME = "ai_free_audiobook.db"
+        const val DB_VERSION = 6
+        private const val MAX_DB_BACKUPS = 3
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
-        private val MIGRATION_2_3 = object : Migration(2, 3) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE books ADD COLUMN audioChaptersCount INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN hasCloudAudio INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN audioDurationMs INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN audioVoiceLabel TEXT")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN audioLocalPath TEXT")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN audioAlignmentJson TEXT")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN audioAlignmentMode TEXT")
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            table: String,
+            column: String,
+            columnDef: String
+        ) {
+            val existing = hashSetOf<String>()
+            db.query("PRAGMA table_info($table)").use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIdx >= 0) {
+                        existing.add(cursor.getString(nameIdx))
+                    }
+                }
+            }
+            if (column !in existing) {
+                db.execSQL("ALTER TABLE $table ADD COLUMN $column $columnDef")
             }
         }
 
-        private val MIGRATION_3_4 = object : Migration(3, 4) {
+        val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE books ADD COLUMN currentPageIndex INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "books", "audioChaptersCount", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "chapters", "hasCloudAudio", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "chapters", "audioDurationMs", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "chapters", "audioVoiceLabel", "TEXT")
+                addColumnIfMissing(db, "chapters", "audioLocalPath", "TEXT")
+                addColumnIfMissing(db, "chapters", "audioAlignmentJson", "TEXT")
+                addColumnIfMissing(db, "chapters", "audioAlignmentMode", "TEXT")
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "books", "currentPageIndex", "INTEGER NOT NULL DEFAULT 0")
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS reading_activity_sessions (
@@ -68,32 +97,114 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        private val MIGRATION_4_5 = object : Migration(4, 5) {
+        val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE chapters ADD COLUMN lastAudioPositionMs INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN lastAudioParagraphIndex INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN lastAudioUpdatedAt INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "chapters", "lastAudioPositionMs", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "chapters", "lastAudioParagraphIndex", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "chapters", "lastAudioUpdatedAt", "INTEGER NOT NULL DEFAULT 0")
             }
         }
 
-        private val MIGRATION_5_6 = object : Migration(5, 6) {
+        val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE chapters ADD COLUMN audioTtsModel TEXT")
-                db.execSQL("ALTER TABLE chapters ADD COLUMN audioTtsModelLabel TEXT")
+                addColumnIfMissing(db, "chapters", "audioTtsModel", "TEXT")
+                addColumnIfMissing(db, "chapters", "audioTtsModelLabel", "TEXT")
+            }
+        }
+
+        internal fun backupDatabaseIfUpgradeNeeded(
+            dbFile: File,
+            backupDir: File,
+            targetVersion: Int = DB_VERSION
+        ): File? {
+            if (!dbFile.exists() || dbFile.length() <= 0L) return null
+            val existingVersion = runCatching {
+                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { sqlite ->
+                    sqlite.version
+                }
+            }.getOrDefault(0)
+            if (existingVersion <= 0 || existingVersion >= targetVersion) return null
+
+            // Attempt WAL checkpoint so unflushed frames are folded into the primary .db snapshot.
+            // Wrapped safely so a locked/read-only DB never aborts startup or damages the source DB.
+            runCatching {
+                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { sqlite ->
+                    sqlite.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            // Consume row to guarantee checkpoint execution
+                        }
+                    }
+                }
+            }
+
+            if (backupDir.exists() && !backupDir.isDirectory) return null
+            return runCatching {
+                if (!backupDir.exists() && !backupDir.mkdirs()) return@runCatching null
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val dest = File(backupDir, "ai_free_audiobook_v${existingVersion}_to_v${targetVersion}_$stamp.db")
+                val tmp = File(backupDir, "${dest.name}.tmp")
+                try {
+                    dbFile.copyTo(tmp, overwrite = true)
+                    if (tmp.length() != dbFile.length()) {
+                        tmp.delete()
+                        return@runCatching null
+                    }
+                    if (!tmp.renameTo(dest)) {
+                        tmp.copyTo(dest, overwrite = true)
+                        tmp.delete()
+                    }
+                } catch (t: Throwable) {
+                    tmp.delete()
+                    throw t
+                }
+                listOf("-wal", "-shm").forEach { suffix ->
+                    val sidecar = File(dbFile.parentFile, dbFile.name + suffix)
+                    if (sidecar.exists() && sidecar.length() > 0L) {
+                        val sideTmp = File(backupDir, "${dest.name}${suffix}.tmp")
+                        runCatching {
+                            sidecar.copyTo(sideTmp, overwrite = true)
+                            val sideDest = File(backupDir, dest.name + suffix)
+                            if (!sideTmp.renameTo(sideDest)) {
+                                sideTmp.copyTo(sideDest, overwrite = true)
+                                sideTmp.delete()
+                            }
+                        }.onFailure { sideTmp.delete() }
+                    }
+                }
+                pruneOldBackups(backupDir, MAX_DB_BACKUPS)
+                dest
+            }.getOrNull()
+        }
+
+        private fun pruneOldBackups(backupDir: File, keepCount: Int) {
+            val dbBackups = backupDir.listFiles { f -> f.isFile && f.name.endsWith(".db") }
+                ?.sortedByDescending { it.lastModified() }
+                ?: return
+            dbBackups.drop(keepCount).forEach { old ->
+                old.delete()
+                File(backupDir, old.name + "-wal").delete()
+                File(backupDir, old.name + "-shm").delete()
             }
         }
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    AppDatabase::class.java,
-                    "ai_free_audiobook.db"
-                )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
-                    .fallbackToDestructiveMigration(dropAllTables = true)
-                    .build()
-                    .also { INSTANCE = it }
+                INSTANCE ?: run {
+                    val appCtx = context.applicationContext
+                    backupDatabaseIfUpgradeNeeded(
+                        dbFile = appCtx.getDatabasePath(DB_NAME),
+                        backupDir = File(appCtx.filesDir, "db_backups"),
+                        targetVersion = DB_VERSION
+                    )
+                    Room.databaseBuilder(
+                        appCtx,
+                        AppDatabase::class.java,
+                        DB_NAME
+                    )
+                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                        .build()
+                        .also { INSTANCE = it }
+                }
             }
         }
     }

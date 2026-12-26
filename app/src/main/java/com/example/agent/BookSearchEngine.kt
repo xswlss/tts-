@@ -4,14 +4,32 @@ import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.jsoup.Jsoup
+import java.io.IOException
 import java.net.URLEncoder
 import java.nio.charset.Charset
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Exact offline decoder for Fanqie Novel web reader custom obfuscation font (`dc027189e0ba4cd.woff2`,
@@ -87,6 +105,28 @@ object FanqieFontDecoder {
         text.count { it.code in 0xE000..0xF8FF }
 }
 
+data class SourceSearchDiagnostic(
+    val source: String,
+    val status: String, // "ok" | "empty" | "timeout" | "error"
+    val count: Int,
+    val elapsedMs: Long,
+    val error: String = ""
+) {
+    fun toMap(): Map<String, Any> = linkedMapOf(
+        "source" to source,
+        "status" to status,
+        "count" to count,
+        "elapsedMs" to elapsedMs,
+        "error" to error
+    )
+}
+
+data class TagAlignmentResult(
+    val matchedQueryTags: List<String>,
+    val unverifiedQueryTags: List<String>,
+    val matchScore: Int
+)
+
 data class DiscoveredBookItem(
     val title: String,
     val author: String,
@@ -100,7 +140,10 @@ data class DiscoveredBookItem(
     val url: String = "",
     val fanqieBookId: String = "",
     val coverUrl: String = "",
-    val crawlHint: String = ""
+    val crawlHint: String = "",
+    val matchedQueryTags: List<String> = emptyList(),
+    val unverifiedQueryTags: List<String> = emptyList(),
+    val matchScore: Int = 0
 )
 
 data class FanqieChapterMeta(
@@ -145,7 +188,14 @@ class BookSearchEngine(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    private data class CachedEntry<T>(
+        val value: T,
+        val expiresAtMs: Long
+    )
+
     private val fanqieCategoryCache = ConcurrentHashMap<String, Int>()
+    private val fanqieDetailCache = ConcurrentHashMap<String, CachedEntry<FanqieBookDetail>>()
+    private val tagSearchCache = ConcurrentHashMap<String, CachedEntry<Map<String, Any>>>()
     @Volatile
     private var fanqieCategoriesLoaded = false
 
@@ -226,6 +276,124 @@ class BookSearchEngine(
     )
 
     // ==================== 1. Structured Tag Discovery Across Platforms ====================
+    fun evaluateTagAlignment(
+        queryTags: List<String>,
+        rawTags: List<String>,
+        summary: String = "",
+        title: String = ""
+    ): TagAlignmentResult {
+        val cleanQuery = queryTags.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanQuery.isEmpty()) {
+            return TagAlignmentResult(emptyList(), emptyList(), 0)
+        }
+        val normalizedRawTags = rawTags.map { it.trim().lowercase(Locale.US) }.filter { it.isNotBlank() }
+        val contextText = "${title.lowercase(Locale.US)} ${summary.lowercase(Locale.US)}"
+
+        val matched = mutableListOf<String>()
+        val unverified = mutableListOf<String>()
+        for (q in cleanQuery) {
+            val qLower = q.lowercase(Locale.US)
+            val candidates = buildList {
+                add(qLower)
+                tagSynonyms[qLower]?.forEach { add(it.lowercase(Locale.US)) }
+            }.distinct()
+
+            val hitRawTag = candidates.any { cand ->
+                normalizedRawTags.any { rt -> rt == cand || rt.contains(cand) || (cand.length >= 2 && cand.contains(rt)) }
+            }
+            val hitContext = if (!hitRawTag && contextText.isNotBlank()) {
+                candidates.any { cand -> cand.length >= 2 && contextText.contains(cand) }
+            } else {
+                false
+            }
+            if (hitRawTag || hitContext) {
+                matched.add(q)
+            } else {
+                unverified.add(q)
+            }
+        }
+        val score = ((matched.size * 100) / cleanQuery.size).coerceIn(0, 100)
+        return TagAlignmentResult(
+            matchedQueryTags = matched,
+            unverifiedQueryTags = unverified,
+            matchScore = score
+        )
+    }
+
+    fun matchesExcludedTags(item: DiscoveredBookItem, excludeTags: List<String>): Boolean {
+        if (excludeTags.isEmpty()) return false
+        val combined = "${item.title} ${item.tags.joinToString(" ")} ${item.summary}".lowercase(Locale.US)
+        return excludeTags.any { ex ->
+            val clean = ex.trim().lowercase(Locale.US)
+            clean.isNotEmpty() && combined.contains(clean)
+        }
+    }
+
+    fun dedupeDiscoveredBooks(items: List<DiscoveredBookItem>, limit: Int): List<DiscoveredBookItem> {
+        val genericAuthors = setOf("", "佚名", "未知", "未知作者", "书籍", "mangadex")
+        val keptByTitleMedia = LinkedHashMap<String, MutableList<DiscoveredBookItem>>()
+
+        fun norm(s: String): String = s.trim().lowercase(Locale.US)
+            .replace(Regex("[\\s·・._《》【】]+"), "")
+
+        fun richness(item: DiscoveredBookItem): Int {
+            var score = item.tags.size * 2 + item.matchScore
+            if (norm(item.author) !in genericAuthors) score += 20
+            if (item.summary.isNotBlank()) score += 10
+            if (item.wordCountText.isNotBlank()) score += 5
+            if (item.coverUrl.isNotBlank()) score += 4
+            if (item.fanqieBookId.isNotBlank()) score += 8
+            return score
+        }
+
+        val ordered = mutableListOf<DiscoveredBookItem>()
+        for (item in items) {
+            val tmKey = "${norm(item.title)}|${item.mediaType}"
+            val authorKey = norm(item.author)
+            val existingList = keptByTitleMedia.getOrPut(tmKey) { mutableListOf() }
+
+            val sameIdx = existingList.indexOfFirst { prev ->
+                val prevAuthor = norm(prev.author)
+                prevAuthor == authorKey ||
+                    prevAuthor in genericAuthors ||
+                    authorKey in genericAuthors
+            }
+            if (sameIdx < 0) {
+                existingList.add(item)
+                ordered.add(item)
+            } else {
+                val prev = existingList[sameIdx]
+                if (richness(item) > richness(prev)) {
+                    existingList[sameIdx] = item
+                    val ordIdx = ordered.indexOfFirst { it === prev }
+                    if (ordIdx >= 0) ordered[ordIdx] = item
+                }
+            }
+        }
+        return ordered.take(limit)
+    }
+
+    private suspend fun executeCancellable(req: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(req)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isCancelled) {
+                        cont.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isCancelled) {
+                        response.close()
+                    } else {
+                        cont.resume(response)
+                    }
+                }
+            })
+        }
+
     fun discoverByTags(
         tags: List<String>,
         mediaType: String = "all", // "all" | "novel" | "comic" | "ebook"
@@ -233,79 +401,184 @@ class BookSearchEngine(
         sort: String = "hot",      // "hot" | "rating" | "new"
         page: Int = 1,
         limit: Int = 15,
+        excludeTags: List<String> = emptyList(),
+        sourceTimeoutMs: Long = 10_000L,
+        maxFanqieDetailConcurrency: Int = 4,
+        useCache: Boolean = true,
+        onStatus: (String) -> Unit = {}
+    ): Map<String, Any> = runBlocking(Dispatchers.IO) {
+        discoverByTagsAsync(
+            tags = tags,
+            mediaType = mediaType,
+            status = status,
+            sort = sort,
+            page = page,
+            limit = limit,
+            excludeTags = excludeTags,
+            sourceTimeoutMs = sourceTimeoutMs,
+            maxFanqieDetailConcurrency = maxFanqieDetailConcurrency,
+            useCache = useCache,
+            onStatus = onStatus
+        )
+    }
+
+    suspend fun discoverByTagsAsync(
+        tags: List<String>,
+        mediaType: String = "all", // "all" | "novel" | "comic" | "ebook"
+        status: String = "all",    // "all" | "finished" | "ongoing"
+        sort: String = "hot",      // "hot" | "rating" | "new"
+        page: Int = 1,
+        limit: Int = 15,
+        excludeTags: List<String> = emptyList(),
+        sourceTimeoutMs: Long = 10_000L,
+        maxFanqieDetailConcurrency: Int = 4,
+        useCache: Boolean = true,
         onStatus: (String) -> Unit = {}
     ): Map<String, Any> {
         val cleanTags = tags.map { it.trim() }.filter { it.isNotBlank() }
         require(cleanTags.isNotEmpty()) { "请至少提供一个标签，例如 ['纯爱'] 或 ['无限流','悬疑']" }
+        val cleanExcludes = excludeTags.map { it.trim() }.filter { it.isNotBlank() }
 
-        val results = mutableListOf<DiscoveredBookItem>()
-        val sourceStats = linkedMapOf<String, Int>()
-        val matchedPlatformTags = mutableListOf<String>()
+        val cacheKey = "${cleanTags.joinToString(",")}|$mediaType|$status|$sort|$page|$limit|${cleanExcludes.joinToString(",")}"
+        val now = System.currentTimeMillis()
+        if (useCache) {
+            tagSearchCache[cacheKey]?.let { entry ->
+                if (entry.expiresAtMs > now) return entry.value
+                tagSearchCache.remove(cacheKey)
+            }
+        }
 
         val wantNovel = mediaType == "all" || mediaType == "novel"
         val wantComic = mediaType == "all" || mediaType == "comic"
         val wantEbook = mediaType == "ebook"
 
-        // A. Fanqie Official 260-Tag Library (novels)
-        if (wantNovel) {
-            onStatus("正在检索番茄小说官方标签书库 (${cleanTags.joinToString("+")})...")
-            runCatching {
-                val (fqItems, fqMatched) = discoverFanqieByTags(cleanTags, status, sort, page, (limit / 2).coerceIn(5, 10))
-                results.addAll(fqItems)
-                sourceStats["番茄官方标签库"] = fqItems.size
-                matchedPlatformTags.addAll(fqMatched)
-            }
-        }
+        data class SourceOutcome(
+            val items: List<DiscoveredBookItem>,
+            val matchedTags: List<String>,
+            val diagnostic: SourceSearchDiagnostic
+        )
 
-        // B. JJWXC Official Bookbase (especially strong for 纯爱/百合/言情/无CP/古言/现言)
+        val sourceTasks = mutableListOf<Pair<String, suspend () -> Pair<List<DiscoveredBookItem>, List<String>>>>()
         if (wantNovel) {
-            onStatus("正在检索晋江文学城分类标签书库...")
-            runCatching {
-                val (jjItems, jjDesc) = discoverJjwxcByTags(cleanTags, status, page, (limit / 2).coerceIn(4, 10))
-                results.addAll(jjItems)
-                if (jjItems.isNotEmpty()) {
-                    sourceStats["晋江官方书库"] = jjItems.size
-                    if (jjDesc.isNotBlank()) matchedPlatformTags.add(jjDesc)
-                }
-            }
+            sourceTasks.add("番茄官方标签库" to {
+                discoverFanqieByTags(
+                    tags = cleanTags,
+                    status = status,
+                    sort = sort,
+                    page = page,
+                    limit = (limit / 2).coerceIn(5, 10),
+                    maxDetailConcurrency = maxFanqieDetailConcurrency
+                )
+            })
+            sourceTasks.add("晋江官方书库" to {
+                val (items, desc) = discoverJjwxcByTags(cleanTags, status, page, (limit / 2).coerceIn(4, 10))
+                items to listOfNotNull(desc.takeIf { it.isNotBlank() })
+            })
         }
-
-        // C. Bangumi Real-Tag Subjects (novels, light novels & comics by true user tags)
         if (wantNovel || wantComic) {
-            onStatus("正在检索 Bangumi 真实标签库...")
-            runCatching {
-                val bgmItems = discoverBangumiByTags(cleanTags, mediaType, sort, page, 8)
-                results.addAll(bgmItems)
-                if (bgmItems.isNotEmpty()) {
-                    sourceStats["Bangumi真实标签库"] = bgmItems.size
-                }
-            }
+            sourceTasks.add("Bangumi真实标签库" to {
+                discoverBangumiByTags(cleanTags, mediaType, sort, page, 8) to emptyList()
+            })
         }
-
-        // D. MangaDex Official 77-Tag API (comics)
         if (wantComic) {
-            onStatus("正在检索 MangaDex 漫画标签库...")
-            runCatching {
-                val mdItems = discoverMangaDexByTags(cleanTags, page, if (mediaType == "comic") limit else 6)
-                results.addAll(mdItems)
-                if (mdItems.isNotEmpty()) {
-                    sourceStats["MangaDex漫画库"] = mdItems.size
-                }
-            }
+            sourceTasks.add("MangaDex漫画库" to {
+                discoverMangaDexByTags(cleanTags, page, if (mediaType == "comic") limit else 6) to emptyList()
+            })
+        }
+        if (wantEbook || cleanTags.any { it.contains("经典") || it.contains("公版") || it.contains("名著") }) {
+            sourceTasks.add("Gutendex电子书库" to {
+                searchGutendex(cleanTags.firstOrNull().orEmpty(), 6) to emptyList()
+            })
         }
 
-        // E. Gutendex public-domain ebooks when ebook mode or classic tag requested
-        if (wantEbook || cleanTags.any { it.contains("经典") || it.contains("公版") || it.contains("名著") }) {
-            onStatus("正在检索 Gutendex 电子书直链库...")
-            runCatching {
-                val gItems = searchGutendex(cleanTags.firstOrNull().orEmpty(), 6)
-                results.addAll(gItems)
-                if (gItems.isNotEmpty()) sourceStats["Gutendex电子书库"] = gItems.size
-            }
+        onStatus("正在并发检索 ${sourceTasks.size} 个书源 (${cleanTags.joinToString("+")})...")
+
+        val outcomes: List<SourceOutcome> = coroutineScope {
+            sourceTasks.map { (sourceName, block) ->
+                async(Dispatchers.IO) {
+                    val startedAt = System.currentTimeMillis()
+                    try {
+                        val (items, matched) = withTimeout(sourceTimeoutMs) { block() }
+                        val elapsed = System.currentTimeMillis() - startedAt
+                        SourceOutcome(
+                            items = items,
+                            matchedTags = matched,
+                            diagnostic = SourceSearchDiagnostic(
+                                source = sourceName,
+                                status = if (items.isEmpty()) "empty" else "ok",
+                                count = items.size,
+                                elapsedMs = elapsed
+                            )
+                        )
+                    } catch (_: TimeoutCancellationException) {
+                        val elapsed = System.currentTimeMillis() - startedAt
+                        SourceOutcome(
+                            items = emptyList(),
+                            matchedTags = emptyList(),
+                            diagnostic = SourceSearchDiagnostic(
+                                source = sourceName,
+                                status = "timeout",
+                                count = 0,
+                                elapsedMs = elapsed,
+                                error = "请求超时（>${sourceTimeoutMs}ms）"
+                            )
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        val elapsed = System.currentTimeMillis() - startedAt
+                        SourceOutcome(
+                            items = emptyList(),
+                            matchedTags = emptyList(),
+                            diagnostic = SourceSearchDiagnostic(
+                                source = sourceName,
+                                status = "error",
+                                count = 0,
+                                elapsedMs = elapsed,
+                                error = (t.message ?: t.javaClass.simpleName).take(120)
+                            )
+                        )
+                    }
+                }
+            }.awaitAll()
         }
+
+        val diagnostics = outcomes.map { it.diagnostic }
+        val sourceStats = linkedMapOf<String, Int>()
+        val matchedPlatformTags = mutableListOf<String>()
+        val allItems = mutableListOf<DiscoveredBookItem>()
+
+        for (outcome in outcomes) {
+            if (outcome.diagnostic.count > 0) {
+                sourceStats[outcome.diagnostic.source] = outcome.diagnostic.count
+            }
+            matchedPlatformTags.addAll(outcome.matchedTags)
+            allItems.addAll(outcome.items)
+        }
+
+        val succeededSources = diagnostics.count { it.status == "ok" || it.status == "empty" }
+        val failedSources = diagnostics.filter { it.status == "timeout" || it.status == "error" }
+        val allFailed = diagnostics.isNotEmpty() && succeededSources == 0
+
+        // Exclude unwanted tags and evaluate true tag alignment WITHOUT polluting raw tags
+        val alignedItems = allItems
+            .filterNot { matchesExcludedTags(it, cleanExcludes) }
+            .map { item ->
+                val alignment = evaluateTagAlignment(
+                    queryTags = cleanTags,
+                    rawTags = item.tags,
+                    summary = item.summary,
+                    title = item.title
+                )
+                item.copy(
+                    matchedQueryTags = alignment.matchedQueryTags,
+                    unverifiedQueryTags = alignment.unverifiedQueryTags,
+                    matchScore = alignment.matchScore
+                )
+            }
 
         // Interleave results across platforms (Round-Robin) so no single source dominates the list
-        val buckets = results.groupBy { it.platform }.values.map { it.iterator() }
+        val buckets = alignedItems.groupBy { it.platform }.values.map { it.iterator() }
         val interleaved = mutableListOf<DiscoveredBookItem>()
         var progressed = true
         while (progressed && interleaved.size < limit * 2) {
@@ -317,23 +590,31 @@ class BookSearchEngine(
                 }
             }
         }
-        val seen = mutableSetOf<String>()
-        val deduped = interleaved.filter { item ->
-            val key = "${item.title.lowercase().trim()}|${item.mediaType}"
-            seen.add(key)
-        }.take(limit)
 
-        return mapOf(
-            "ok" to true,
+        val deduped = dedupeDiscoveredBooks(interleaved, limit * 2)
+            .sortedByDescending { it.matchScore }
+            .take(limit)
+
+        val response = linkedMapOf<String, Any>(
+            "ok" to !allFailed,
             "queryTags" to cleanTags,
+            "excludeTags" to cleanExcludes,
             "mediaType" to mediaType,
             "statusFilter" to status,
             "matchedPlatformTags" to matchedPlatformTags.distinct(),
             "sourceStats" to sourceStats,
+            "sourceDiagnostics" to diagnostics.map { it.toMap() },
             "count" to deduped.size,
             "books" to deduped.map { it.toMap() },
-            "nextStepHint" to "以上结果全部来自各平台真实分类/标签书库（非标题关键词误匹配）。番茄书可直接调用 crawl_fanqie_novel(book_id=...) 抓取明文正文（后段截断自动镜像补全）；晋江/Bangumi 书可用 search_novel_sources(title=..., author=...) 找免费镜像或 TXT 直链抓取；漫画可直接给出阅读链接或进一步检索镜像站。"
+            "nextStepHint" to "rawTags/tags 仅包含平台真实原始标签，绝不混入用户搜索词；unverifiedQueryTags 表示平台标签未覆盖、需结合简介或试读确认的条件。番茄书可直接调用 crawl_fanqie_novel(book_id=...) 抓取明文正文；晋江/Bangumi 书可用 search_novel_sources(title=..., author=...) 找免费镜像或 TXT 直链抓取。"
         )
+        if (allFailed) {
+            response["error"] = "所有书源检索均失败：" + failedSources.joinToString("；") { "${it.source}(${it.error})" }
+        }
+        if (!allFailed && useCache) {
+            tagSearchCache[cacheKey] = CachedEntry(response, now + 5 * 60 * 1000L)
+        }
+        return response
     }
 
     // ==================== 2. Fanqie Tag Library + Plaintext Detail + Direct Chapter Reader ====================
@@ -396,12 +677,13 @@ class BookSearchEngine(
         return matched.take(2)
     }
 
-    private fun discoverFanqieByTags(
+    private suspend fun discoverFanqieByTags(
         tags: List<String>,
         status: String,
         sort: String,
         page: Int,
-        limit: Int
+        limit: Int,
+        maxDetailConcurrency: Int = 4
     ): Pair<List<DiscoveredBookItem>, List<String>> {
         val catPairs = resolveFanqieCategoryIds(tags)
         if (catPairs.isEmpty()) return emptyList<DiscoveredBookItem>() to emptyList()
@@ -419,6 +701,7 @@ class BookSearchEngine(
         val pageIdx = (page - 1).coerceAtLeast(0)
         val bookIds = linkedSetOf<String>()
         val matchedNames = mutableListOf<String>()
+        var listError: Throwable? = null
 
         for ((catName, catId) in catPairs) {
             matchedNames.add("番茄:$catName(#$catId)")
@@ -430,9 +713,9 @@ class BookSearchEngine(
                 .header("User-Agent", desktopUa)
                 .get()
                 .build()
-            runCatching {
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
+            try {
+                executeCancellable(req).use { resp ->
+                    if (!resp.isSuccessful) error("番茄书库请求失败 HTTP ${resp.code}")
                     val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
                     val arr = root.getAsJsonObject("data")?.getAsJsonArray("book_list") ?: return@use
                     for (el in arr) {
@@ -440,29 +723,60 @@ class BookSearchEngine(
                         if (id.isNotBlank()) bookIds.add(id)
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                listError = t
             }
             if (bookIds.size >= limit) break
         }
 
-        // Hydrate plaintext metadata from /page/<bookId> (guaranteed un-obfuscated H1, author, tags & catalog count)
-        val out = mutableListOf<DiscoveredBookItem>()
-        for (bid in bookIds.take(limit)) {
-            val detail = runCatching { fetchFanqieBookDetail(bid) }.getOrNull() ?: continue
-            out.add(
-                DiscoveredBookItem(
-                    title = detail.title,
-                    author = detail.author,
-                    platform = "番茄小说",
-                    mediaType = "novel",
-                    tags = (detail.tags + tags).distinct().take(6),
-                    status = detail.status,
-                    wordCountText = detail.wordCountText.ifBlank { "${detail.chapters.size}章" },
-                    summary = detail.description.take(160),
-                    url = detail.pageUrl,
-                    fanqieBookId = detail.bookId,
-                    crawlHint = "支持直接调用 crawl_fanqie_novel(book_id='${detail.bookId}') 抓取明文正文（遇后段截断自动换源补全）"
-                )
-            )
+        if (bookIds.isEmpty() && listError != null) {
+            throw listError!!
+        }
+
+        // Hydrate plaintext metadata concurrently with bounded concurrency
+        val targets = bookIds.take(limit)
+        if (targets.isEmpty()) return emptyList<DiscoveredBookItem>() to matchedNames
+
+        var lastError: Throwable? = null
+        val semaphore = Semaphore(maxDetailConcurrency.coerceAtLeast(1))
+        val out = coroutineScope {
+            targets.map { bid ->
+                async(Dispatchers.IO) {
+                    semaphore.withPermit {
+                        try {
+                            val detail = withTimeout(6_000L) { fetchFanqieBookDetail(bid) }
+                            DiscoveredBookItem(
+                                title = detail.title,
+                                author = detail.author,
+                                platform = "番茄小说",
+                                mediaType = "novel",
+                                tags = detail.tags.distinct().take(6),
+                                status = detail.status,
+                                wordCountText = detail.wordCountText.ifBlank { "${detail.chapters.size}章" },
+                                summary = detail.description.take(160),
+                                url = detail.pageUrl,
+                                fanqieBookId = detail.bookId,
+                                crawlHint = "支持直接调用 crawl_fanqie_novel(book_id='${detail.bookId}') 抓取明文正文（遇后段截断自动换源补全）"
+                            )
+                        } catch (ce: CancellationException) {
+                            if (ce is TimeoutCancellationException) {
+                                lastError = ce
+                                null
+                            } else {
+                                throw ce
+                            }
+                        } catch (t: Throwable) {
+                            lastError = t
+                            null
+                        }
+                    }
+                }
+            }.awaitAll().filterNotNull()
+        }
+        if (out.isEmpty() && lastError != null) {
+            throw lastError!!
         }
         return out to matchedNames
     }
@@ -473,6 +787,11 @@ class BookSearchEngine(
     fun fetchFanqieBookDetail(bookId: String): FanqieBookDetail {
         val cleanId = extractFanqieBookId(bookId)
         require(cleanId.isNotBlank()) { "无效的番茄 bookId：$bookId" }
+        val now = System.currentTimeMillis()
+        fanqieDetailCache[cleanId]?.let { cached ->
+            if (cached.expiresAtMs > now) return cached.value
+            fanqieDetailCache.remove(cleanId)
+        }
         val pageUrl = "https://fanqienovel.com/page/$cleanId"
         val req = Request.Builder()
             .url(pageUrl)
@@ -528,7 +847,7 @@ class BookSearchEngine(
             }
         }
 
-        return FanqieBookDetail(
+        val detail = FanqieBookDetail(
             bookId = cleanId,
             title = title,
             author = author,
@@ -539,6 +858,8 @@ class BookSearchEngine(
             pageUrl = pageUrl,
             chapters = chapters
         )
+        fanqieDetailCache[cleanId] = CachedEntry(detail, System.currentTimeMillis() + 10 * 60 * 1000L)
+        return detail
     }
 
     /**
@@ -663,7 +984,7 @@ class BookSearchEngine(
             .build()
 
         val html = client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return emptyList<DiscoveredBookItem>() to ""
+            if (!resp.isSuccessful) error("晋江书库请求失败 HTTP ${resp.code}")
             val bytes = resp.body?.bytes() ?: return emptyList<DiscoveredBookItem>() to ""
             runCatching { String(bytes, Charset.forName("GB18030")) }.getOrElse { String(bytes, Charsets.UTF_8) }
         }
@@ -736,7 +1057,7 @@ class BookSearchEngine(
             .build()
 
         return client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return emptyList()
+            if (!resp.isSuccessful) error("Bangumi 搜索失败 HTTP ${resp.code}")
             val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
             val arr = root.getAsJsonArray("data") ?: return emptyList()
             val out = mutableListOf<DiscoveredBookItem>()
@@ -812,7 +1133,7 @@ class BookSearchEngine(
             .build()
 
         return client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return emptyList()
+            if (!resp.isSuccessful) error("MangaDex 请求失败 HTTP ${resp.code}")
             val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
             val arr = root.getAsJsonArray("data") ?: return emptyList()
             val out = mutableListOf<DiscoveredBookItem>()
@@ -868,7 +1189,7 @@ class BookSearchEngine(
         val url = if (enc.isBlank()) "https://gutendex.com/books/?languages=zh" else "https://gutendex.com/books/?search=$enc"
         val req = Request.Builder().url(url).header("User-Agent", desktopUa).get().build()
         return client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return emptyList()
+            if (!resp.isSuccessful) error("Gutendex 请求失败 HTTP ${resp.code}")
             val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
             val arr = root.getAsJsonArray("results") ?: return emptyList()
             val out = mutableListOf<DiscoveredBookItem>()
@@ -906,6 +1227,10 @@ class BookSearchEngine(
         "platform" to platform,
         "mediaType" to mediaType,
         "tags" to tags,
+        "rawTags" to tags,
+        "matchedQueryTags" to matchedQueryTags,
+        "unverifiedQueryTags" to unverifiedQueryTags,
+        "matchScore" to matchScore,
         "status" to status,
         "wordCount" to wordCountText,
         "rating" to rating,
