@@ -439,7 +439,8 @@ data class ChapterEntity(
     val audioAlignmentMode: String? = null,
     val lastAudioPositionMs: Long = 0L,
     val lastAudioParagraphIndex: Int = 0,
-    val lastAudioUpdatedAt: Long = 0L
+    val lastAudioUpdatedAt: Long = 0L,
+    val lastAudioSourceIdentity: String? = null
 )
 
 @Entity(

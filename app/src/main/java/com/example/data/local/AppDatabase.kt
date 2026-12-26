@@ -32,7 +32,7 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "ai_free_audiobook.db"
-        const val DB_VERSION = 6
+        const val DB_VERSION = 7
         private const val MAX_DB_BACKUPS = 3
 
         @Volatile
@@ -109,6 +109,12 @@ abstract class AppDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 addColumnIfMissing(db, "chapters", "audioTtsModel", "TEXT")
                 addColumnIfMissing(db, "chapters", "audioTtsModelLabel", "TEXT")
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "chapters", "lastAudioSourceIdentity", "TEXT")
             }
         }
 
@@ -201,7 +207,7 @@ abstract class AppDatabase : RoomDatabase() {
                         AppDatabase::class.java,
                         DB_NAME
                     )
-                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                         .build()
                         .also { INSTANCE = it }
                 }

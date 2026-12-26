@@ -139,7 +139,8 @@ class AppDatabaseStabilityTest {
                     AppDatabase.MIGRATION_2_3,
                     AppDatabase.MIGRATION_3_4,
                     AppDatabase.MIGRATION_4_5,
-                    AppDatabase.MIGRATION_5_6
+                    AppDatabase.MIGRATION_5_6,
+                    AppDatabase.MIGRATION_6_7
                 )
                 .build()
 
@@ -248,6 +249,71 @@ class AppDatabaseStabilityTest {
                     assertTrue(c.moveToFirst())
                     assertEquals(1, c.getInt(0))
                 }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun migrationFromV6ToV7_preservesLegacyProgressWithNullSourceIdentity() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "db_v6_v7_${System.nanoTime()}").apply { mkdirs() }
+        val dbFile = File(tempDir, "v6.db")
+        try {
+            createV2Database(dbFile, enableWal = false)
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { sqlite ->
+                val wrapper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory()
+                sqlite.execSQL("ALTER TABLE books ADD COLUMN audioChaptersCount INTEGER NOT NULL DEFAULT 0")
+                sqlite.execSQL("ALTER TABLE books ADD COLUMN currentPageIndex INTEGER NOT NULL DEFAULT 0")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN hasCloudAudio INTEGER NOT NULL DEFAULT 0")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN audioDurationMs INTEGER NOT NULL DEFAULT 0")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN audioVoiceLabel TEXT")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN audioLocalPath TEXT")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN audioAlignmentJson TEXT")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN audioAlignmentMode TEXT")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN lastAudioPositionMs INTEGER NOT NULL DEFAULT 0")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN lastAudioParagraphIndex INTEGER NOT NULL DEFAULT 0")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN lastAudioUpdatedAt INTEGER NOT NULL DEFAULT 0")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN audioTtsModel TEXT")
+                sqlite.execSQL("ALTER TABLE chapters ADD COLUMN audioTtsModelLabel TEXT")
+                sqlite.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS reading_activity_sessions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        bookId TEXT NOT NULL,
+                        sessionType TEXT NOT NULL,
+                        chapterIndex INTEGER NOT NULL,
+                        chapterTitle TEXT NOT NULL,
+                        startPage INTEGER NOT NULL,
+                        endPage INTEGER NOT NULL,
+                        paragraphIndex INTEGER NOT NULL,
+                        startedAt INTEGER NOT NULL,
+                        endedAt INTEGER NOT NULL,
+                        durationSeconds INTEGER NOT NULL,
+                        exitedBook INTEGER NOT NULL,
+                        FOREIGN KEY(bookId) REFERENCES books(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                sqlite.execSQL("CREATE INDEX IF NOT EXISTS index_reading_activity_sessions_bookId ON reading_activity_sessions(bookId)")
+                sqlite.execSQL("CREATE INDEX IF NOT EXISTS index_reading_activity_sessions_bookId_startedAt ON reading_activity_sessions(bookId, startedAt)")
+                sqlite.execSQL("UPDATE chapters SET lastAudioPositionMs = 25000, lastAudioParagraphIndex = 3 WHERE bookId = 'b_v2' AND chapterIndex = 0")
+                sqlite.version = 6
+                checkNotNull(wrapper)
+            }
+
+            val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .addMigrations(AppDatabase.MIGRATION_6_7)
+                .build()
+            try {
+                val ch = migratedDb.chapterDao().getChapter("b_v2", 0)!!
+                assertEquals(25_000L, ch.lastAudioPositionMs)
+                assertEquals(3, ch.lastAudioParagraphIndex)
+                assertNull("Legacy v6 record must have null sourceIdentity until saved under v7", ch.lastAudioSourceIdentity)
+            } finally {
+                migratedDb.close()
             }
         } finally {
             tempDir.deleteRecursively()

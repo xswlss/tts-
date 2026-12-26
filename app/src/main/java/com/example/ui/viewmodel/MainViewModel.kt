@@ -1263,13 +1263,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var auditionJob: Job? = null
+
     fun auditionPronunciationText(text: String) {
-        viewModelScope.launch {
-            val prefsSnapshot = repository.preferences.preferencesFlow.first()
-            playbackController.engineManager.auditionText(text, prefsSnapshot)
+        auditionJob?.cancel()
+        auditionJob = viewModelScope.launch {
+            playbackController.auditionSampleText(text)
                 .onSuccess { msg -> _snackbarMessage.value = msg }
-                .onFailure { err -> _snackbarMessage.value = err.message ?: "试听失败" }
+                .onFailure { err ->
+                    if (err !is kotlinx.coroutines.CancellationException) {
+                        _snackbarMessage.value = err.message ?: "试听失败"
+                    }
+                }
         }
+    }
+
+    fun stopAudition() {
+        auditionJob?.cancel()
+        auditionJob = null
+        playbackController.stopAudition()
     }
 
     suspend fun loadPreviewChapterForCleanup(

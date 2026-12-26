@@ -91,7 +91,7 @@ interface ChapterDao {
         SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached,
                hasCloudAudio, audioDurationMs, audioVoiceLabel, audioTtsModel, audioTtsModelLabel, audioLocalPath,
                NULL as audioAlignmentJson, audioAlignmentMode,
-               lastAudioPositionMs, lastAudioParagraphIndex, lastAudioUpdatedAt
+               lastAudioPositionMs, lastAudioParagraphIndex, lastAudioUpdatedAt, lastAudioSourceIdentity
         FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
         """
     )
@@ -102,7 +102,7 @@ interface ChapterDao {
         SELECT id, bookId, chapterIndex, title, remoteUrl, NULL as content, wordCount, isCached,
                hasCloudAudio, audioDurationMs, audioVoiceLabel, audioTtsModel, audioTtsModelLabel, audioLocalPath,
                NULL as audioAlignmentJson, audioAlignmentMode,
-               lastAudioPositionMs, lastAudioParagraphIndex, lastAudioUpdatedAt
+               lastAudioPositionMs, lastAudioParagraphIndex, lastAudioUpdatedAt, lastAudioSourceIdentity
         FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
         """
     )
@@ -163,7 +163,8 @@ interface ChapterDao {
         UPDATE chapters
         SET lastAudioPositionMs = :positionMs,
             lastAudioParagraphIndex = :paragraphIndex,
-            lastAudioUpdatedAt = :updatedAt
+            lastAudioUpdatedAt = :updatedAt,
+            lastAudioSourceIdentity = :sourceIdentity
         WHERE bookId = :bookId AND chapterIndex = :chapterIndex
         """
     )
@@ -172,7 +173,8 @@ interface ChapterDao {
         chapterIndex: Int,
         positionMs: Long,
         paragraphIndex: Int,
-        updatedAt: Long = System.currentTimeMillis()
+        updatedAt: Long = System.currentTimeMillis(),
+        sourceIdentity: String? = null
     )
 
     @Query("UPDATE chapters SET audioLocalPath = NULL WHERE bookId = :bookId AND chapterIndex IN (:chapterIndices)")

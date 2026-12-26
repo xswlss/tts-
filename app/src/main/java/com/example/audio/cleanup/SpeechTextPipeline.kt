@@ -140,28 +140,21 @@ class SpeechTextPipeline(
         }
 
         val rawHash = ChapterContentFingerprint.computeFromParagraphs(rawParagraphs)
-        val cleanupSig = config.configSignature(bookId)
-        val pronSig = pronunciationConfig.configSignature(bookId)
         val anyStageChangedOutput = ctx.titleModified ||
             ctx.spokenTitle != rawTitle ||
             entries.any { it.modified || it.filteredOut || it.spokenText != it.rawText }
-        // Only emit a non-empty cache signature when cleanup is active OR a downstream stage
-        // actually altered spoken text. Books/chapters unaffected by any rule reuse legacy caches!
-        val effectiveSig = when {
-            cleanupSig.isNotBlank() && pronSig.isNotBlank() && anyStageChangedOutput -> "$cleanupSig+$pronSig"
-            cleanupSig.isNotBlank() -> cleanupSig
-            pronSig.isNotBlank() && anyStageChangedOutput -> pronSig
-            else -> ""
-        }
-        val spokenHash = if (!anyStageChangedOutput && effectiveSig.isBlank()) {
+        // Audio identity is derived purely from THIS chapter's actual spoken output,
+        // NEVER from unused/unmatched global or book rules.
+        val spokenHash = if (!anyStageChangedOutput) {
             rawHash
         } else {
             ChapterContentFingerprint.computeSpoken(
                 spokenTitle = ctx.spokenTitle,
                 spokenParagraphs = aligned,
-                configSignature = effectiveSig
+                configSignature = ""
             )
         }
+        val effectiveSig = if (!anyStageChangedOutput) "" else spokenHash.orEmpty().take(16)
 
         return PreparedSpeechChapter(
             rawTitle = rawTitle,

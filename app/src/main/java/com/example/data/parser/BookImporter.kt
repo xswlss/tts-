@@ -755,7 +755,8 @@ class BookImporter(
                         audioAlignmentMode = ch.audioAlignmentMode,
                         lastAudioPositionMs = ch.lastAudioPositionMs,
                         lastAudioParagraphIndex = ch.lastAudioParagraphIndex,
-                        lastAudioUpdatedAt = ch.lastAudioUpdatedAt
+                        lastAudioUpdatedAt = ch.lastAudioUpdatedAt,
+                        lastAudioSourceIdentity = ch.lastAudioSourceIdentity
                     )
                     hashBuckets.getOrPut(hash) { ArrayDeque() }.addLast(snapshot)
                 }
@@ -944,7 +945,8 @@ class BookImporter(
             val audioAlignmentMode: String? = null,
             val lastAudioPositionMs: Long = 0L,
             val lastAudioParagraphIndex: Int = 0,
-            val lastAudioUpdatedAt: Long = 0L
+            val lastAudioUpdatedAt: Long = 0L,
+            val lastAudioSourceIdentity: String? = null
         )
 
         private fun applyAudioSnapshot(
@@ -961,7 +963,8 @@ class BookImporter(
             audioAlignmentMode = snapshot.audioAlignmentMode,
             lastAudioPositionMs = snapshot.lastAudioPositionMs,
             lastAudioParagraphIndex = snapshot.lastAudioParagraphIndex,
-            lastAudioUpdatedAt = snapshot.lastAudioUpdatedAt
+            lastAudioUpdatedAt = snapshot.lastAudioUpdatedAt,
+            lastAudioSourceIdentity = snapshot.lastAudioSourceIdentity
         )
 
         /**

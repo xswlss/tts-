@@ -277,7 +277,8 @@ class BookRepository(
                         audioAlignmentMode = if (sameContent) old!!.audioAlignmentMode else null,
                         lastAudioPositionMs = if (sameContent) old!!.lastAudioPositionMs else 0L,
                         lastAudioParagraphIndex = if (sameContent) old!!.lastAudioParagraphIndex else 0,
-                        lastAudioUpdatedAt = if (sameContent) old!!.lastAudioUpdatedAt else 0L
+                        lastAudioUpdatedAt = if (sameContent) old!!.lastAudioUpdatedAt else 0L,
+                        lastAudioSourceIdentity = if (sameContent) old!!.lastAudioSourceIdentity else null
                     )
                 }
                 database.chapterDao().insertChapters(entities)
@@ -329,14 +330,16 @@ class BookRepository(
         bookId: String,
         chapterIndex: Int,
         positionMs: Long,
-        paragraphIndex: Int
+        paragraphIndex: Int,
+        sourceIdentity: String? = null
     ) = withContext(Dispatchers.IO) {
         database.chapterDao().updateChapterAudioProgress(
             bookId = bookId,
             chapterIndex = chapterIndex,
             positionMs = positionMs.coerceAtLeast(0L),
             paragraphIndex = paragraphIndex.coerceAtLeast(0),
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            sourceIdentity = sourceIdentity
         )
     }
 
@@ -483,7 +486,8 @@ class BookRepository(
                                     audioAlignmentMode = if (sameContent) old!!.audioAlignmentMode else null,
                                     lastAudioPositionMs = if (sameContent) old!!.lastAudioPositionMs else 0L,
                                     lastAudioParagraphIndex = if (sameContent) old!!.lastAudioParagraphIndex else 0,
-                                    lastAudioUpdatedAt = if (sameContent) old!!.lastAudioUpdatedAt else 0L
+                                    lastAudioUpdatedAt = if (sameContent) old!!.lastAudioUpdatedAt else 0L,
+                                    lastAudioSourceIdentity = if (sameContent) old!!.lastAudioSourceIdentity else null
                                 )
                             }
                             database.chapterDao().insertChapters(entities)

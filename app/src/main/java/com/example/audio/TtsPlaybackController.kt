@@ -109,6 +109,71 @@ class TtsPlaybackController(
     private fun currentPlaybackSourceKey(isCraft: Boolean, spokenHash: String?): String =
         if (isCraft) "CRAFT" else "REALTIME:${spokenHash.orEmpty()}"
 
+    /**
+     * Unified timeline identity for exact millisecond resume validation across memory & SQLite.
+     * Any change to audio source (craft vs realtime), spoken output, voice, or prosody tuning
+     * produces a different identity so resume falls back cleanly to original `paragraphIndex`.
+     */
+    internal fun computeTimelineIdentity(
+        isCraft: Boolean,
+        rawHash: String?,
+        spokenHash: String?,
+        prefs: AppPreferences,
+        resolvedAudio: ResolvedChapterAudio? = null,
+        outputSignature: String = ""
+    ): String {
+        if (isCraft && resolvedAudio != null) {
+            return "CRAFT|${rawHash.orEmpty()}|${resolvedAudio.audioFile.name}|${resolvedAudio.voiceLabel}|${resolvedAudio.ttsModel}"
+        }
+        return if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
+            val prosody = com.example.data.local.ResolvedEdgeProsody.resolve(
+                styleName = prefs.edgeTtsStyle,
+                styleIntensity = prefs.edgeTtsStyleIntensity,
+                ratePercent = prefs.edgeTtsRatePercent,
+                pitchHz = prefs.edgeTtsPitchHz,
+                volumePercent = prefs.edgeTtsVolumePercent
+            )
+            "EDGE|${spokenHash.orEmpty()}|${prefs.neuralVoiceId}|${prosody.azureStyle}|${prosody.styleIntensity}|${prosody.rateAttr}|${prosody.pitchAttr}|${prosody.volumeAttr}|$outputSignature"
+        } else {
+            "PARA|${prefs.ttsEngineType.name}|${spokenHash.orEmpty()}|$outputSignature"
+        }
+    }
+
+    @Volatile
+    private var activeTimelineIdentity: String? = null
+    @Volatile
+    private var activeOutputSignature: String = ""
+
+    internal var auditionExecutorForTest: (suspend (String, AppPreferences) -> Result<String>)? = null
+
+    suspend fun auditionSampleText(text: String): Result<String> {
+        val sample = text.trim()
+        if (sample.isEmpty()) {
+            return Result.failure(IllegalArgumentException("试听文本为空"))
+        }
+        val s = _state.value
+        if (s.isActive) {
+            if (s.isPlaying) {
+                pause()
+            } else {
+                persistCurrentChapterAudioProgress()
+            }
+        }
+        val prefs = repository.preferences.preferencesFlow.first()
+        val testExec = auditionExecutorForTest
+        return if (testExec != null) {
+            testExec(sample, prefs)
+        } else {
+            engineManager.auditionText(sample, prefs)
+        }
+    }
+
+    fun stopAudition() {
+        engineManager.stopAudition()
+    }
+
+    internal fun getActiveTimelineIdentityForTest(): String? = activeTimelineIdentity
+
     internal fun setStateForTest(transform: (AudioPlaybackState) -> AudioPlaybackState) {
         _state.update(transform)
     }
@@ -184,6 +249,7 @@ class TtsPlaybackController(
         activePreparedChapter = prepared
         activeChapterContentHash = prepared.rawContentFingerprint
         activeSpokenContentHash = prepared.spokenContentFingerprint
+        activeOutputSignature = prepared.configSignature
         activeCleanupSignature = combinedConfigSignature(bookId, config, pronunciationConfig)
         lastCleanupConfig = config
         lastPronunciationConfig = pronunciationConfig
@@ -280,9 +346,13 @@ class TtsPlaybackController(
                         pronunciationConfig = pronConfig
                     )
                 }
-                if (myVersion != playbackLoadVersion.get()) return@launch
+                if (myVersion != playbackLoadVersion.get() ||
+                    _state.value.bookId != snapshotBookId ||
+                    _state.value.chapterIndex != snapshotChapterIndex
+                ) return@launch
                 activePreparedChapter = prepared
                 activeSpokenContentHash = prepared.spokenContentFingerprint
+                activeOutputSignature = prepared.configSignature
                 activeCleanupSignature = newSig
                 lastCleanupConfig = config
                 lastPronunciationConfig = pronConfig
@@ -301,9 +371,7 @@ class TtsPlaybackController(
             return
         }
 
-        // Real-time TTS: tear down stale session/timeline/prefetch immediately (EVEN WHEN PAUSED!)
-        engineManager.stopCurrent()
-        currentTimeline = null
+        // Non-disruptive hot reload: compute in background FIRST without stopping playback!
         activeRuleReloadJob = scope.launch {
             val prepared = withContext(Dispatchers.Default) {
                 speechTextPipeline.prepareChapter(
@@ -314,27 +382,71 @@ class TtsPlaybackController(
                     pronunciationConfig = pronConfig
                 )
             }
-            if (myVersion != playbackLoadVersion.get()) return@launch
+            if (myVersion != playbackLoadVersion.get() ||
+                !_state.value.isActive ||
+                _state.value.bookId != snapshotBookId ||
+                _state.value.chapterIndex != snapshotChapterIndex
+            ) return@launch
+
+            val audioOutputChanged = (prepared.spokenContentFingerprint != activeSpokenContentHash) ||
+                (prepared.configSignature != activeOutputSignature)
+
             activePreparedChapter = prepared
-            activeSpokenContentHash = prepared.spokenContentFingerprint
             activeCleanupSignature = newSig
             lastCleanupConfig = config
             lastPronunciationConfig = pronConfig
+
+            if (!audioOutputChanged) {
+                // Unused/unmatched rule change: keep playback session, prefetch, timeline & ms position 100% intact!
+                _state.update {
+                    it.copy(
+                        filteredParagraphIndices = prepared.filteredRawIndices,
+                        cleanupActive = config.enabled,
+                        cleanupFilteredCount = prepared.filteredParagraphCount,
+                        pronunciationActive = pronConfig.enabled,
+                        pronunciationHitCount = countPronunciationHits(prepared),
+                        cloudAudioCleanupNotice = null
+                    )
+                }
+                return@launch
+            }
+
+            // Actual spoken audio changed -> tear down stale session & timeline now (including when paused!)
+            engineManager.stopCurrent()
+            currentTimeline = null
+            activeSpokenContentHash = prepared.spokenContentFingerprint
+            activeOutputSignature = prepared.configSignature
 
             val targetPara = if (prepared.isEntireChapterFiltered) {
                 snapshotCurrentPara.coerceIn(0, (snapshotParagraphs.size - 1).coerceAtLeast(0))
             } else {
                 prepared.nearestSpeakableRawIndex(snapshotCurrentPara).coerceAtLeast(0)
             }
+            val prefs = repository.preferences.preferencesFlow.first()
+            if (myVersion != playbackLoadVersion.get() ||
+                !_state.value.isActive ||
+                _state.value.bookId != snapshotBookId ||
+                _state.value.chapterIndex != snapshotChapterIndex
+            ) return@launch
+
+            val newIdentity = computeTimelineIdentity(
+                isCraft = false,
+                rawHash = activeChapterContentHash,
+                spokenHash = prepared.spokenContentFingerprint,
+                prefs = prefs,
+                outputSignature = prepared.configSignature
+            )
+            activeTimelineIdentity = newIdentity
             val key = chapterProgressKey(snapshotBookId, snapshotChapterIndex)
             chapterProgressCache[key] = CachedChapterProgress(
                 positionMs = 0L,
                 paragraphIndex = targetPara,
                 contentHash = activeChapterContentHash,
                 spokenContentHash = prepared.spokenContentFingerprint,
-                playbackSource = currentPlaybackSourceKey(isCraft = false, spokenHash = prepared.spokenContentFingerprint)
+                playbackSource = newIdentity
             )
 
+            val shouldReplayNow = replayNow && snapshotIsPlaying && _state.value.isPlaying
             _state.update {
                 it.copy(
                     currentParagraphIndex = targetPara,
@@ -352,14 +464,11 @@ class TtsPlaybackController(
                 )
             }
 
-            // If paused, remain paused with stale session already torn down so resume() rebuilds cleanly
-            if (!replayNow || !snapshotIsPlaying) return@launch
+            if (!shouldReplayNow) return@launch
             if (prepared.isEntireChapterFiltered) {
                 handleEntireChapterFiltered(snapshotTotalChapters, snapshotSleepMode)
                 return@launch
             }
-            val prefs = repository.preferences.preferencesFlow.first()
-            if (myVersion != playbackLoadVersion.get()) return@launch
             if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
                 if (prefs.autoFallbackToSystemTts && onlineCircuitBreaker.shouldBypassOnline()) {
                     playCurrentParagraph(forceSystemFallback = true)
@@ -491,7 +600,7 @@ class TtsPlaybackController(
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank()) return
         val key = chapterProgressKey(s.bookId, s.chapterIndex)
-        val sourceKey = currentPlaybackSourceKey(s.isCraftChapterAudio, activeSpokenContentHash)
+        val sourceKey = activeTimelineIdentity ?: currentPlaybackSourceKey(s.isCraftChapterAudio, activeSpokenContentHash)
         val dur = s.audioDurationMs.coerceAtLeast(currentTimeline?.totalDurationMs ?: 0L)
         val rawPosMs = when {
             resetToZero -> 0L
@@ -518,7 +627,8 @@ class TtsPlaybackController(
                 bookId = s.bookId,
                 chapterIndex = s.chapterIndex,
                 positionMs = rawPosMs,
-                paragraphIndex = paraIdx
+                paragraphIndex = paraIdx,
+                sourceIdentity = sourceKey
             )
         }
     }
@@ -660,16 +770,24 @@ class TtsPlaybackController(
             }
             if (myVersion != playbackLoadVersion.get()) return@onSuccess
 
-            // Strictly reuse millisecond position ONLY when playback source & actual spoken text match!
-            val expectedSource = currentPlaybackSourceKey(
+            // Strictly reuse millisecond position ONLY when exact timeline identity matches
+            // (in memory OR persisted in SQLite). Legacy null identity or cross-source/voice/tuning
+            // mismatch recovers cleanly at original paragraphIndex with positionMs = 0.
+            val expectedIdentity = computeTimelineIdentity(
                 isCraft = resolvedAudio != null,
-                spokenHash = prepared.spokenContentFingerprint
+                rawHash = contentHash,
+                spokenHash = prepared.spokenContentFingerprint,
+                prefs = prefs,
+                resolvedAudio = resolvedAudio,
+                outputSignature = prepared.configSignature
             )
+            activeOutputSignature = prepared.configSignature
+            activeTimelineIdentity = expectedIdentity
             val compatiblePosMs = when {
-                cached != null && cached.playbackSource == expectedSource &&
-                    (resolvedAudio != null || cached.spokenContentHash == prepared.spokenContentFingerprint) ->
+                cached != null && cached.playbackSource == expectedIdentity ->
                     cached.positionMs.coerceAtLeast(0L)
-                cached == null && (resolvedAudio != null || prepared.spokenContentFingerprint == prepared.rawContentFingerprint) ->
+                cached == null && !chapter.lastAudioSourceIdentity.isNullOrBlank() &&
+                    chapter.lastAudioSourceIdentity == expectedIdentity ->
                     chapter.lastAudioPositionMs.coerceAtLeast(0L)
                 else -> 0L
             }
@@ -1013,7 +1131,7 @@ class TtsPlaybackController(
 
         val now = System.currentTimeMillis()
         val posSec = posMs / 1000L
-        val sourceKey = currentPlaybackSourceKey(isCraft = s.isCraftChapterAudio, spokenHash = activeSpokenContentHash)
+        val sourceKey = activeTimelineIdentity ?: currentPlaybackSourceKey(isCraft = s.isCraftChapterAudio, spokenHash = activeSpokenContentHash)
         if (posSec != lastSavedChapterSecond) {
             lastSavedChapterSecond = posSec
             chapterProgressCache[chapterProgressKey(s.bookId, s.chapterIndex)] =
@@ -1023,7 +1141,8 @@ class TtsPlaybackController(
                     bookId = s.bookId,
                     chapterIndex = s.chapterIndex,
                     positionMs = posMs,
-                    paragraphIndex = newPara
+                    paragraphIndex = newPara,
+                    sourceIdentity = sourceKey
                 )
             }
         }
@@ -1068,37 +1187,59 @@ class TtsPlaybackController(
             engineManager.resumeChapterAudio(s.speechRate)
             _state.update { it.copy(isPlaying = true, errorMessage = null) }
         } else if (s.engineType == TtsEngineType.EDGE_TTS_PROXY && s.paragraphs.isNotEmpty()) {
-            scope.launch {
+            val myVersion = playbackLoadVersion.incrementAndGet()
+            activeRuleReloadJob?.cancel()
+            val snapshotBookId = s.bookId
+            val snapshotChapterIndex = s.chapterIndex
+            val snapshotPara = s.currentParagraphIndex
+            val snapshotPosMs = s.audioPositionMs.coerceAtLeast(0L)
+            activeRuleReloadJob = scope.launch {
                 val prefs = repository.preferences.preferencesFlow.first()
-                val prepared = activePreparedChapter ?: speechTextPipeline.prepareChapter(
-                    rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
-                    rawParagraphs = s.paragraphs,
-                    config = prefs.textCleanupConfig,
-                    bookId = s.bookId,
-                    pronunciationConfig = prefs.pronunciationConfig
-                ).also {
-                    activePreparedChapter = it
-                    activeSpokenContentHash = it.spokenContentFingerprint
-                    activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+                val prepared = activePreparedChapter ?: withContext(Dispatchers.Default) {
+                    speechTextPipeline.prepareChapter(
+                        rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
+                        rawParagraphs = s.paragraphs,
+                        config = prefs.textCleanupConfig,
+                        bookId = snapshotBookId,
+                        pronunciationConfig = prefs.pronunciationConfig
+                    )
                 }
+                if (myVersion != playbackLoadVersion.get() ||
+                    !_state.value.isActive ||
+                    _state.value.bookId != snapshotBookId ||
+                    _state.value.chapterIndex != snapshotChapterIndex
+                ) return@launch
+                activePreparedChapter = prepared
+                activeSpokenContentHash = prepared.spokenContentFingerprint
+                activeOutputSignature = prepared.configSignature
+                activeCleanupSignature = combinedConfigSignature(snapshotBookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+                val expectedIdentity = computeTimelineIdentity(
+                    isCraft = false,
+                    rawHash = activeChapterContentHash,
+                    spokenHash = prepared.spokenContentFingerprint,
+                    prefs = prefs,
+                    outputSignature = prepared.configSignature
+                )
+                val safeSavedMs = if (activeTimelineIdentity == expectedIdentity) snapshotPosMs else 0L
+                activeTimelineIdentity = expectedIdentity
                 if (prepared.isEntireChapterFiltered) {
                     handleEntireChapterFiltered(s.totalChapters, s.sleepTimerMode)
                     return@launch
                 }
-                val startPara = prepared.nearestSpeakableRawIndex(s.currentParagraphIndex).coerceAtLeast(0)
+                val startPara = prepared.nearestSpeakableRawIndex(snapshotPara).coerceAtLeast(0)
                 if (prefs.autoFallbackToSystemTts && onlineCircuitBreaker.shouldBypassOnline()) {
                     _state.update { it.copy(currentParagraphIndex = startPara) }
                     playCurrentParagraph(forceSystemFallback = true)
                 } else {
                     startEdgeChapterStreamingPlayback(
-                        bookId = s.bookId,
-                        chapterIndex = s.chapterIndex,
+                        bookId = snapshotBookId,
+                        chapterIndex = snapshotChapterIndex,
                         chapterTitle = prepared.spokenTitle,
                         rawParagraphs = s.paragraphs,
                         prepared = prepared,
                         startParagraph = startPara,
-                        savedPositionMs = s.audioPositionMs.coerceAtLeast(0L),
-                        explicitStartParagraph = if (s.audioPositionMs > 0L && startPara == s.currentParagraphIndex) null else startPara,
+                        savedPositionMs = safeSavedMs,
+                        explicitStartParagraph = if (safeSavedMs > 0L && startPara == snapshotPara) null else startPara,
                         prefs = prefs
                     )
                 }
@@ -1109,6 +1250,9 @@ class TtsPlaybackController(
     }
 
     fun pause() {
+        playbackLoadVersion.incrementAndGet()
+        activeChapterLoadJob?.cancel()
+        activeRuleReloadJob?.cancel()
         val s = _state.value
         persistCurrentChapterAudioProgress()
         if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && engineManager.isChapterAudioActive) {
@@ -1121,6 +1265,9 @@ class TtsPlaybackController(
     }
 
     fun stopAndDismiss() {
+        playbackLoadVersion.incrementAndGet()
+        activeChapterLoadJob?.cancel()
+        activeRuleReloadJob?.cancel()
         persistCurrentChapterAudioProgress()
         engineManager.stopCurrent()
         stopListeningTracker(exitedBook = true)
@@ -1402,7 +1549,14 @@ class TtsPlaybackController(
 
     fun switchEngineAndReplay(engineType: TtsEngineType, neuralVoiceId: String? = null, systemVoice: String? = null) {
         onlineCircuitBreaker.reset()
-        scope.launch {
+        val myVersion = playbackLoadVersion.incrementAndGet()
+        activeRuleReloadJob?.cancel()
+        val prevState = _state.value
+        val snapshotBookId = prevState.bookId
+        val snapshotChapterIndex = prevState.chapterIndex
+        val prevIdentity = activeTimelineIdentity
+        val prevPosMs = prevState.audioPositionMs.coerceAtLeast(0L)
+        activeRuleReloadJob = scope.launch {
             persistCurrentChapterAudioProgress()
             repository.preferences.updateTtsSettings(
                 engineType = engineType,
@@ -1411,8 +1565,12 @@ class TtsPlaybackController(
             )
             val s = _state.value
             val prefs = repository.preferences.preferencesFlow.first()
+            if (myVersion != playbackLoadVersion.get() ||
+                !s.isActive ||
+                s.bookId != snapshotBookId ||
+                s.chapterIndex != snapshotChapterIndex
+            ) return@launch
             val wasPlaying = s.isPlaying
-            val resumeMs = s.audioPositionMs.coerceAtLeast(0L)
 
             if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO) {
                 engineManager.stopCurrent()
@@ -1421,17 +1579,33 @@ class TtsPlaybackController(
             }
 
             if (wasPlaying && s.isActive && s.paragraphs.isNotEmpty()) {
-                val prepared = activePreparedChapter ?: speechTextPipeline.prepareChapter(
-                    rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
-                    rawParagraphs = s.paragraphs,
-                    config = prefs.textCleanupConfig,
-                    bookId = s.bookId,
-                    pronunciationConfig = prefs.pronunciationConfig
-                ).also {
-                    activePreparedChapter = it
-                    activeSpokenContentHash = it.spokenContentFingerprint
-                    activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+                val prepared = activePreparedChapter ?: withContext(Dispatchers.Default) {
+                    speechTextPipeline.prepareChapter(
+                        rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
+                        rawParagraphs = s.paragraphs,
+                        config = prefs.textCleanupConfig,
+                        bookId = s.bookId,
+                        pronunciationConfig = prefs.pronunciationConfig
+                    )
                 }
+                if (myVersion != playbackLoadVersion.get() ||
+                    !_state.value.isActive ||
+                    _state.value.bookId != snapshotBookId ||
+                    _state.value.chapterIndex != snapshotChapterIndex
+                ) return@launch
+                activePreparedChapter = prepared
+                activeSpokenContentHash = prepared.spokenContentFingerprint
+                activeOutputSignature = prepared.configSignature
+                activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+                val expectedIdentity = computeTimelineIdentity(
+                    isCraft = false,
+                    rawHash = activeChapterContentHash,
+                    spokenHash = prepared.spokenContentFingerprint,
+                    prefs = prefs,
+                    outputSignature = prepared.configSignature
+                )
+                val safeResumeMs = if (prevIdentity == expectedIdentity) prevPosMs else 0L
+                activeTimelineIdentity = expectedIdentity
                 if (prepared.isEntireChapterFiltered) {
                     handleEntireChapterFiltered(s.totalChapters, s.sleepTimerMode)
                     return@launch
@@ -1445,8 +1619,8 @@ class TtsPlaybackController(
                         rawParagraphs = s.paragraphs,
                         prepared = prepared,
                         startParagraph = startPara,
-                        savedPositionMs = resumeMs,
-                        explicitStartParagraph = if (resumeMs > 0L && startPara == s.currentParagraphIndex) null else startPara,
+                        savedPositionMs = safeResumeMs,
+                        explicitStartParagraph = if (safeResumeMs > 0L && startPara == s.currentParagraphIndex) null else startPara,
                         prefs = prefs
                     )
                 } else {
@@ -1456,18 +1630,21 @@ class TtsPlaybackController(
                             isCraftChapterAudio = false,
                             isExactTimelineAligned = false,
                             activeSourceBadge = "",
+                            audioPositionMs = 0L,
                             currentParagraphIndex = startPara
                         )
                     }
                     playCurrentParagraph()
                 }
             } else {
+                activeTimelineIdentity = null
                 _state.update {
                     it.copy(
                         playbackMode = AudioPlaybackMode.TTS_STREAM,
                         isCraftChapterAudio = false,
                         isExactTimelineAligned = false,
-                        activeSourceBadge = ""
+                        activeSourceBadge = "",
+                        audioPositionMs = 0L
                     )
                 }
             }
@@ -1551,10 +1728,15 @@ class TtsPlaybackController(
     fun switchToRealtimeCleanupPlayback(replayNow: Boolean = true) {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank() || s.paragraphs.isEmpty()) return
-        preferRealtimeOverrideBookChapter = s.bookId to s.chapterIndex
+        val myVersion = playbackLoadVersion.incrementAndGet()
+        activeRuleReloadJob?.cancel()
+        val snapshotBookId = s.bookId
+        val snapshotChapterIndex = s.chapterIndex
+        preferRealtimeOverrideBookChapter = snapshotBookId to snapshotChapterIndex
         engineManager.stopCurrent()
         currentTimeline = null
         activeResolvedAudio = null
+        activeTimelineIdentity = null
         _state.update {
             it.copy(
                 playbackMode = AudioPlaybackMode.TTS_STREAM,
@@ -1562,23 +1744,38 @@ class TtsPlaybackController(
                 isExactTimelineAligned = false,
                 audioPositionMs = 0L,
                 cloudAudioCleanupNotice = null,
-                activeSourceBadge = "已切实时净化朗读",
+                activeSourceBadge = "已切实时朗读",
                 errorMessage = null
             )
         }
         if (!replayNow) return
-        scope.launch {
+        activeRuleReloadJob = scope.launch {
             val prefs = repository.preferences.preferencesFlow.first()
-            val prepared = speechTextPipeline.prepareChapter(
-                rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
-                rawParagraphs = s.paragraphs,
-                config = prefs.textCleanupConfig,
-                bookId = s.bookId,
-                pronunciationConfig = prefs.pronunciationConfig
-            )
+            val prepared = withContext(Dispatchers.Default) {
+                speechTextPipeline.prepareChapter(
+                    rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
+                    rawParagraphs = s.paragraphs,
+                    config = prefs.textCleanupConfig,
+                    bookId = snapshotBookId,
+                    pronunciationConfig = prefs.pronunciationConfig
+                )
+            }
+            if (myVersion != playbackLoadVersion.get() ||
+                !_state.value.isActive ||
+                _state.value.bookId != snapshotBookId ||
+                _state.value.chapterIndex != snapshotChapterIndex
+            ) return@launch
             activePreparedChapter = prepared
             activeSpokenContentHash = prepared.spokenContentFingerprint
-            activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+            activeOutputSignature = prepared.configSignature
+            activeCleanupSignature = combinedConfigSignature(snapshotBookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+            activeTimelineIdentity = computeTimelineIdentity(
+                isCraft = false,
+                rawHash = activeChapterContentHash,
+                spokenHash = prepared.spokenContentFingerprint,
+                prefs = prefs,
+                outputSignature = prepared.configSignature
+            )
             if (prepared.isEntireChapterFiltered) {
                 handleEntireChapterFiltered(s.totalChapters, s.sleepTimerMode)
                 return@launch
@@ -1589,7 +1786,9 @@ class TtsPlaybackController(
                     currentParagraphIndex = startPara,
                     filteredParagraphIndices = prepared.filteredRawIndices,
                     cleanupActive = prefs.textCleanupConfig.enabled,
-                    cleanupFilteredCount = prepared.filteredParagraphCount
+                    cleanupFilteredCount = prepared.filteredParagraphCount,
+                    pronunciationActive = prefs.pronunciationConfig.enabled,
+                    pronunciationHitCount = countPronunciationHits(prepared)
                 )
             }
             if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
@@ -1597,8 +1796,8 @@ class TtsPlaybackController(
                     playCurrentParagraph(forceSystemFallback = true)
                 } else {
                     startEdgeChapterStreamingPlayback(
-                        bookId = s.bookId,
-                        chapterIndex = s.chapterIndex,
+                        bookId = snapshotBookId,
+                        chapterIndex = snapshotChapterIndex,
                         chapterTitle = prepared.spokenTitle,
                         rawParagraphs = s.paragraphs,
                         prepared = prepared,
@@ -1620,28 +1819,48 @@ class TtsPlaybackController(
             onComplete(false)
             return
         }
+        val myVersion = playbackLoadVersion.incrementAndGet()
+        activeRuleReloadJob?.cancel()
+        val snapshotBookId = s.bookId
+        val snapshotChapterIndex = s.chapterIndex
         preferRealtimeOverrideBookChapter = null
-        scope.launch {
+        activeRuleReloadJob = scope.launch {
             repository.preferences.updateTtsSettings(preferCloudChapterAudio = true)
             val prefs = repository.preferences.preferencesFlow.first()
             val resolved = repository.resolveChapterAudio(
-                bookId = s.bookId,
-                chapterIndex = s.chapterIndex,
+                bookId = snapshotBookId,
+                chapterIndex = snapshotChapterIndex,
                 forceCheckRemote = false
             )
+            if (myVersion != playbackLoadVersion.get() ||
+                !_state.value.isActive ||
+                _state.value.bookId != snapshotBookId ||
+                _state.value.chapterIndex != snapshotChapterIndex
+            ) {
+                onComplete(false)
+                return@launch
+            }
             if (resolved != null) {
                 engineManager.stopCurrent()
-                val key = chapterProgressKey(s.bookId, s.chapterIndex)
+                val expectedCraftIdentity = computeTimelineIdentity(
+                    isCraft = true,
+                    rawHash = activeChapterContentHash,
+                    spokenHash = activeSpokenContentHash,
+                    prefs = prefs,
+                    resolvedAudio = resolved
+                )
+                activeTimelineIdentity = expectedCraftIdentity
+                val key = chapterProgressKey(snapshotBookId, snapshotChapterIndex)
                 val cachedPos = chapterProgressCache[key]
-                    ?.takeIf { it.contentHash == activeChapterContentHash }
+                    ?.takeIf { it.playbackSource == expectedCraftIdentity }
                     ?.positionMs ?: 0L
                 val notice = activePreparedChapter?.let {
                     buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, prefs.pronunciationConfig, it)
                 }
                 _state.update { it.copy(cloudAudioCleanupNotice = notice) }
                 startChapterAudioPlayback(
-                    bookId = s.bookId,
-                    chapterIndex = s.chapterIndex,
+                    bookId = snapshotBookId,
+                    chapterIndex = snapshotChapterIndex,
                     chapterTitle = s.chapterTitle,
                     totalChapters = s.totalChapters,
                     paragraphs = s.paragraphs,
@@ -1687,7 +1906,14 @@ class TtsPlaybackController(
         replayNow: Boolean = true
     ) {
         onlineCircuitBreaker.reset()
-        scope.launch {
+        val myVersion = playbackLoadVersion.incrementAndGet()
+        activeRuleReloadJob?.cancel()
+        val prevState = _state.value
+        val snapshotBookId = prevState.bookId
+        val snapshotChapterIndex = prevState.chapterIndex
+        val prevIdentity = activeTimelineIdentity
+        val prevPosMs = prevState.audioPositionMs.coerceAtLeast(0L)
+        activeRuleReloadJob = scope.launch {
             persistCurrentChapterAudioProgress()
             repository.preferences.updateTtsSettings(
                 edgeTtsStyle = style,
@@ -1698,18 +1924,40 @@ class TtsPlaybackController(
             )
             val s = _state.value
             val prefs = repository.preferences.preferencesFlow.first()
-            if (replayNow && s.isActive && s.isPlaying && !s.isCraftChapterAudio) {
+            if (myVersion != playbackLoadVersion.get() ||
+                !s.isActive ||
+                s.bookId != snapshotBookId ||
+                s.chapterIndex != snapshotChapterIndex
+            ) return@launch
+            if (replayNow && s.isPlaying && !s.isCraftChapterAudio) {
                 if (s.engineType == TtsEngineType.EDGE_TTS_PROXY && s.paragraphs.isNotEmpty()) {
-                    val prepared = activePreparedChapter ?: speechTextPipeline.prepareChapter(
-                        rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
-                        rawParagraphs = s.paragraphs,
-                        config = prefs.textCleanupConfig,
-                        bookId = s.bookId
-                    ).also {
-                        activePreparedChapter = it
-                        activeSpokenContentHash = it.spokenContentFingerprint
-                        activeCleanupSignature = it.configSignature
+                    val prepared = activePreparedChapter ?: withContext(Dispatchers.Default) {
+                        speechTextPipeline.prepareChapter(
+                            rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
+                            rawParagraphs = s.paragraphs,
+                            config = prefs.textCleanupConfig,
+                            bookId = s.bookId,
+                            pronunciationConfig = prefs.pronunciationConfig
+                        )
                     }
+                    if (myVersion != playbackLoadVersion.get() ||
+                        !_state.value.isActive ||
+                        _state.value.bookId != snapshotBookId ||
+                        _state.value.chapterIndex != snapshotChapterIndex
+                    ) return@launch
+                    activePreparedChapter = prepared
+                    activeSpokenContentHash = prepared.spokenContentFingerprint
+                    activeOutputSignature = prepared.configSignature
+                    activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+                    val expectedIdentity = computeTimelineIdentity(
+                        isCraft = false,
+                        rawHash = activeChapterContentHash,
+                        spokenHash = prepared.spokenContentFingerprint,
+                        prefs = prefs,
+                        outputSignature = prepared.configSignature
+                    )
+                    val safeSavedMs = if (prevIdentity == expectedIdentity) prevPosMs else 0L
+                    activeTimelineIdentity = expectedIdentity
                     if (prepared.isEntireChapterFiltered) {
                         handleEntireChapterFiltered(s.totalChapters, s.sleepTimerMode)
                         return@launch
@@ -1722,8 +1970,8 @@ class TtsPlaybackController(
                         rawParagraphs = s.paragraphs,
                         prepared = prepared,
                         startParagraph = startPara,
-                        savedPositionMs = s.audioPositionMs.coerceAtLeast(0L),
-                        explicitStartParagraph = if (s.audioPositionMs > 0L && startPara == s.currentParagraphIndex) null else startPara,
+                        savedPositionMs = safeSavedMs,
+                        explicitStartParagraph = if (safeSavedMs > 0L && startPara == s.currentParagraphIndex) null else startPara,
                         prefs = prefs
                     )
                 } else if (s.engineType == TtsEngineType.AZURE_SPEECH) {

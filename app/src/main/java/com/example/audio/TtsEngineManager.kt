@@ -92,6 +92,11 @@ class TtsEngineManager(private val context: Context) {
     private val prefetchJobs = ConcurrentHashMap<String, Job>()
     private val inFlightAudioJobs = ConcurrentHashMap<String, Deferred<File>>()
     private val edgeSessionIdGen = AtomicLong(0L)
+    private val playbackToken = AtomicLong(0L)
+    private val auditionVersion = AtomicLong(0L)
+    @Volatile
+    private var isAuditionActive = false
+    private var activeAuditionJob: Job? = null
 
     private data class EdgeChunkMetaJson(
         val durationMs: Long = 0L,
@@ -180,6 +185,7 @@ class TtsEngineManager(private val context: Context) {
                     .build().apply {
                         addListener(object : Player.Listener {
                             override fun onPlaybackStateChanged(playbackState: Int) {
+                                if (isAuditionActive) return
                                 val edgeSession = activeEdgeSession
                                 if (edgeSession != null) {
                                     if (playbackState == Player.STATE_READY) {
@@ -202,6 +208,7 @@ class TtsEngineManager(private val context: Context) {
                             }
 
                             override fun onPlayerError(error: PlaybackException) {
+                                if (isAuditionActive) return
                                 stopPositionTicker()
                                 val edgeSession = activeEdgeSession
                                 if (edgeSession != null) {
@@ -222,6 +229,7 @@ class TtsEngineManager(private val context: Context) {
             override fun onStart(utteranceId: String?) = Unit
 
             override fun onDone(utteranceId: String?) {
+                if (utteranceId == null || utteranceId.startsWith("audition_utt_") || isAuditionActive) return
                 if (utteranceId == activeUtteranceId) {
                     mainHandler.post { onParagraphDoneCallback?.invoke() }
                 }
@@ -229,12 +237,14 @@ class TtsEngineManager(private val context: Context) {
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
+                if (utteranceId == null || utteranceId.startsWith("audition_utt_") || isAuditionActive) return
                 if (utteranceId == activeUtteranceId) {
                     mainHandler.post { onPlaybackErrorCallback?.invoke("系统 TTS 朗读失败，请检查设备语音引擎") }
                 }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
+                if (utteranceId == null || utteranceId.startsWith("audition_utt_") || isAuditionActive) return
                 if (utteranceId == activeUtteranceId) {
                     mainHandler.post { onPlaybackErrorCallback?.invoke("系统 TTS 错误 (code=$errorCode)") }
                 }
@@ -898,56 +908,128 @@ class TtsEngineManager(private val context: Context) {
             }
         }
 
+    fun stopAudition() {
+        auditionVersion.incrementAndGet()
+        activeAuditionJob?.cancel()
+        activeAuditionJob = null
+        if (isAuditionActive) {
+            isAuditionActive = false
+            val myToken = playbackToken.incrementAndGet()
+            val stopBlock = {
+                if (myToken == playbackToken.get()) {
+                    runCatching { systemTts?.stop() }
+                    runCatching { exoPlayer?.stop() }
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                stopBlock()
+            } else {
+                mainHandler.post(stopBlock)
+            }
+        }
+    }
+
     /**
-     * Auditions a short sample sentence using the user's currently configured TTS engine
-     * (Edge TTS, System TTS, Azure Speech, or Custom HTTP) for instant pronunciation checking.
+     * Auditions a short sample sentence completely isolated from main book playback callbacks.
+     * Rapid clicks cancel previous requests; late responses never override newer state;
+     * engine failure returns Result.failure without triggering main-book fallback or chapter skip.
      */
     suspend fun auditionText(text: String, prefs: AppPreferences): Result<String> {
         val sample = text.trim()
         if (sample.isEmpty()) {
             return Result.failure(IllegalArgumentException("试听文本为空"))
         }
+        val myAudVer = auditionVersion.incrementAndGet()
+        activeAuditionJob?.cancel()
+        activeAuditionJob = null
+        stopCurrent()
+        isAuditionActive = true
+        val myToken = playbackToken.incrementAndGet()
+
         return when (prefs.ttsEngineType) {
             TtsEngineType.SYSTEM_TTS -> {
-                withContext(Dispatchers.Main) {
-                    stopCurrent()
-                    speakWithSystemTts(sample, prefs)
-                }
-                Result.success("已使用系统 TTS 试听")
-            }
-            TtsEngineType.EDGE_TTS_PROXY -> {
-                previewEdgeVoice(
-                    voiceId = prefs.neuralVoiceId,
-                    speechRate = prefs.ttsSpeechRate,
-                    prefs = prefs,
-                    sampleText = sample
-                ).map { ms -> "微软 Edge 试听（${ms}ms）" }
-            }
-            TtsEngineType.CUSTOM_HTTP -> {
-                testCustomHttpTts(prefs, sample).map { ms -> "自定义 HTTP 试听（${ms}ms）" }
-            }
-            TtsEngineType.AZURE_SPEECH -> {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val started = System.currentTimeMillis()
-                        val bytes = requestAzureSpeech(sample, prefs)
-                        require(bytes.size > 128) { "Azure 返回音频数据为空" }
-                        val latency = System.currentTimeMillis() - started
-                        val previewFile = File(audioCacheDir, "azure_pron_preview.audio")
-                        previewFile.writeBytes(bytes)
-                        withContext(Dispatchers.Main) {
-                            stopCurrent()
-                            val player = exoPlayer
-                            if (player != null) {
-                                player.stop()
-                                player.clearMediaItems()
-                                player.setMediaItem(MediaItem.fromUri(Uri.fromFile(previewFile)))
-                                player.playbackParameters = PlaybackParameters(prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
-                                player.prepare()
-                                player.play()
-                            }
+                val res = withContext(Dispatchers.Main) {
+                    if (myAudVer != auditionVersion.get() || myToken != playbackToken.get()) {
+                        return@withContext Result.failure<String>(CancellationException("试听已取消"))
+                    }
+                    val tts = systemTts
+                    if (tts == null || !systemTtsReady) {
+                        isAuditionActive = false
+                        return@withContext Result.failure<String>(IllegalStateException("系统语音引擎尚未就绪，请稍后重试"))
+                    }
+                    tts.setSpeechRate(prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+                    if (prefs.systemVoiceName.isNotBlank()) {
+                        runCatching {
+                            val voice = tts.voices?.firstOrNull { it.name == prefs.systemVoiceName }
+                            if (voice != null) tts.voice = voice
                         }
-                        "Azure 试听（${latency}ms）"
+                    }
+                    val uid = "audition_utt_${UUID.randomUUID()}"
+                    val code = tts.speak(sample, TextToSpeech.QUEUE_FLUSH, Bundle(), uid)
+                    if (code == TextToSpeech.ERROR) {
+                        isAuditionActive = false
+                        Result.failure(IllegalStateException("系统 TTS 试听失败"))
+                    } else {
+                        Result.success("已使用系统 TTS 试听")
+                    }
+                }
+                res
+            }
+            TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.CUSTOM_HTTP, TtsEngineType.AZURE_SPEECH -> {
+                val deferred = scope.async(Dispatchers.IO) {
+                    val started = System.currentTimeMillis()
+                    val (label, bytes, previewName) = when (prefs.ttsEngineType) {
+                        TtsEngineType.EDGE_TTS_PROXY -> {
+                            val b = requestEdgeTtsProxy(sample, prefs)
+                            Triple("微软 Edge 试听", b, "edge_pron_preview.audio")
+                        }
+                        TtsEngineType.CUSTOM_HTTP -> {
+                            val b = requestCustomHttpTts(sample, prefs)
+                            Triple("自定义 HTTP 试听", b, "custom_pron_preview.audio")
+                        }
+                        else -> {
+                            val b = requestAzureSpeech(sample, prefs)
+                            Triple("Azure 试听", b, "azure_pron_preview.audio")
+                        }
+                    }
+                    if (myAudVer != auditionVersion.get()) {
+                        throw CancellationException("试听已被新请求替代")
+                    }
+                    require(bytes.size > 128) { "$label 返回音频数据为空" }
+                    val latency = System.currentTimeMillis() - started
+                    val previewFile = File(audioCacheDir, previewName)
+                    previewFile.writeBytes(bytes)
+                    withContext(Dispatchers.Main) {
+                        if (myAudVer != auditionVersion.get() || myToken != playbackToken.get()) {
+                            throw CancellationException("试听已被取消")
+                        }
+                        val player = exoPlayer
+                            ?: run {
+                                isAuditionActive = false
+                                error("音频播放器未就绪")
+                            }
+                        player.stop()
+                        player.clearMediaItems()
+                        player.setMediaItem(MediaItem.fromUri(Uri.fromFile(previewFile)))
+                        player.playbackParameters = PlaybackParameters(prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+                        player.prepare()
+                        player.play()
+                    }
+                    "$label（${latency}ms）"
+                }
+                activeAuditionJob = deferred
+                try {
+                    Result.success(deferred.await())
+                } catch (ce: CancellationException) {
+                    Result.failure(ce)
+                } catch (t: Throwable) {
+                    if (myAudVer == auditionVersion.get()) {
+                        isAuditionActive = false
+                    }
+                    Result.failure(t)
+                } finally {
+                    if (activeAuditionJob === deferred) {
+                        activeAuditionJob = null
                     }
                 }
             }
@@ -1405,16 +1487,31 @@ class TtsEngineManager(private val context: Context) {
     }
 
     fun stopCurrent() {
+        val myToken = playbackToken.incrementAndGet()
+        isAuditionActive = false
+        activeAuditionJob?.cancel()
+        activeAuditionJob = null
         activeUtteranceId = null
+        onParagraphDoneCallback = null
+        onPlaybackErrorCallback = null
+        onChapterDurationReadyCallback = null
+        onChapterPositionTickCallback = null
         activeEdgeSession?.cancelAll()
         activeEdgeSession = null
         isChapterAudioActive = false
         stopPositionTicker()
         currentPlaybackJob?.cancel()
         currentPlaybackJob = null
-        mainHandler.post {
-            runCatching { systemTts?.stop() }
-            runCatching { exoPlayer?.stop() }
+        val stopBlock = {
+            if (myToken == playbackToken.get()) {
+                runCatching { systemTts?.stop() }
+                runCatching { exoPlayer?.stop() }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopBlock()
+        } else {
+            mainHandler.post(stopBlock)
         }
     }
 
