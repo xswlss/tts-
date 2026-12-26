@@ -347,15 +347,16 @@ class OfflineAudioUnitTest {
             val ch0 = db.chapterDao().getChapter("b_off", 0)!!
             val rawParas = ch0.content!!.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
             val prep = SpeechTextPipeline().prepareChapter(ch0.title, rawParas, curPrefs.textCleanupConfig, "b_off")
-            assertNotNull(mgr.resolveReadyPackage("b_off", ch0.content!!, prep.spokenContentFingerprint, curPrefs))
+            val spkHash = prep.spokenContentFingerprint.orEmpty()
+            assertNotNull(mgr.resolveReadyPackage("b_off", ch0.content!!, spkHash, curPrefs))
 
             // Voice change MUST NOT reuse old voice package
             val otherVoicePrefs = curPrefs.copy(neuralVoiceId = "zh-CN-YunxiNeural")
-            assertNull(mgr.resolveReadyPackage("b_off", ch0.content!!, prep.spokenContentFingerprint, otherVoicePrefs))
+            assertNull(mgr.resolveReadyPackage("b_off", ch0.content!!, spkHash, otherVoicePrefs))
 
             // Chapter content change / reorder MUST NOT reuse old chapter package
             val ch1 = db.chapterDao().getChapter("b_off", 1)!!
-            assertNull(mgr.resolveReadyPackage("b_off", ch1.content!!, prep.spokenContentFingerprint, curPrefs))
+            assertNull(mgr.resolveReadyPackage("b_off", ch1.content!!, spkHash, curPrefs))
         } finally {
             db.close()
             OfflineAudioStorage.rootDir(context).deleteRecursively()

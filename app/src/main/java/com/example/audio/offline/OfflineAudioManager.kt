@@ -171,7 +171,7 @@ class OfflineAudioManager(
     }
 
     suspend fun enqueueNextN(bookId: String, startChapterIndex: Int, count: Int, wifiOnly: Boolean = true, autoStart: Boolean = true): List<OfflineDownloadTaskEntity> {
-        val all = database.chapterDao().getChaptersForBookOnce(bookId)
+        val all = database.chapterDao().getAllChaptersOnce(bookId)
         val targets = all.map { it.chapterIndex }.filter { it >= startChapterIndex }.take(count.coerceAtLeast(1))
         return enqueueChapters(bookId, targets, OfflineTaskScope.NEXT_N, wifiOnly, autoStart)
     }
@@ -182,7 +182,7 @@ class OfflineAudioManager(
     }
 
     suspend fun enqueueFullBook(bookId: String, wifiOnly: Boolean = true, autoStart: Boolean = true): List<OfflineDownloadTaskEntity> {
-        val all = database.chapterDao().getChaptersForBookOnce(bookId)
+        val all = database.chapterDao().getAllChaptersOnce(bookId)
         return enqueueChapters(bookId, all.map { it.chapterIndex }, OfflineTaskScope.FULL_BOOK, wifiOnly, autoStart)
     }
 
@@ -300,7 +300,7 @@ class OfflineAudioManager(
                 segmentationConfig = prefs.smartSegmentationConfig
             )
             val rawHash = ChapterContentFingerprint.compute(body).orEmpty()
-            val spokenHash = prepared.spokenContentFingerprint
+            val spokenHash = prepared.spokenContentFingerprint.orEmpty()
             val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
             val plannerVer = plannerVersionFor(prefs, task.bookId)
 
@@ -324,7 +324,7 @@ class OfflineAudioManager(
                         steadyMaxChars = prefs.smartSegmentationConfig.steadyChunkMaxChars
                     )
                 } else {
-                    EdgeChapterPlanner.buildPlan(prepared.spokenParagraphs, prefs.edgeTtsRatePercent)
+                    EdgeChapterPlanner.buildPlan(prepared.spokenParagraphsAligned, prefs.edgeTtsRatePercent)
                 }
                 chunkVoiceMap = chunks.associate { it.chunkIndex to voiceId }
                 roleMapJson = null

@@ -886,8 +886,8 @@ class TtsPlaybackController(
             // Tier 0: Verified Persistent Offline Package (zero network calls!)
             val offlinePkg = offlineAudioManager?.resolveReadyPackage(
                 bookId = bookId,
-                rawContent = chapter.content,
-                spokenContentHash = prepared.spokenContentFingerprint,
+                rawContent = chapter.content.orEmpty(),
+                spokenContentHash = prepared.spokenContentFingerprint.orEmpty(),
                 prefs = prefs,
                 isMultiVoice = false
             )
@@ -1601,14 +1601,14 @@ class TtsPlaybackController(
         startListeningTracker()
         engineManager.playChapterAudio(
             audioFile = file,
-            startPositionMs = offsetInChunkMs,
+            startMs = offsetInChunkMs,
             speechRate = speechRate,
             onDurationReady = { },
             onPositionTick = { posMs, _ ->
                 val globalPos = EdgeChapterPlanner.chunkStartMs(durations, chunkIdx) + posMs
                 handleChapterAudioTick(globalPos, totalDurMs)
             },
-            onChapterDone = {
+            onDone = {
                 if (chunkIdx + 1 < chunks.size && _state.value.isPlaying) {
                     playOfflineChunk(offlinePkg, chunkIdx + 1, 0L, _state.value.speechRate, totalDurMs)
                 } else {
