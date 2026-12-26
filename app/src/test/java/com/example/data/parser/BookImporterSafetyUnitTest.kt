@@ -419,7 +419,7 @@ class BookImporterSafetyUnitTest {
             val txt = File(tempDir, "cancel_input.txt").apply {
                 val sb = StringBuilder()
                 for (i in 1..200) {
-                    sb.append("第").append(i).append("章 标题\n第").append(i).append("章正文内容。\n\n")
+                    sb.append("第").append(i).append("章 标题\n这是第 ").append(i).append(" 章的正文内容。\n\n")
                 }
                 writeText(sb.toString())
             }

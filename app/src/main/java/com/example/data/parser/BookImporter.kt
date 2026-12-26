@@ -199,7 +199,7 @@ class BookImporter(
         metadata: BookImportMetadata = BookImportMetadata(),
         onProgress: (ImportProgress) -> Unit = {}
     ): Result<BookEntity> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             require(file.exists() && file.length() > 0L) { "下载文件为空或不存在" }
             val isZipMagic = file.inputStream().use { ins ->
                 val sig = ByteArray(4)
@@ -208,7 +208,7 @@ class BookImporter(
                     (sig[2] == 0x03.toByte() || sig[2] == 0x05.toByte())
             }
 
-            if (isZipMagic) {
+            val book = if (isZipMagic) {
                 var isEpub = false
                 var bestInnerName: String? = null
                 var bestInnerIsEpub = false
@@ -242,49 +242,54 @@ class BookImporter(
                 }
 
                 if (isEpub) {
-                    return@runCatching importEpub(
+                    importEpub(
                         openStream = { FileInputStream(file) },
                         fileName = fileName,
                         metadata = metadata,
                         onProgress = onProgress
                     )
-                }
-
-                val targetInner = bestInnerName
-                    ?: error("下载文件是 ZIP 压缩包，但内部未找到 .txt 或 .epub 小说文件")
-                val extracted = File(
-                    context.cacheDir,
-                    "extracted_${UUID.randomUUID().toString().take(8)}.${if (bestInnerIsEpub) "epub" else "txt"}"
-                )
-                try {
-                    ZipInputStream(BufferedInputStream(FileInputStream(file))).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null) {
-                            if (entry.name == targetInner) {
-                                extracted.outputStream().use { out ->
-                                    zis.copyTo(out)
+                } else {
+                    val targetInner = bestInnerName
+                        ?: error("下载文件是 ZIP 压缩包，但内部未找到 .txt 或 .epub 小说文件")
+                    val extracted = File(
+                        context.cacheDir,
+                        "extracted_${UUID.randomUUID().toString().take(8)}.${if (bestInnerIsEpub) "epub" else "txt"}"
+                    )
+                    try {
+                        ZipInputStream(BufferedInputStream(FileInputStream(file))).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null) {
+                                if (entry.name == targetInner) {
+                                    extracted.outputStream().use { out ->
+                                        zis.copyTo(out)
+                                    }
+                                    break
                                 }
-                                break
+                                zis.closeEntry()
+                                entry = zis.nextEntry
                             }
-                            zis.closeEntry()
-                            entry = zis.nextEntry
                         }
+                        val display = targetInner.substringAfterLast('/').ifBlank { fileName }
+                        if (bestInnerIsEpub) {
+                            importEpub({ FileInputStream(extracted) }, display, metadata, onProgress)
+                        } else {
+                            validateNotHtmlFile(extracted)
+                            importTxt({ FileInputStream(extracted) }, display, chapterRegexPattern, metadata, onProgress)
+                        }
+                    } finally {
+                        extracted.delete()
                     }
-                    val display = targetInner.substringAfterLast('/').ifBlank { fileName }
-                    if (bestInnerIsEpub) {
-                        importEpub({ FileInputStream(extracted) }, display, metadata, onProgress)
-                    } else {
-                        validateNotHtmlFile(extracted)
-                        importTxt({ FileInputStream(extracted) }, display, chapterRegexPattern, metadata, onProgress)
-                    }
-                } finally {
-                    extracted.delete()
                 }
             } else {
                 validateNotHtmlFile(file)
                 importTxt({ FileInputStream(file) }, fileName, chapterRegexPattern, metadata, onProgress)
             }
-        }.onFailure { if (it is CancellationException) throw it }
+            Result.success(book)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     private fun validateNotHtmlFile(file: File) {
@@ -733,6 +738,11 @@ class BookImporter(
                     if (!hasAudioOrProgress) continue
                     val content = database.chapterDao().getChapterContent(bookId, ch.chapterIndex)
                     val hash = ChapterContentFingerprint.compute(content) ?: continue
+                    val alignmentJson = if (!ch.audioAlignmentMode.isNullOrBlank() || ch.hasCloudAudio || !ch.audioLocalPath.isNullOrBlank()) {
+                        database.chapterDao().getChapterAudioAlignmentJson(bookId, ch.chapterIndex)
+                    } else {
+                        null
+                    }
                     val snapshot = ExistingChapterAudioSnapshot(
                         contentHash = hash,
                         hasCloudAudio = ch.hasCloudAudio,
@@ -741,7 +751,7 @@ class BookImporter(
                         audioTtsModel = ch.audioTtsModel,
                         audioTtsModelLabel = ch.audioTtsModelLabel,
                         audioLocalPath = ch.audioLocalPath,
-                        audioAlignmentJson = ch.audioAlignmentJson,
+                        audioAlignmentJson = alignmentJson,
                         audioAlignmentMode = ch.audioAlignmentMode,
                         lastAudioPositionMs = ch.lastAudioPositionMs,
                         lastAudioParagraphIndex = ch.lastAudioParagraphIndex,
@@ -749,6 +759,17 @@ class BookImporter(
                     )
                     hashBuckets.getOrPut(hash) { ArrayDeque() }.addLast(snapshot)
                 }
+            } else {
+                // Ensure the parent Book row exists inside this transaction before inserting child Chapter rows (FK constraint).
+                // If any subsequent chapter insert fails or cancels, the entire transaction rolls back cleanly.
+                database.bookDao().upsertBook(
+                    mergeBookPreservingProgress(
+                        existing = null,
+                        incoming = incomingBook,
+                        totalChapters = stagedChapters.count,
+                        totalWords = stagedChapters.totalWords
+                    ).copy(audioChaptersCount = 0)
+                )
             }
 
             database.chapterDao().deleteChaptersForBook(bookId)

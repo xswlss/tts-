@@ -114,6 +114,9 @@ interface ChapterDao {
     @Query("SELECT content FROM chapters WHERE bookId = :bookId AND chapterIndex = :chapterIndex LIMIT 1")
     suspend fun getChapterContent(bookId: String, chapterIndex: Int): String?
 
+    @Query("SELECT audioAlignmentJson FROM chapters WHERE bookId = :bookId AND chapterIndex = :chapterIndex LIMIT 1")
+    suspend fun getChapterAudioAlignmentJson(bookId: String, chapterIndex: Int): String?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertChapters(chapters: List<ChapterEntity>)
 
