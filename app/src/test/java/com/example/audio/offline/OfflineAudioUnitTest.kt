@@ -79,6 +79,7 @@ class OfflineAudioUnitTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dbFile = File(context.cacheDir, "offline_e2e_${System.nanoTime()}.db")
         val prefs = UserPreferencesRepository(context)
+        prefs.updateMultiVoiceConfig(com.example.audio.multivoice.MultiVoiceConfig(enabled = false))
         prefs.updateTtsSettings(engineType = TtsEngineType.EDGE_TTS_PROXY, neuralVoiceId = "zh-CN-XiaoxiaoNeural")
         val synthCalls = AtomicInteger(0)
         val networkCalls = AtomicInteger(0)
@@ -232,6 +233,7 @@ class OfflineAudioUnitTest {
             .allowMainThreadQueries()
             .build()
         val prefs = UserPreferencesRepository(context)
+        prefs.updateMultiVoiceConfig(com.example.audio.multivoice.MultiVoiceConfig(enabled = false))
         prefs.updateTtsSettings(engineType = TtsEngineType.EDGE_TTS_PROXY, neuralVoiceId = "zh-CN-XiaoxiaoNeural")
         val longBody = "第一段山雨欲来风满楼。".repeat(20) + "\n" + "第二段林舟推开木门。".repeat(25)
         db.bookDao().upsertBook(BookEntity(id = "b_rep", title = "修复测试", author = "作者", totalChapters = 1))
@@ -308,6 +310,7 @@ class OfflineAudioUnitTest {
             .build()
         seedTwoChapters(db)
         val prefs = UserPreferencesRepository(context)
+        prefs.updateMultiVoiceConfig(com.example.audio.multivoice.MultiVoiceConfig(enabled = false))
         prefs.updateTtsSettings(engineType = TtsEngineType.EDGE_TTS_PROXY, neuralVoiceId = "zh-CN-XiaoxiaoNeural")
         val repo = BookRepository(context, db, prefs, McpApiClient())
         val mgr = OfflineAudioManager(
