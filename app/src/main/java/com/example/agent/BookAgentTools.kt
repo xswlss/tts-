@@ -12,6 +12,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -857,7 +858,7 @@ class BookAgentTools(
             .lowercase(Locale.US)
 
     // ==================== 0A-3. Comics & Mirror/Pirate Ebook Hub Search ====================
-    private fun execSearchComicsAndMirrors(args: JsonObject, onStatus: (String) -> Unit): String {
+    private suspend fun execSearchComicsAndMirrors(args: JsonObject, onStatus: (String) -> Unit): String {
         val query = args.str("query")
         val tags = args.stringList("tags")
         require(query.isNotBlank() || tags.isNotEmpty()) { "请提供搜索关键词 query 或标签 tags" }
@@ -875,7 +876,7 @@ class BookAgentTools(
                 } else {
                     searchEngine.searchMangaDexByTitle(query.ifBlank { tags.first() }, limit = 6)
                 }
-            }.getOrDefault(emptyList())
+            }.onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
             for (item in mdList) {
                 if (seenUrls.add(item.url)) {
                     results.add(
@@ -953,7 +954,7 @@ class BookAgentTools(
                         )
                     }
                 }
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
         return gson.toJson(

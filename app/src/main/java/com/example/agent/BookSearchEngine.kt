@@ -28,7 +28,6 @@ import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
@@ -373,7 +372,8 @@ class BookSearchEngine(
         return ordered.take(limit)
     }
 
-    private suspend fun executeCancellable(req: Request): Response =
+    // Keep cancellation connected to the OkHttp call until the body has been consumed.
+    private suspend fun <T> executeCancellable(req: Request, read: (Response) -> T): T =
         suspendCancellableCoroutine { cont ->
             val call = client.newCall(req)
             cont.invokeOnCancellation { call.cancel() }
@@ -388,7 +388,7 @@ class BookSearchEngine(
                     if (cont.isCancelled) {
                         response.close()
                     } else {
-                        cont.resume(response)
+                        cont.resumeWith(runCatching { response.use(read) })
                     }
                 }
             })
@@ -618,7 +618,7 @@ class BookSearchEngine(
     }
 
     // ==================== 2. Fanqie Tag Library + Plaintext Detail + Direct Chapter Reader ====================
-    private fun ensureFanqieCategories() {
+    private suspend fun ensureFanqieCategories() {
         if (fanqieCategoriesLoaded) return
         fanqieCategoryCache.putAll(defaultFanqieCategories)
         runCatching {
@@ -627,10 +627,10 @@ class BookSearchEngine(
                 .header("User-Agent", desktopUa)
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
+            executeCancellable<Unit>(req) { resp ->
                 if (resp.isSuccessful) {
                     val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-                    val arr = root.getAsJsonArray("data") ?: return
+                    val arr = root.getAsJsonArray("data") ?: return@executeCancellable
                     for (el in arr) {
                         val o = el.asJsonObject
                         val id = o.get("category_id")?.asInt ?: continue
@@ -643,10 +643,10 @@ class BookSearchEngine(
                     fanqieCategoriesLoaded = true
                 }
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
-    fun resolveFanqieCategoryIds(tags: List<String>): List<Pair<String, Int>> {
+    suspend fun resolveFanqieCategoryIds(tags: List<String>): List<Pair<String, Int>> {
         ensureFanqieCategories()
         val matched = mutableListOf<Pair<String, Int>>()
         val seenIds = mutableSetOf<Int>()
@@ -714,10 +714,10 @@ class BookSearchEngine(
                 .get()
                 .build()
             try {
-                executeCancellable(req).use { resp ->
+                executeCancellable<Unit>(req) { resp ->
                     if (!resp.isSuccessful) error("番茄书库请求失败 HTTP ${resp.code}")
                     val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-                    val arr = root.getAsJsonObject("data")?.getAsJsonArray("book_list") ?: return@use
+                    val arr = root.getAsJsonObject("data")?.getAsJsonArray("book_list") ?: return@executeCancellable
                     for (el in arr) {
                         val id = el.asJsonObject.get("book_id")?.asString?.trim().orEmpty()
                         if (id.isNotBlank()) bookIds.add(id)
@@ -784,7 +784,7 @@ class BookSearchEngine(
     /**
      * Parses Fanqie `/page/<bookId>` for 100% plaintext title, author, tags, description & full chapter itemId catalog.
      */
-    fun fetchFanqieBookDetail(bookId: String): FanqieBookDetail {
+    suspend fun fetchFanqieBookDetail(bookId: String): FanqieBookDetail {
         val cleanId = extractFanqieBookId(bookId)
         require(cleanId.isNotBlank()) { "无效的番茄 bookId：$bookId" }
         val now = System.currentTimeMillis()
@@ -800,7 +800,7 @@ class BookSearchEngine(
             .get()
             .build()
 
-        val html = client.newCall(req).execute().use { resp ->
+        val html = executeCancellable(req) { resp ->
             if (!resp.isSuccessful) error("番茄书籍页访问失败 HTTP ${resp.code}")
             resp.body?.string().orEmpty()
         }
@@ -936,7 +936,7 @@ class BookSearchEngine(
     }
 
     // ==================== 3. JJWXC Structured Bookbase (Pure Love / GL / Romance / No-CP) ====================
-    private fun discoverJjwxcByTags(
+    private suspend fun discoverJjwxcByTags(
         tags: List<String>,
         status: String,
         page: Int,
@@ -983,9 +983,9 @@ class BookSearchEngine(
             .get()
             .build()
 
-        val html = client.newCall(req).execute().use { resp ->
+        val html = executeCancellable(req) { resp ->
             if (!resp.isSuccessful) error("晋江书库请求失败 HTTP ${resp.code}")
-            val bytes = resp.body?.bytes() ?: return emptyList<DiscoveredBookItem>() to ""
+            val bytes = resp.body?.bytes() ?: return@executeCancellable ""
             runCatching { String(bytes, Charset.forName("GB18030")) }.getOrElse { String(bytes, Charsets.UTF_8) }
         }
 
@@ -1024,7 +1024,7 @@ class BookSearchEngine(
     }
 
     // ==================== 4. Bangumi Real-Tag Search (Novels / Light Novels / Comics) ====================
-    private fun discoverBangumiByTags(
+    private suspend fun discoverBangumiByTags(
         tags: List<String>,
         mediaType: String,
         sort: String,
@@ -1056,10 +1056,10 @@ class BookSearchEngine(
             .post(gson.toJson(payload).toRequestBody(jsonMediaType))
             .build()
 
-        return client.newCall(req).execute().use { resp ->
+        return executeCancellable(req) { resp ->
             if (!resp.isSuccessful) error("Bangumi 搜索失败 HTTP ${resp.code}")
             val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-            val arr = root.getAsJsonArray("data") ?: return emptyList()
+            val arr = root.getAsJsonArray("data") ?: return@executeCancellable emptyList()
             val out = mutableListOf<DiscoveredBookItem>()
             for (el in arr) {
                 val o = el.asJsonObject
@@ -1104,7 +1104,7 @@ class BookSearchEngine(
     }
 
     // ==================== 5. MangaDex Official 77-Tag & Title Comic Search ====================
-    fun discoverMangaDexByTags(tags: List<String>, page: Int = 1, limit: Int = 10): List<DiscoveredBookItem> {
+    suspend fun discoverMangaDexByTags(tags: List<String>, page: Int = 1, limit: Int = 10): List<DiscoveredBookItem> {
         val matchedUuids = tags.mapNotNull { t ->
             mangaDexTagIds[t.trim().lowercase()] ?: mangaDexTagIds[t.trim()]
         }.distinct()
@@ -1119,23 +1119,23 @@ class BookSearchEngine(
         return queryMangaDex("https://api.mangadex.org/manga?$qs")
     }
 
-    fun searchMangaDexByTitle(query: String, limit: Int = 10): List<DiscoveredBookItem> {
+    suspend fun searchMangaDexByTitle(query: String, limit: Int = 10): List<DiscoveredBookItem> {
         val enc = URLEncoder.encode(query.trim(), "UTF-8")
         val url = "https://api.mangadex.org/manga?title=$enc&limit=${limit.coerceIn(1, 20)}&order[relevance]=desc"
         return queryMangaDex(url)
     }
 
-    private fun queryMangaDex(url: String): List<DiscoveredBookItem> {
+    private suspend fun queryMangaDex(url: String): List<DiscoveredBookItem> {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "MewCPBookEngine/2.0")
             .get()
             .build()
 
-        return client.newCall(req).execute().use { resp ->
+        return executeCancellable(req) { resp ->
             if (!resp.isSuccessful) error("MangaDex 请求失败 HTTP ${resp.code}")
             val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-            val arr = root.getAsJsonArray("data") ?: return emptyList()
+            val arr = root.getAsJsonArray("data") ?: return@executeCancellable emptyList()
             val out = mutableListOf<DiscoveredBookItem>()
             for (el in arr) {
                 val o = el.asJsonObject
@@ -1184,14 +1184,14 @@ class BookSearchEngine(
     }
 
     // ==================== 6. Gutendex Public Domain Ebook Direct Download Search ====================
-    fun searchGutendex(query: String, limit: Int = 8): List<DiscoveredBookItem> {
+    suspend fun searchGutendex(query: String, limit: Int = 8): List<DiscoveredBookItem> {
         val enc = URLEncoder.encode(query.trim(), "UTF-8")
         val url = if (enc.isBlank()) "https://gutendex.com/books/?languages=zh" else "https://gutendex.com/books/?search=$enc"
         val req = Request.Builder().url(url).header("User-Agent", desktopUa).get().build()
-        return client.newCall(req).execute().use { resp ->
+        return executeCancellable(req) { resp ->
             if (!resp.isSuccessful) error("Gutendex 请求失败 HTTP ${resp.code}")
             val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-            val arr = root.getAsJsonArray("results") ?: return emptyList()
+            val arr = root.getAsJsonArray("results") ?: return@executeCancellable emptyList()
             val out = mutableListOf<DiscoveredBookItem>()
             for (el in arr.take(limit)) {
                 val o = el.asJsonObject

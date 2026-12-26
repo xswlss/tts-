@@ -783,12 +783,16 @@ object NovelSiteRules {
 
     private fun fixReverseChapterOrder(list: List<Pair<String, String>>): Pair<List<Pair<String, String>>, Boolean> {
         if (list.size < 6) return list to false
-        val headNums = list.take(8).mapNotNull { extractChapterNumberHint(it.first) }
-        val tailNums = list.takeLast(8).mapNotNull { extractChapterNumberHint(it.first) }
+        // Keep the two samples disjoint even on short pages.
+        val sampleSize = minOf(8, list.size / 2)
+        val headNums = list.take(sampleSize).mapNotNull { extractChapterNumberHint(it.first) }
+        val tailNums = list.takeLast(sampleSize).mapNotNull { extractChapterNumberHint(it.first) }
         if (headNums.size >= 2 && tailNums.size >= 2) {
             val headAvg = headNums.average()
             val tailAvg = tailNums.average()
-            if (headAvg > tailAvg + 5.0) {
+            val shortDescending = list.size < 16 &&
+                (headNums + tailNums).zipWithNext().all { (a, b) -> a > b }
+            if (shortDescending || headAvg > tailAvg + 5.0) {
                 return list.reversed() to true
             }
         }

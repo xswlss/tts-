@@ -210,6 +210,23 @@ class AgentUpgradeUnitTest {
     }
 
     @Test
+    fun novelSiteRules_handlesShortConsecutiveCatalogsInBothDirections() {
+        val url = "https://www.uukanshu.example/b/42/"
+        val rule = NovelSiteRules.matchRule(url)
+        val expected = (1..6).map { "第${it}章" }
+        for (descending in listOf(false, true)) {
+            val titles = if (descending) expected.reversed() else expected
+            val links = titles.mapIndexed { index, title ->
+                """<li><a href="/c/$index.html">$title</a></li>"""
+            }.joinToString("")
+            val doc = Jsoup.parse("""<ul id="chapterList">$links</ul>""", url)
+            val catalog = NovelSiteRules.extractCatalog(doc, url, rule)
+            assertEquals(descending, catalog.reversedOrderFixed)
+            assertEquals(expected, catalog.chapters.map { it["text"] })
+        }
+    }
+
+    @Test
     fun deepseekProvider_locksToLatestFlash1214AndMigratesLegacyConfigs() {
         val deepseek = LlmProviderRegistry.findById("deepseek")
         assertTrue(deepseek.lockToDefaultModel)

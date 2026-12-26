@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
+import com.example.data.local.AppPreferences
 import com.example.data.local.BookEntity
 import com.example.data.local.BookSourceType
 import com.example.data.local.ChapterEntity
@@ -182,7 +183,7 @@ class BookImporter(
                 validateNotHtmlFile(file)
                 importTxt({ FileInputStream(file) }, fileName, chapterRegexPattern, metadata, onProgress)
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     private fun validateNotHtmlFile(file: File) {
@@ -213,7 +214,8 @@ class BookImporter(
         val bookId = metadata.bookId?.takeIf { it.isNotBlank() }
             ?: "local_txt_${UUID.randomUUID().toString().take(12)}"
         val charset = detectCharset(openStream)
-        val regex = runCatching { Regex(chapterRegexPattern, RegexOption.IGNORE_CASE) }
+        val pattern = chapterRegexPattern.ifBlank { AppPreferences.DEFAULT_TXT_CHAPTER_REGEX }
+        val regex = runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }
             .getOrElse {
                 Regex(
                     "^\\s*(?:第[零一二三四五六七八九十百千万两0-9]+[章回节卷集部篇].*|Chapter\\s+[0-9]+.*|(?:序章|楔子|引子|前言|尾声|后记|番外)[\\s：:.-]*.*)$",
