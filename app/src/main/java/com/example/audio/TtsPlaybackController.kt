@@ -48,9 +48,7 @@ data class ChapterCraftInfo(
     val ttsModelId: String = "",
     val ttsModelLabel: String = "",
     val isCloudApproved: Boolean = false,
-    val isLocalOnlyBook: Boolean = false,
-    val multiVoiceActive: Boolean = false,
-    val activeSpeakerName: String? = null
+    val isLocalOnlyBook: Boolean = false
 )
 
 class TtsPlaybackController(

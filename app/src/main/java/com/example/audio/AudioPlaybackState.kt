@@ -46,6 +46,8 @@ data class AudioPlaybackState(
     val edgeTtsRatePercent: Int = 0,
     val edgeTtsPitchHz: Int = 0,
     val edgeTtsVolumePercent: Int = 0,
+    val multiVoiceActive: Boolean = false,
+    val activeSpeakerName: String? = null,
     val sleepTimerMode: SleepTimerMode = SleepTimerMode.OFF,
     val sleepRemainingSeconds: Int = 0,
     val errorMessage: String? = null,
