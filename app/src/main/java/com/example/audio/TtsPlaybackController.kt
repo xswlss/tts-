@@ -530,6 +530,7 @@ class TtsPlaybackController(
         engineManager.initialize { voices ->
             _state.update { it.copy(availableSystemVoices = voices) }
         }
+        var hasObservedInitialSpeechPrefs = false
         scope.launch {
             repository.preferences.preferencesFlow.collect { prefs ->
                 val availableEngines = buildList {
@@ -553,6 +554,14 @@ class TtsPlaybackController(
                     )
                 }
                 engineManager.updateSpeechRate(prefs.ttsSpeechRate)
+                if (!hasObservedInitialSpeechPrefs) {
+                    hasObservedInitialSpeechPrefs = true
+                    if (activePreparedChapter == null) {
+                        lastCleanupConfig = prefs.textCleanupConfig
+                        lastPronunciationConfig = prefs.pronunciationConfig
+                    }
+                    return@collect
+                }
                 val activeState = _state.value
                 lastCleanupConfig = prefs.textCleanupConfig
                 lastPronunciationConfig = prefs.pronunciationConfig
