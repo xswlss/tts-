@@ -42,7 +42,15 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: |
+          cat > /tmp/maven-mirror.init.gradle <<'EOF'
+          allprojects {
+              repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+              }
+          }
+          EOF
+          ./gradlew --init-script /tmp/maven-mirror.init.gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache
 
       - name: Parse Unit Test Summary
         if: always()
