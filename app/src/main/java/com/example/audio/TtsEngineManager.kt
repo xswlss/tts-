@@ -15,6 +15,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.example.audio.cleanup.SpokenUtteranceSegment
 import com.example.data.local.AppPreferences
 import com.example.data.local.ChapterContentFingerprint
 import com.example.data.local.ResolvedEdgeProsody
@@ -368,11 +369,23 @@ class TtsEngineManager(private val context: Context) {
         onBufferingChanged: (Boolean) -> Unit,
         onChapterDone: () -> Unit,
         onError: (String) -> Unit,
-        cleanupSignature: String = ""
+        cleanupSignature: String = "",
+        segments: List<SpokenUtteranceSegment> = emptyList()
     ) {
         stopCurrent()
         val prosody = resolveProsody(prefs)
-        val plan = EdgeChapterPlanner.buildPlan(paragraphs, prosody.ratePercent)
+        val plan = if (segments.isNotEmpty()) {
+            val segCfg = prefs.smartSegmentationConfig
+            EdgeChapterPlanner.buildPlanFromSegments(
+                segments = segments,
+                prosodyRatePercent = prosody.ratePercent,
+                firstMaxChars = segCfg.firstChunkMaxChars,
+                secondMaxChars = segCfg.secondChunkMaxChars,
+                steadyMaxChars = segCfg.steadyChunkMaxChars
+            )
+        } else {
+            EdgeChapterPlanner.buildPlan(paragraphs, prosody.ratePercent)
+        }
         if (plan.isEmpty()) {
             mainHandler.post { onChapterDone() }
             return

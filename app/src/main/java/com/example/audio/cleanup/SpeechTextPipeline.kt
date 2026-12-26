@@ -16,7 +16,9 @@ data class SpeechPipelineContext(
     val rawParagraphs: List<String>,
     val entries: List<ParagraphProcessingResult>,
     val warnings: List<String> = emptyList(),
-    val pronunciationConfig: PronunciationConfig = PronunciationConfig()
+    val pronunciationConfig: PronunciationConfig = PronunciationConfig(),
+    val segmentationConfig: SmartSegmentationConfig = SmartSegmentationConfig(),
+    val utteranceSegments: List<SpokenUtteranceSegment> = emptyList()
 )
 
 interface SpeechTextStage {
@@ -70,7 +72,8 @@ class SpeechTextPipeline(
         rawParagraphs: List<String>,
         config: TextCleanupConfig,
         bookId: String? = null,
-        pronunciationConfig: PronunciationConfig = PronunciationConfig()
+        pronunciationConfig: PronunciationConfig = PronunciationConfig(),
+        segmentationConfig: SmartSegmentationConfig = SmartSegmentationConfig()
     ): PreparedSpeechChapter {
         val seedEntries = rawParagraphs.mapIndexed { idx, text ->
             val tracked = TrackedText.identity(text)
@@ -94,7 +97,8 @@ class SpeechTextPipeline(
             titleHits = emptyList(),
             rawParagraphs = rawParagraphs,
             entries = seedEntries,
-            pronunciationConfig = pronunciationConfig
+            pronunciationConfig = pronunciationConfig,
+            segmentationConfig = segmentationConfig
         )
         for (stage in stages) {
             ctx = stage.process(ctx)
@@ -140,21 +144,26 @@ class SpeechTextPipeline(
         }
 
         val rawHash = ChapterContentFingerprint.computeFromParagraphs(rawParagraphs)
+        val segSig = segmentationConfig.configSignature()
         val anyStageChangedOutput = ctx.titleModified ||
             ctx.spokenTitle != rawTitle ||
             entries.any { it.modified || it.filteredOut || it.spokenText != it.rawText }
-        // Audio identity is derived purely from THIS chapter's actual spoken output,
-        // NEVER from unused/unmatched global or book rules.
-        val spokenHash = if (!anyStageChangedOutput) {
+        // Audio identity is derived purely from THIS chapter's actual spoken output plus active
+        // segmentation/pause settings, NEVER from unused/unmatched global or book rules!
+        val spokenHash = if (!anyStageChangedOutput && segSig.isBlank()) {
             rawHash
         } else {
             ChapterContentFingerprint.computeSpoken(
                 spokenTitle = ctx.spokenTitle,
                 spokenParagraphs = aligned,
-                configSignature = ""
+                configSignature = segSig
             )
         }
-        val effectiveSig = if (!anyStageChangedOutput) "" else spokenHash.orEmpty().take(16)
+        val effectiveSig = when {
+            !anyStageChangedOutput && segSig.isBlank() -> ""
+            segSig.isNotBlank() -> "${spokenHash.orEmpty().take(12)}_$segSig"
+            else -> spokenHash.orEmpty().take(16)
+        }
 
         return PreparedSpeechChapter(
             rawTitle = rawTitle,
@@ -174,7 +183,8 @@ class SpeechTextPipeline(
             modifiedParagraphCount = modifiedCount,
             removedCharCount = removedChars,
             hitsByReason = hitsByReason,
-            ruleWarnings = ctx.warnings.distinct()
+            ruleWarnings = ctx.warnings.distinct(),
+            utteranceSegments = ctx.utteranceSegments
         )
     }
 
@@ -182,7 +192,7 @@ class SpeechTextPipeline(
         fun defaultStages(
             cleanupEngine: NovelTextCleanupEngine = NovelTextCleanupEngine(),
             pronunciationStage: PronunciationStage = DictionaryPronunciationStage(),
-            segmentationStage: SmartSegmentationStage = NoOpSmartSegmentationStage
+            segmentationStage: SmartSegmentationStage = RuleBasedSmartSegmentationStage()
         ): List<SpeechTextStage> = listOf(
             TextCleanupStage(cleanupEngine),
             pronunciationStage,

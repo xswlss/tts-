@@ -256,7 +256,8 @@ data class PreparedSpeechChapter(
     val modifiedParagraphCount: Int,
     val removedCharCount: Int,
     val hitsByReason: Map<String, Int>,
-    val ruleWarnings: List<String> = emptyList()
+    val ruleWarnings: List<String> = emptyList(),
+    val utteranceSegments: List<SpokenUtteranceSegment> = emptyList()
 ) {
     val filteredRawIndices: Set<Int> by lazy {
         entries.filter { it.filteredOut }.mapTo(LinkedHashSet()) { it.rawIndex }

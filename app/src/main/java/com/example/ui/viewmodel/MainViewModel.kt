@@ -1284,6 +1284,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playbackController.stopAudition()
     }
 
+    fun updateSmartSegmentationConfig(config: com.example.audio.cleanup.SmartSegmentationConfig) {
+        viewModelScope.launch {
+            repository.preferences.updateSmartSegmentationConfig(config)
+        }
+    }
+
+    fun resetSmartSegmentationConfig() {
+        viewModelScope.launch {
+            repository.preferences.resetSmartSegmentationConfig()
+            _snackbarMessage.value = "已恢复默认断句设置"
+        }
+    }
+
     suspend fun loadPreviewChapterForCleanup(
         preferredBookId: String? = null,
         preferredChapterIndex: Int? = null

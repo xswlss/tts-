@@ -91,7 +91,8 @@ fun TtsSettingsScreen(
     onBack: () -> Unit,
     onOpenAudioStudio: () -> Unit = {},
     onOpenTextCleanup: () -> Unit = {},
-    onOpenPronunciation: () -> Unit = {}
+    onOpenPronunciation: () -> Unit = {},
+    onOpenSmartSegmentation: () -> Unit = {}
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val isTestingCustomTts by viewModel.isTestingCustomTts.collectAsStateWithLifecycle()
@@ -403,6 +404,47 @@ fun TtsSettingsScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = "进入发音词典与多音字",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // 1.8 Compact Entry Row to Smart Segmentation Settings
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 2)
+                        .pressScaleFeedback(pressedScale = 0.98f)
+                        .clickable { onOpenSmartSegmentation() }
+                        .testTag("tts_settings_open_segmentation_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "智能断句与停顿",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = prefs.smartSegmentationConfig.activeSummary(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (prefs.smartSegmentationConfig.enabled) TomatoRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "进入智能断句与停顿",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }

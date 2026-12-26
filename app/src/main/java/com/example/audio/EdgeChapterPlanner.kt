@@ -1,5 +1,6 @@
 package com.example.audio
 
+import com.example.audio.cleanup.SpokenUtteranceSegment
 import com.example.data.network.ChapterAudioCueDto
 import kotlin.math.roundToLong
 
@@ -8,7 +9,8 @@ data class EdgeChapterChunkPlan(
     val paragraphIndices: List<Int>,
     val text: String,
     val charCount: Int,
-    val estimatedDurationMs: Long
+    val estimatedDurationMs: Long,
+    val segments: List<SpokenUtteranceSegment> = emptyList()
 )
 
 /**
@@ -74,6 +76,77 @@ object EdgeChapterPlanner {
             if (curText.isNotEmpty()) curText.append('\n')
             curText.append(clean)
             curIndices.add(i)
+        }
+        flush()
+        return chunks
+    }
+
+    /**
+     * Progressive chunk packer over [SpokenUtteranceSegment] units so ultra-long single paragraphs
+     * (with or without punctuation) strictly honor the 130 / 360 / 580 char targets for fast
+     * first-byte playback while preserving exact originating paragraph & character spans.
+     */
+    fun buildPlanFromSegments(
+        segments: List<SpokenUtteranceSegment>,
+        prosodyRatePercent: Int = 0,
+        firstMaxChars: Int = FIRST_CHUNK_MAX_CHARS,
+        secondMaxChars: Int = SECOND_CHUNK_MAX_CHARS,
+        steadyMaxChars: Int = STEADY_CHUNK_MAX_CHARS
+    ): List<EdgeChapterChunkPlan> {
+        if (segments.isEmpty()) return emptyList()
+        val chunks = ArrayList<EdgeChapterChunkPlan>()
+        val curSegments = ArrayList<SpokenUtteranceSegment>()
+        val curParagraphSet = LinkedHashSet<Int>()
+        val curText = StringBuilder()
+
+        fun maxCharsFor(chunkIdx: Int): Int = when (chunkIdx) {
+            0 -> firstMaxChars.coerceAtLeast(40)
+            1 -> secondMaxChars.coerceAtLeast(firstMaxChars)
+            else -> steadyMaxChars.coerceAtLeast(secondMaxChars)
+        }
+
+        fun flush() {
+            if (curSegments.isEmpty()) return
+            val merged = curText.toString()
+            if (merged.isEmpty()) {
+                curSegments.clear()
+                curParagraphSet.clear()
+                curText.setLength(0)
+                return
+            }
+            val idx = chunks.size
+            val charCount = merged.count { !it.isWhitespace() }.coerceAtLeast(1)
+            val pauseBonusMs = curSegments.sumOf { it.pauseAfterMs.coerceAtLeast(0).toLong() }
+            chunks.add(
+                EdgeChapterChunkPlan(
+                    chunkIndex = idx,
+                    paragraphIndices = curParagraphSet.toList(),
+                    text = merged,
+                    charCount = charCount,
+                    estimatedDurationMs = estimateDurationMs(merged, prosodyRatePercent) + pauseBonusMs / 2L,
+                    segments = curSegments.toList()
+                )
+            )
+            curSegments.clear()
+            curParagraphSet.clear()
+            curText.setLength(0)
+        }
+
+        for (seg in segments) {
+            val segText = seg.text
+            if (segText.isEmpty()) continue
+            val limit = maxCharsFor(chunks.size)
+            val needsNewline = curSegments.isNotEmpty() && curSegments.last().rawParagraphIndex != seg.rawParagraphIndex
+            val sepLen = if (needsNewline) 1 else 0
+            if (curSegments.isNotEmpty() && curText.length + sepLen + segText.length > limit) {
+                flush()
+            }
+            if (curSegments.isNotEmpty() && curSegments.last().rawParagraphIndex != seg.rawParagraphIndex) {
+                curText.append('\n')
+            }
+            curText.append(segText)
+            curParagraphSet.add(seg.rawParagraphIndex)
+            curSegments.add(seg)
         }
         flush()
         return chunks
@@ -171,6 +244,32 @@ object EdgeChapterPlanner {
                     val s = offsetMs + c.startMs.coerceIn(0L, dur)
                     val e = offsetMs + c.endMs.coerceIn(c.startMs + 40L, dur.coerceAtLeast(c.startMs + 40L))
                     out.add(ChapterAudioCueDto(startMs = s, endMs = e, text = c.text))
+                }
+            } else if (chunk.segments.isNotEmpty()) {
+                // Segment-level proportional spans keep exact raw coordinates even when a single paragraph splits across chunks
+                val weights = chunk.segments.map { seg ->
+                    seg.text.count { !it.isWhitespace() }.coerceAtLeast(1)
+                }
+                val totalW = weights.sum().coerceAtLeast(1).toDouble()
+                var cur = offsetMs
+                for (j in chunk.segments.indices) {
+                    val seg = chunk.segments[j]
+                    val share = if (j == chunk.segments.lastIndex) {
+                        (offsetMs + dur - cur).coerceAtLeast(50L)
+                    } else {
+                        ((weights[j] / totalW) * dur).roundToLong().coerceAtLeast(50L)
+                    }
+                    out.add(
+                        ChapterAudioCueDto(
+                            startMs = cur,
+                            endMs = cur + share,
+                            text = seg.text,
+                            paragraphIndex = seg.rawParagraphIndex,
+                            charStart = seg.spokenStartInParagraph,
+                            charEnd = seg.spokenEndInParagraph
+                        )
+                    )
+                    cur += share
                 }
             } else {
                 // Proportional span per paragraph inside pending chunk so scrubbing/highlighting works immediately

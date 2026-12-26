@@ -56,5 +56,7 @@ data class AudioPlaybackState(
     val cleanupFilteredCount: Int = 0,
     val pronunciationActive: Boolean = false,
     val pronunciationHitCount: Int = 0,
+    val segmentationActive: Boolean = false,
+    val segmentationSegmentCount: Int = 0,
     val cloudAudioCleanupNotice: String? = null
 )

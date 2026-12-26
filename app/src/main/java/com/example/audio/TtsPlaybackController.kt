@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.example.audio.cleanup.PreparedSpeechChapter
 import com.example.audio.cleanup.PronunciationConfig
+import com.example.audio.cleanup.SmartSegmentationConfig
 import com.example.audio.cleanup.SpeechTextPipeline
 import com.example.audio.cleanup.TextCleanupConfig
 import com.example.data.local.ActivitySessionType
@@ -143,6 +144,9 @@ class TtsPlaybackController(
     private var activeTimelineIdentity: String? = null
     @Volatile
     private var activeOutputSignature: String = ""
+    @Volatile
+    private var activeSegmentIndex: Int = -1
+    private var segmentPauseJob: Job? = null
 
     internal var auditionExecutorForTest: (suspend (String, AppPreferences) -> Result<String>)? = null
 
@@ -201,8 +205,12 @@ class TtsPlaybackController(
     private fun combinedConfigSignature(
         bookId: String,
         cleanup: TextCleanupConfig,
-        pron: PronunciationConfig
-    ): String = "${cleanup.configSignature(bookId)}||${pron.configSignature(bookId)}"
+        pron: PronunciationConfig,
+        seg: SmartSegmentationConfig = lastSegmentationConfig
+    ): String = "${cleanup.configSignature(bookId)}||${pron.configSignature(bookId)}||${seg.configSignature()}"
+
+    @Volatile
+    private var lastSegmentationConfig: SmartSegmentationConfig = SmartSegmentationConfig()
 
     private fun countPronunciationHits(prepared: PreparedSpeechChapter): Int {
         var count = prepared.titleHits.count { it.ruleCode.startsWith("pron_") }
@@ -219,9 +227,10 @@ class TtsPlaybackController(
     internal fun applySpeechConfigsForTest(
         cleanupConfig: TextCleanupConfig,
         pronunciationConfig: PronunciationConfig,
-        replayNow: Boolean = false
+        replayNow: Boolean = false,
+        segmentationConfig: SmartSegmentationConfig = lastSegmentationConfig
     ) {
-        handleSpeechConfigsChanged(cleanupConfig, pronunciationConfig, replayNow = replayNow)
+        handleSpeechConfigsChanged(cleanupConfig, pronunciationConfig, replayNow = replayNow, segConfig = segmentationConfig)
     }
 
     @Volatile
@@ -236,24 +245,27 @@ class TtsPlaybackController(
         rawParagraphs: List<String>,
         config: TextCleanupConfig,
         isCraftChapterAudio: Boolean = false,
-        pronunciationConfig: PronunciationConfig = PronunciationConfig()
+        pronunciationConfig: PronunciationConfig = PronunciationConfig(),
+        segmentationConfig: SmartSegmentationConfig = SmartSegmentationConfig()
     ): PreparedSpeechChapter {
         val prepared = speechTextPipeline.prepareChapter(
             rawTitle = rawTitle,
             rawParagraphs = rawParagraphs,
             config = config,
             bookId = bookId,
-            pronunciationConfig = pronunciationConfig
+            pronunciationConfig = pronunciationConfig,
+            segmentationConfig = segmentationConfig
         )
         activeRawTitle = rawTitle
         activePreparedChapter = prepared
         activeChapterContentHash = prepared.rawContentFingerprint
         activeSpokenContentHash = prepared.spokenContentFingerprint
         activeOutputSignature = prepared.configSignature
-        activeCleanupSignature = combinedConfigSignature(bookId, config, pronunciationConfig)
+        activeCleanupSignature = combinedConfigSignature(bookId, config, pronunciationConfig, segmentationConfig)
         lastCleanupConfig = config
         lastPronunciationConfig = pronunciationConfig
-        val notice = buildCloudAudioCleanupNotice(isCraftChapterAudio, config, pronunciationConfig, prepared)
+        lastSegmentationConfig = segmentationConfig
+        val notice = buildCloudAudioCleanupNotice(isCraftChapterAudio, config, pronunciationConfig, segmentationConfig, prepared)
         _state.update {
             it.copy(
                 isActive = true,
@@ -268,6 +280,8 @@ class TtsPlaybackController(
                 cleanupFilteredCount = prepared.filteredParagraphCount,
                 pronunciationActive = pronunciationConfig.enabled,
                 pronunciationHitCount = countPronunciationHits(prepared),
+                segmentationActive = segmentationConfig.enabled,
+                segmentationSegmentCount = prepared.utteranceSegments.size,
                 cloudAudioCleanupNotice = notice
             )
         }
@@ -288,17 +302,23 @@ class TtsPlaybackController(
         isCraftAudio: Boolean,
         config: TextCleanupConfig,
         pronConfig: PronunciationConfig,
+        segConfig: SmartSegmentationConfig = lastSegmentationConfig,
         prepared: PreparedSpeechChapter
     ): String? {
-        if (!isCraftAudio || (!config.enabled && !pronConfig.enabled) || !prepared.hasAnyEffect) return null
+        if (!isCraftAudio || (!config.enabled && !pronConfig.enabled && !segConfig.enabled)) return null
+        if (!prepared.hasAnyEffect && !segConfig.enabled) return null
         val affected = prepared.filteredParagraphCount + prepared.modifiedParagraphCount +
             if (prepared.titleModified) 1 else 0
-        val feature = when {
-            config.enabled && pronConfig.enabled -> "净化或发音词典"
-            pronConfig.enabled -> "发音词典"
-            else -> "净化"
+        val feature = buildList {
+            if (config.enabled) add("净化")
+            if (pronConfig.enabled) add("发音词典")
+            if (segConfig.enabled) add("智能断句")
+        }.joinToString("/")
+        return if (affected > 0) {
+            "云端成品音频无法直接应用$feature（检测到 ${affected} 处可处理内容）"
+        } else {
+            "云端成品音频无法直接应用$feature（可切换实时朗读）"
         }
-        return "云端成品音频无法直接应用$feature（检测到 ${affected} 处可处理内容）"
     }
 
     private fun mapHighlightToRaw(paraIdx: Int, start: Int, end: Int): Pair<Int, Int> {
@@ -315,11 +335,12 @@ class TtsPlaybackController(
     private fun handleSpeechConfigsChanged(
         config: TextCleanupConfig,
         pronConfig: PronunciationConfig,
-        replayNow: Boolean = true
+        replayNow: Boolean = true,
+        segConfig: SmartSegmentationConfig = lastSegmentationConfig
     ) {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank() || s.paragraphs.isEmpty()) return
-        val newSig = combinedConfigSignature(s.bookId, config, pronConfig)
+        val newSig = combinedConfigSignature(s.bookId, config, pronConfig, segConfig)
         if (newSig == activeCleanupSignature && activePreparedChapter != null) return
 
         val myVersion = playbackLoadVersion.incrementAndGet()
@@ -343,7 +364,8 @@ class TtsPlaybackController(
                         rawParagraphs = snapshotParagraphs,
                         config = config,
                         bookId = snapshotBookId,
-                        pronunciationConfig = pronConfig
+                        pronunciationConfig = pronConfig,
+                        segmentationConfig = segConfig
                     )
                 }
                 if (myVersion != playbackLoadVersion.get() ||
@@ -356,7 +378,8 @@ class TtsPlaybackController(
                 activeCleanupSignature = newSig
                 lastCleanupConfig = config
                 lastPronunciationConfig = pronConfig
-                val notice = buildCloudAudioCleanupNotice(true, config, pronConfig, prepared)
+                lastSegmentationConfig = segConfig
+                val notice = buildCloudAudioCleanupNotice(true, config, pronConfig, segConfig, prepared)
                 _state.update {
                     it.copy(
                         filteredParagraphIndices = prepared.filteredRawIndices,
@@ -364,6 +387,8 @@ class TtsPlaybackController(
                         cleanupFilteredCount = prepared.filteredParagraphCount,
                         pronunciationActive = pronConfig.enabled,
                         pronunciationHitCount = countPronunciationHits(prepared),
+                        segmentationActive = segConfig.enabled,
+                        segmentationSegmentCount = prepared.utteranceSegments.size,
                         cloudAudioCleanupNotice = notice
                     )
                 }
@@ -379,7 +404,8 @@ class TtsPlaybackController(
                     rawParagraphs = snapshotParagraphs,
                     config = config,
                     bookId = snapshotBookId,
-                    pronunciationConfig = pronConfig
+                    pronunciationConfig = pronConfig,
+                    segmentationConfig = segConfig
                 )
             }
             if (myVersion != playbackLoadVersion.get() ||
@@ -395,6 +421,7 @@ class TtsPlaybackController(
             activeCleanupSignature = newSig
             lastCleanupConfig = config
             lastPronunciationConfig = pronConfig
+            lastSegmentationConfig = segConfig
 
             if (!audioOutputChanged) {
                 // Unused/unmatched rule change: keep playback session, prefetch, timeline & ms position 100% intact!
@@ -412,6 +439,8 @@ class TtsPlaybackController(
             }
 
             // Actual spoken audio changed -> tear down stale session & timeline now (including when paused!)
+            segmentPauseJob?.cancel()
+            activeSegmentIndex = -1
             engineManager.stopCurrent()
             currentTimeline = null
             activeSpokenContentHash = prepared.spokenContentFingerprint
@@ -460,6 +489,8 @@ class TtsPlaybackController(
                     cleanupFilteredCount = prepared.filteredParagraphCount,
                     pronunciationActive = pronConfig.enabled,
                     pronunciationHitCount = countPronunciationHits(prepared),
+                    segmentationActive = segConfig.enabled,
+                    segmentationSegmentCount = prepared.utteranceSegments.size,
                     cloudAudioCleanupNotice = null
                 )
             }
@@ -559,16 +590,28 @@ class TtsPlaybackController(
                     if (activePreparedChapter == null) {
                         lastCleanupConfig = prefs.textCleanupConfig
                         lastPronunciationConfig = prefs.pronunciationConfig
+                        lastSegmentationConfig = prefs.smartSegmentationConfig
                     }
                     return@collect
                 }
                 val activeState = _state.value
                 lastCleanupConfig = prefs.textCleanupConfig
                 lastPronunciationConfig = prefs.pronunciationConfig
+                lastSegmentationConfig = prefs.smartSegmentationConfig
                 if (activeState.isActive && activeState.paragraphs.isNotEmpty()) {
-                    val newSig = combinedConfigSignature(activeState.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+                    val newSig = combinedConfigSignature(
+                        activeState.bookId,
+                        prefs.textCleanupConfig,
+                        prefs.pronunciationConfig,
+                        prefs.smartSegmentationConfig
+                    )
                     if (newSig != activeCleanupSignature) {
-                        handleSpeechConfigsChanged(prefs.textCleanupConfig, prefs.pronunciationConfig, replayNow = true)
+                        handleSpeechConfigsChanged(
+                            prefs.textCleanupConfig,
+                            prefs.pronunciationConfig,
+                            replayNow = true,
+                            segConfig = prefs.smartSegmentationConfig
+                        )
                     }
                 }
             }
@@ -688,6 +731,8 @@ class TtsPlaybackController(
     ) {
         val myVersion = playbackLoadVersion.incrementAndGet()
         activeRuleReloadJob?.cancel()
+        segmentPauseJob?.cancel()
+        activeSegmentIndex = -1
         currentTimeline = null
         activeResolvedAudio = null
         lastSavedParagraph = -1
@@ -704,7 +749,8 @@ class TtsPlaybackController(
                     rawParagraphs = rawParas,
                     config = prefs.textCleanupConfig,
                     bookId = bookId,
-                    pronunciationConfig = prefs.pronunciationConfig
+                    pronunciationConfig = prefs.pronunciationConfig,
+                    segmentationConfig = prefs.smartSegmentationConfig
                 )
                 rawParas to prep
             }
@@ -715,9 +761,10 @@ class TtsPlaybackController(
             activePreparedChapter = prepared
             activeChapterContentHash = contentHash
             activeSpokenContentHash = prepared.spokenContentFingerprint
-            activeCleanupSignature = combinedConfigSignature(bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+            activeCleanupSignature = combinedConfigSignature(bookId, prefs.textCleanupConfig, prefs.pronunciationConfig, prefs.smartSegmentationConfig)
             lastCleanupConfig = prefs.textCleanupConfig
             lastPronunciationConfig = prefs.pronunciationConfig
+            lastSegmentationConfig = prefs.smartSegmentationConfig
 
             val maxParaIdx = (paragraphs.size - 1).coerceAtLeast(0)
             val progKey = chapterProgressKey(bookId, chapterIndex)
@@ -762,6 +809,8 @@ class TtsPlaybackController(
                     cleanupFilteredCount = prepared.filteredParagraphCount,
                     pronunciationActive = prefs.pronunciationConfig.enabled,
                     pronunciationHitCount = countPronunciationHits(prepared),
+                    segmentationActive = prefs.smartSegmentationConfig.enabled,
+                    segmentationSegmentCount = prepared.utteranceSegments.size,
                     cloudAudioCleanupNotice = null
                 )
             }
@@ -809,7 +858,7 @@ class TtsPlaybackController(
 
             if (resolvedAudio != null && autoStart) {
                 consecutiveFullyFilteredChapters = 0
-                val notice = buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, prefs.pronunciationConfig, prepared)
+                val notice = buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, prefs.pronunciationConfig, prefs.smartSegmentationConfig, prepared)
                 _state.update { it.copy(cloudAudioCleanupNotice = notice) }
                 startChapterAudioPlayback(
                     bookId = bookId,
@@ -997,7 +1046,17 @@ class TtsPlaybackController(
             pitchHz = prefs.edgeTtsPitchHz,
             volumePercent = prefs.edgeTtsVolumePercent
         )
-        val initialPlan = EdgeChapterPlanner.buildPlan(spokenParagraphs, prosody.ratePercent)
+        val initialPlan = if (prepared.utteranceSegments.isNotEmpty()) {
+            EdgeChapterPlanner.buildPlanFromSegments(
+                segments = prepared.utteranceSegments,
+                prosodyRatePercent = prosody.ratePercent,
+                firstMaxChars = prefs.smartSegmentationConfig.firstChunkMaxChars,
+                secondMaxChars = prefs.smartSegmentationConfig.secondChunkMaxChars,
+                steadyMaxChars = prefs.smartSegmentationConfig.steadyChunkMaxChars
+            )
+        } else {
+            EdgeChapterPlanner.buildPlan(spokenParagraphs, prosody.ratePercent)
+        }
         if (initialPlan.isEmpty()) {
             handleEntireChapterFiltered(_state.value.totalChapters, _state.value.sleepTimerMode)
             return
@@ -1059,6 +1118,7 @@ class TtsPlaybackController(
             prefs = prefs,
             initialPositionMs = initialStartMs,
             cleanupSignature = prepared.configSignature,
+            segments = prepared.utteranceSegments,
             onTimelineUpdated = { aligned ->
                 onlineCircuitBreaker.recordOnlineSuccess()
                 currentTimeline = aligned
@@ -1210,7 +1270,8 @@ class TtsPlaybackController(
                         rawParagraphs = s.paragraphs,
                         config = prefs.textCleanupConfig,
                         bookId = snapshotBookId,
-                        pronunciationConfig = prefs.pronunciationConfig
+                        pronunciationConfig = prefs.pronunciationConfig,
+                        segmentationConfig = prefs.smartSegmentationConfig
                     )
                 }
                 if (myVersion != playbackLoadVersion.get() ||
@@ -1221,7 +1282,7 @@ class TtsPlaybackController(
                 activePreparedChapter = prepared
                 activeSpokenContentHash = prepared.spokenContentFingerprint
                 activeOutputSignature = prepared.configSignature
-                activeCleanupSignature = combinedConfigSignature(snapshotBookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+                activeCleanupSignature = combinedConfigSignature(snapshotBookId, prefs.textCleanupConfig, prefs.pronunciationConfig, prefs.smartSegmentationConfig)
                 val expectedIdentity = computeTimelineIdentity(
                     isCraft = false,
                     rawHash = activeChapterContentHash,
@@ -1262,6 +1323,7 @@ class TtsPlaybackController(
         playbackLoadVersion.incrementAndGet()
         activeChapterLoadJob?.cancel()
         activeRuleReloadJob?.cancel()
+        segmentPauseJob?.cancel()
         val s = _state.value
         persistCurrentChapterAudioProgress()
         if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && engineManager.isChapterAudioActive) {
@@ -1277,6 +1339,8 @@ class TtsPlaybackController(
         playbackLoadVersion.incrementAndGet()
         activeChapterLoadJob?.cancel()
         activeRuleReloadJob?.cancel()
+        segmentPauseJob?.cancel()
+        activeSegmentIndex = -1
         persistCurrentChapterAudioProgress()
         engineManager.stopCurrent()
         stopListeningTracker(exitedBook = true)
@@ -1299,6 +1363,8 @@ class TtsPlaybackController(
     fun jumpToParagraph(index: Int) {
         val s = _state.value
         if (!s.isActive || s.paragraphs.isEmpty()) return
+        segmentPauseJob?.cancel()
+        activeSegmentIndex = -1
         val prepared = activePreparedChapter
         val requested = index.coerceIn(0, s.paragraphs.lastIndex)
         val safe = if (prepared != null && !s.isCraftChapterAudio && !prepared.isEntireChapterFiltered) {
@@ -1594,7 +1660,8 @@ class TtsPlaybackController(
                         rawParagraphs = s.paragraphs,
                         config = prefs.textCleanupConfig,
                         bookId = s.bookId,
-                        pronunciationConfig = prefs.pronunciationConfig
+                        pronunciationConfig = prefs.pronunciationConfig,
+                        segmentationConfig = prefs.smartSegmentationConfig
                     )
                 }
                 if (myVersion != playbackLoadVersion.get() ||
@@ -1605,7 +1672,7 @@ class TtsPlaybackController(
                 activePreparedChapter = prepared
                 activeSpokenContentHash = prepared.spokenContentFingerprint
                 activeOutputSignature = prepared.configSignature
-                activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig)
+                activeCleanupSignature = combinedConfigSignature(s.bookId, prefs.textCleanupConfig, prefs.pronunciationConfig, prefs.smartSegmentationConfig)
                 val expectedIdentity = computeTimelineIdentity(
                     isCraft = false,
                     rawHash = activeChapterContentHash,
@@ -1864,7 +1931,7 @@ class TtsPlaybackController(
                     ?.takeIf { it.playbackSource == expectedCraftIdentity }
                     ?.positionMs ?: 0L
                 val notice = activePreparedChapter?.let {
-                    buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, prefs.pronunciationConfig, it)
+                    buildCloudAudioCleanupNotice(true, prefs.textCleanupConfig, prefs.pronunciationConfig, prefs.smartSegmentationConfig, it)
                 }
                 _state.update { it.copy(cloudAudioCleanupNotice = notice) }
                 startChapterAudioPlayback(
@@ -2022,8 +2089,29 @@ class TtsPlaybackController(
             requestedIdx
         }
         val rawText = s.paragraphs[idx]
-        val spokenText = prepared?.spokenTextAt(idx)?.takeIf { it.isNotBlank() } ?: rawText
-        val lookahead = prepared?.nextSpeakableTexts(idx, 3) ?: s.paragraphs.drop(idx + 1).take(3)
+        val segments = prepared?.utteranceSegments.orEmpty()
+        val activeSeg = if (segments.isNotEmpty()) {
+            val resolvedSegIdx = if (activeSegmentIndex in segments.indices && segments[activeSegmentIndex].rawParagraphIndex == idx) {
+                activeSegmentIndex
+            } else {
+                segments.indexOfFirst { it.rawParagraphIndex >= idx }.takeIf { it >= 0 } ?: 0
+            }
+            activeSegmentIndex = resolvedSegIdx
+            segments[resolvedSegIdx]
+        } else {
+            activeSegmentIndex = -1
+            null
+        }
+        val spokenText = activeSeg?.text?.takeIf { it.isNotBlank() }
+            ?: prepared?.spokenTextAt(idx)?.takeIf { it.isNotBlank() }
+            ?: rawText
+        val lookahead = if (activeSeg != null) {
+            segments.drop(activeSegmentIndex + 1).take(3).map { it.text }.filter { it.isNotBlank() }
+        } else {
+            prepared?.nextSpeakableTexts(idx, 3) ?: s.paragraphs.drop(idx + 1).take(3)
+        }
+        val hlStart = activeSeg?.rawStartInParagraph?.coerceIn(0, rawText.length) ?: 0
+        val hlEnd = activeSeg?.rawEndInParagraph?.coerceIn(hlStart, rawText.length) ?: rawText.length
 
         ensurePlaybackServiceStarted()
         _state.update {
@@ -2031,8 +2119,8 @@ class TtsPlaybackController(
                 playbackMode = AudioPlaybackMode.TTS_STREAM,
                 isCraftChapterAudio = false,
                 currentParagraphIndex = idx,
-                activeHighlightStart = 0,
-                activeHighlightEnd = rawText.length,
+                activeHighlightStart = hlStart,
+                activeHighlightEnd = hlEnd,
                 isPlaying = true,
                 errorMessage = null
             )
@@ -2118,12 +2206,37 @@ class TtsPlaybackController(
         val s = _state.value
         if (!s.isPlaying) return
         val prepared = activePreparedChapter
+        val segments = prepared?.utteranceSegments.orEmpty()
+        if (segments.isNotEmpty() && !s.isCraftChapterAudio && activeSegmentIndex in segments.indices) {
+            val finishedSeg = segments[activeSegmentIndex]
+            val nextSegIdx = activeSegmentIndex + 1
+            if (nextSegIdx < segments.size) {
+                val pauseMs = finishedSeg.pauseAfterMs.coerceIn(0, 1200).toLong()
+                val myVersion = playbackLoadVersion.get()
+                if (pauseMs > 0L) {
+                    segmentPauseJob?.cancel()
+                    segmentPauseJob = scope.launch {
+                        delay(pauseMs)
+                        if (myVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@launch
+                        activeSegmentIndex = nextSegIdx
+                        _state.update { it.copy(currentParagraphIndex = segments[nextSegIdx].rawParagraphIndex) }
+                        playCurrentParagraph()
+                    }
+                } else {
+                    activeSegmentIndex = nextSegIdx
+                    _state.update { it.copy(currentParagraphIndex = segments[nextSegIdx].rawParagraphIndex) }
+                    playCurrentParagraph()
+                }
+                return
+            }
+        }
         val nextIdx = if (prepared != null && !s.isCraftChapterAudio) {
             prepared.nextSpeakableRawIndex(s.currentParagraphIndex + 1)
                 .let { if (it < 0) s.paragraphs.size else it }
         } else {
             s.currentParagraphIndex + 1
         }
+        activeSegmentIndex = -1
         if (nextIdx < s.paragraphs.size) {
             _state.update { it.copy(currentParagraphIndex = nextIdx) }
             playCurrentParagraph()
