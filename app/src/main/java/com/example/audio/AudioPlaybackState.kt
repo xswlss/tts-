@@ -50,5 +50,9 @@ data class AudioPlaybackState(
     val sleepRemainingSeconds: Int = 0,
     val errorMessage: String? = null,
     val availableSystemVoices: List<SystemVoiceInfo> = emptyList(),
-    val availableEngines: List<TtsEngineType> = listOf(TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.SYSTEM_TTS)
+    val availableEngines: List<TtsEngineType> = listOf(TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.SYSTEM_TTS),
+    val filteredParagraphIndices: Set<Int> = emptySet(),
+    val cleanupActive: Boolean = false,
+    val cleanupFilteredCount: Int = 0,
+    val cloudAudioCleanupNotice: String? = null
 )

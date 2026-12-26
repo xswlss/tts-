@@ -92,6 +92,7 @@ import com.example.ui.screens.McpConnectScreen
 import com.example.ui.screens.MeScreen
 import com.example.ui.screens.ReaderScreen
 import com.example.ui.screens.ReadingImportSettingsScreen
+import com.example.ui.screens.TextCleanupSettingsScreen
 import com.example.ui.screens.TtsSettingsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.TomatoRed
@@ -103,6 +104,7 @@ import kotlin.math.roundToInt
 private const val ROUTE_HOME = "home"
 private const val ROUTE_PLAYER = "player"
 private const val ROUTE_TTS_SETTINGS = "settings/tts"
+private const val ROUTE_TEXT_CLEANUP_SETTINGS = "settings/tts/cleanup"
 private const val ROUTE_AUDIO_STUDIO = "studio/audio"
 private const val ROUTE_IMPORT_SETTINGS = "settings/import"
 private const val ROUTE_AGENT_CHAT = "agent/chat"
@@ -501,7 +503,17 @@ private fun AiFreeAudioBookRoot(
                 onBack = { navController.popBackStack() },
                 onOpenAudioStudio = {
                     navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
+                },
+                onOpenTextCleanup = {
+                    navController.navigate(ROUTE_TEXT_CLEANUP_SETTINGS) { launchSingleTop = true }
                 }
+            )
+        }
+
+        composable(ROUTE_TEXT_CLEANUP_SETTINGS) {
+            TextCleanupSettingsScreen(
+                viewModel = mainViewModel,
+                onBack = { navController.popBackStack() }
             )
         }
 

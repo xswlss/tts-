@@ -1235,4 +1235,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
         }
     }
+
+    // ==================== Speech Text Smart Cleanup ====================
+    fun updateTextCleanupConfig(config: com.example.audio.cleanup.TextCleanupConfig) {
+        viewModelScope.launch {
+            repository.preferences.updateTextCleanupConfig(config)
+        }
+    }
+
+    fun resetTextCleanupConfig() {
+        viewModelScope.launch {
+            repository.preferences.resetTextCleanupConfig()
+            _snackbarMessage.value = "已恢复默认净化设置"
+        }
+    }
+
+    suspend fun loadPreviewChapterForCleanup(
+        preferredBookId: String? = null,
+        preferredChapterIndex: Int? = null
+    ): Triple<String?, String, List<String>> {
+        val targetBook = if (!preferredBookId.isNullOrBlank()) {
+            repository.getBookById(preferredBookId)
+        } else {
+            books.value.firstOrNull { !it.id.startsWith("builtin_") } ?: books.value.firstOrNull()
+        } ?: return Triple(null, "", emptyList())
+        val chIdx = (preferredChapterIndex ?: targetBook.currentChapterIndex).coerceAtLeast(0)
+        val ch = repository.loadChapterContent(targetBook.id, chIdx).getOrNull()
+            ?: return Triple(targetBook.id, "", emptyList())
+        val paras = com.example.data.parser.TextSegmenter.splitParagraphs(ch.content)
+        return Triple(targetBook.id, ch.title, paras)
+    }
 }

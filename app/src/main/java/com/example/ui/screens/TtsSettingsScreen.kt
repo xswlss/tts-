@@ -89,7 +89,8 @@ import kotlin.math.roundToInt
 fun TtsSettingsScreen(
     viewModel: MainViewModel,
     onBack: () -> Unit,
-    onOpenAudioStudio: () -> Unit = {}
+    onOpenAudioStudio: () -> Unit = {},
+    onOpenTextCleanup: () -> Unit = {}
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val isTestingCustomTts by viewModel.isTestingCustomTts.collectAsStateWithLifecycle()
@@ -319,6 +320,47 @@ fun TtsSettingsScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = "进入合成台",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // 1.6 Compact Entry Row to Speech Text Cleanup Settings
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 2)
+                        .pressScaleFeedback(pressedScale = 0.98f)
+                        .clickable { onOpenTextCleanup() }
+                        .testTag("tts_settings_open_cleanup_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "朗读文本净化",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = prefs.textCleanupConfig.activeRuleSummary(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (prefs.textCleanupConfig.enabled) TomatoRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "进入朗读文本净化",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }

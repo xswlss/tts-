@@ -301,6 +301,38 @@ fun AudioPlayerScreen(
             }
         }
 
+        // Notice banner when cloud craft audio cannot be cleaned directly
+        state.cloudAudioCleanupNotice?.let { notice ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color.White.copy(alpha = 0.14f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .border(1.dp, MewcpBellGold.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .testTag("player_cloud_cleanup_notice")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = notice,
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { controller.switchToRealtimeCleanupPlayback() }
+                    ) {
+                        Text("切实时净化", color = MewcpBellGold, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         // Error banner with quick System TTS fallback
         state.errorMessage?.let { err ->
             Surface(
@@ -1032,6 +1064,7 @@ private fun TomatoFollowAlongLyricsStage(
             ) {
                 itemsIndexed(state.paragraphs) { idx, para ->
                     val isCurrent = idx == state.currentParagraphIndex
+                    val isFiltered = idx in state.filteredParagraphIndices
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1039,10 +1072,31 @@ private fun TomatoFollowAlongLyricsStage(
                             .background(
                                 if (isCurrent) Color.White.copy(alpha = 0.14f) else Color.Transparent
                             )
-                            .clickable { onJumpParagraph(idx) }
+                            .clickable(enabled = !isFiltered) { onJumpParagraph(idx) }
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
-                        if (isCurrent &&
+                        if (isFiltered) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "已净化",
+                                    color = MewcpBellGold.copy(alpha = 0.85f),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = para,
+                                    color = Color.White.copy(alpha = 0.30f),
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        } else if (isCurrent &&
                             state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO &&
                             state.activeHighlightEnd > state.activeHighlightStart &&
                             state.activeHighlightEnd <= para.length

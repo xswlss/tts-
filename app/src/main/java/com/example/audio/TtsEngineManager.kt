@@ -357,7 +357,8 @@ class TtsEngineManager(private val context: Context) {
         onPositionTick: (Long, Long) -> Unit,
         onBufferingChanged: (Boolean) -> Unit,
         onChapterDone: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        cleanupSignature: String = ""
     ) {
         stopCurrent()
         val prosody = resolveProsody(prefs)
@@ -368,7 +369,7 @@ class TtsEngineManager(private val context: Context) {
         }
 
         val sessionId = edgeSessionIdGen.incrementAndGet()
-        val chapterKey = edgeChapterCacheKey(bookId, chapterIndex, paragraphs, prefs, prosody)
+        val chapterKey = edgeChapterCacheKey(bookId, chapterIndex, paragraphs, prefs, prosody, cleanupSignature)
         val chapterDir = File(edgeChapterCacheDir, chapterKey).apply { mkdirs() }
         val durations = LongArray(plan.size) { plan[it].estimatedDurationMs }
         val chunkFiles = arrayOfNulls<File>(plan.size)
@@ -1381,13 +1382,17 @@ class TtsEngineManager(private val context: Context) {
         chapterIndex: Int,
         paragraphs: List<String>,
         prefs: AppPreferences,
-        prosody: ResolvedEdgeProsody
+        prosody: ResolvedEdgeProsody,
+        cleanupSignature: String = ""
     ): String {
-        // Keyed on FULL normalized chapter content SHA-256 (NOT chapterIndex!) so:
-        // - any single character edit invalidates the old Edge audio cache immediately;
+        // Keyed on FULL normalized spoken chapter content SHA-256 (NOT chapterIndex!) plus optional
+        // cleanup signature so:
+        // - any single character edit or cleanup rule toggle invalidates the old Edge audio cache immediately;
+        // - cleanup disabled keeps the exact legacy key format;
         // - chapter insertion/deletion/reordering with unchanged text reuses the valid cache.
         val contentFingerprint = ChapterContentFingerprint.computeFromParagraphs(paragraphs).orEmpty()
-        val raw = "$bookId|$contentFingerprint|${prefs.neuralVoiceId}|${prosody.azureStyle}|${prosody.styleIntensity}|${prosody.rateAttr}|${prosody.pitchAttr}|${prosody.volumeAttr}"
+        val sigPart = if (cleanupSignature.isNotBlank()) "|cleanup:$cleanupSignature" else ""
+        val raw = "$bookId|$contentFingerprint$sigPart|${prefs.neuralVoiceId}|${prosody.azureStyle}|${prosody.styleIntensity}|${prosody.rateAttr}|${prosody.pitchAttr}|${prosody.volumeAttr}"
         val md = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return md.joinToString("") { "%02x".format(it) }.take(32)
     }
