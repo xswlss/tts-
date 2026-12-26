@@ -46,7 +46,7 @@ class OfflineAudioUnitTest {
             currentParagraphIndex = 0
         )
         db.bookDao().upsertBook(book)
-        db.chapterDao().upsertChapters(
+        db.chapterDao().insertChapters(
             listOf(
                 ChapterEntity(
                     bookId = "b_off",
@@ -235,7 +235,7 @@ class OfflineAudioUnitTest {
         prefs.updateTtsSettings(engineType = TtsEngineType.EDGE_TTS_PROXY, neuralVoiceId = "zh-CN-XiaoxiaoNeural")
         val longBody = "第一段山雨欲来风满楼。".repeat(20) + "\n" + "第二段林舟推开木门。".repeat(25)
         db.bookDao().upsertBook(BookEntity(id = "b_rep", title = "修复测试", author = "作者", totalChapters = 1))
-        db.chapterDao().upsertChapters(
+        db.chapterDao().insertChapters(
             listOf(ChapterEntity(bookId = "b_rep", chapterIndex = 0, title = "第一章", content = longBody, isCached = true))
         )
 
