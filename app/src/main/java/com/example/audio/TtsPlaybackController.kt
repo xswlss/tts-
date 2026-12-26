@@ -48,7 +48,9 @@ data class ChapterCraftInfo(
     val ttsModelId: String = "",
     val ttsModelLabel: String = "",
     val isCloudApproved: Boolean = false,
-    val isLocalOnlyBook: Boolean = false
+    val isLocalOnlyBook: Boolean = false,
+    val multiVoiceActive: Boolean = false,
+    val activeSpeakerName: String? = null
 )
 
 class TtsPlaybackController(
@@ -883,13 +885,14 @@ class TtsPlaybackController(
             }
 
             val realtimeOverride = preferRealtimeOverrideBookChapter == (bookId to chapterIndex)
+            val isMvEnabled = prefs.multiVoiceConfig.isEnabledForBook(bookId)
             // Tier 0: Verified Persistent Offline Package (zero network calls!)
             val offlinePkg = offlineAudioManager?.resolveReadyPackage(
                 bookId = bookId,
                 rawContent = chapter.content.orEmpty(),
                 spokenContentHash = prepared.spokenContentFingerprint.orEmpty(),
                 prefs = prefs,
-                isMultiVoice = false
+                isMultiVoice = isMvEnabled
             )
             if (offlinePkg != null && myVersion == playbackLoadVersion.get()) {
                 activeOfflineChapter = offlinePkg
@@ -924,7 +927,9 @@ class TtsPlaybackController(
                         audioDurationMs = totalDur,
                         isPlaying = autoStart,
                         isBuffering = false,
-                        activeSourceBadge = "离线听书（免流量）",
+                        activeSourceBadge = if (isMvEnabled) "离线多角色听书（免流量）" else "离线听书（免流量）",
+                        multiVoiceActive = isMvEnabled,
+                        activeSpeakerName = if (isMvEnabled) "多角色" else null,
                         errorMessage = null
                     )
                 }

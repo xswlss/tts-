@@ -20,7 +20,9 @@ import java.util.Locale
         ReadingStatsEntity::class,
         ReadingActivitySessionEntity::class,
         OfflineAudioPackageEntity::class,
-        OfflineDownloadTaskEntity::class
+        OfflineDownloadTaskEntity::class,
+        BookVoiceRoleEntity::class,
+        ChapterMultiVoiceCacheEntity::class
     ],
     version = AppDatabase.DB_VERSION,
     exportSchema = false
@@ -32,10 +34,11 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun readingStatsDao(): ReadingStatsDao
     abstract fun readingActivityDao(): ReadingActivityDao
     abstract fun offlineAudioDao(): OfflineAudioDao
+    abstract fun multiVoiceDao(): MultiVoiceDao
 
     companion object {
         const val DB_NAME = "ai_free_audiobook.db"
-        const val DB_VERSION = 8
+        const val DB_VERSION = 9
         private const val MAX_DB_BACKUPS = 3
 
         @Volatile
@@ -178,6 +181,43 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS book_voice_roles (
+                        roleId TEXT NOT NULL PRIMARY KEY,
+                        bookId TEXT NOT NULL,
+                        canonicalName TEXT NOT NULL,
+                        aliasesJson TEXT NOT NULL,
+                        voiceId TEXT NOT NULL,
+                        speechRateDelta INTEGER NOT NULL,
+                        pitchDelta INTEGER NOT NULL,
+                        isNarrator INTEGER NOT NULL,
+                        isUnknownDialogue INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_book_voice_roles_bookId ON book_voice_roles(bookId)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS chapter_multi_voice_cache (
+                        cacheKey TEXT NOT NULL PRIMARY KEY,
+                        bookId TEXT NOT NULL,
+                        chapterHash TEXT NOT NULL,
+                        configSignature TEXT NOT NULL,
+                        assignmentsJson TEXT NOT NULL,
+                        manualOverridesJson TEXT NOT NULL,
+                        updatedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chapter_multi_voice_cache_bookId ON chapter_multi_voice_cache(bookId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chapter_multi_voice_cache_bookId_chapterHash ON chapter_multi_voice_cache(bookId, chapterHash)")
+            }
+        }
+
         internal fun backupDatabaseIfUpgradeNeeded(
             dbFile: File,
             backupDir: File,
@@ -267,7 +307,7 @@ abstract class AppDatabase : RoomDatabase() {
                         AppDatabase::class.java,
                         DB_NAME
                     )
-                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                         .build()
                         .also { INSTANCE = it }
                 }

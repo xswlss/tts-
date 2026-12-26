@@ -1395,6 +1395,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    val multiVoiceOrchestrator: com.example.audio.multivoice.MultiVoiceOrchestrator by lazy {
+        com.example.audio.multivoice.MultiVoiceOrchestrator(
+            multiVoiceDao = app.database.multiVoiceDao(),
+            aiClient = com.example.audio.multivoice.AiSpeakerAttributionClient(
+                authProvider = {
+                    val cfg = runCatching { app.agentConfigStore.config.value }.getOrNull() ?: return@AiSpeakerAttributionClient null
+                    val key = cfg.apiKey.trim()
+                    if (key.isEmpty()) null
+                    else com.example.audio.multivoice.AiProviderAuth(
+                        baseUrl = cfg.baseUrl.trim(),
+                        apiKey = key,
+                        model = cfg.model.trim()
+                    )
+                }
+            )
+        ).also { orch ->
+            offlineAudioManager.multiVoicePlanHook = { bookId, chIdx, rawTitle, rawParas, prefs ->
+                if (!prefs.multiVoiceConfig.isEnabledForBook(bookId)) {
+                    Triple(emptyList(), emptyMap(), null)
+                } else {
+                    val hash = com.example.data.local.ChapterContentFingerprint.compute(rawParas.joinToString("\n")).orEmpty()
+                    val mv = orch.prepareChapterPlan(bookId, rawTitle, rawParas, hash, prefs)
+                    val payload = com.example.audio.multivoice.MultiVoiceChapterPlanner.toOfflineHookPayload(mv.chunks, prefs.edgeTtsRatePercent)
+                    Triple(payload.first, payload.second, payload.third)
+                }
+            }
+        }
+    }
+
+    fun updateMultiVoiceConfig(config: com.example.audio.multivoice.MultiVoiceConfig) {
+        viewModelScope.launch {
+            repository.preferences.updateMultiVoiceConfig(config)
+        }
+    }
+
+    suspend fun loadMultiVoiceRoles(bookId: String): List<com.example.audio.multivoice.VoiceRoleProfile> {
+        val cfg = prefs.value.multiVoiceConfig
+        return multiVoiceOrchestrator.getRolesForBook(bookId, cfg)
+    }
+
+    fun updateMultiVoiceRoleVoice(bookId: String, roleId: String, newVoiceId: String) {
+        viewModelScope.launch {
+            multiVoiceOrchestrator.updateRoleVoice(bookId, roleId, newVoiceId)
+            _snackbarMessage.value = "已更新角色音色（仅重做该角色分块）"
+        }
+    }
+
+    fun resetMultiVoiceRoles(bookId: String) {
+        viewModelScope.launch {
+            multiVoiceOrchestrator.resetBookRoles(bookId, prefs.value.multiVoiceConfig)
+            _snackbarMessage.value = "已重置本书角色表"
+        }
+    }
+
     suspend fun loadPreviewChapterForCleanup(
         preferredBookId: String? = null,
         preferredChapterIndex: Int? = null

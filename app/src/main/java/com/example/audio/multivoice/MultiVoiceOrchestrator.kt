@@ -1,0 +1,260 @@
+package com.example.audio.multivoice
+
+import com.example.audio.cleanup.SmartSegmentationConfig
+import com.example.audio.cleanup.SpeechTextPipeline
+import com.example.audio.cleanup.TextCleanupConfig
+import com.example.data.local.AppPreferences
+import com.example.data.local.BookVoiceRoleEntity
+import com.example.data.local.ChapterMultiVoiceCacheEntity
+import com.example.data.local.MultiVoiceDao
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+
+data class PreparedMultiVoiceChapter(
+    val bookId: String,
+    val chapterHash: String,
+    val roles: List<VoiceRoleProfile>,
+    val utterances: List<MultiVoiceUtterance>,
+    val chunks: List<MultiVoiceChunkPlan>,
+    val aiFallbackNotice: String? = null
+)
+
+/**
+ * Coordinates per-book character registries, manual overrides, optional AI speaker attribution
+ * with strict validation & caching, and granular per-chunk audio caching so changing one
+ * character's voice ONLY re-synthesizes chunks spoken by that character.
+ */
+class MultiVoiceOrchestrator(
+    private val multiVoiceDao: MultiVoiceDao,
+    private val aiClient: AiSpeakerAttributionClient? = null,
+    private val attributionEngine: MultiVoiceAttributionEngine = MultiVoiceAttributionEngine(),
+    private val pipeline: SpeechTextPipeline = SpeechTextPipeline()
+) {
+    private val gson = Gson()
+    private val stringListType = object : TypeToken<List<String>>() {}.type
+    private val overrideMapType = object : TypeToken<Map<String, String>>() {}.type
+    private val aiMapType = object : TypeToken<Map<String, List<Any>>>() {}.type
+
+    // Granular per-chunk synthesized byte cache keyed by MultiVoiceChapterPlanner.chunkCacheKey(...)
+    private val chunkAudioCache = ConcurrentHashMap<String, ByteArray>()
+
+    suspend fun getRolesForBook(bookId: String, config: MultiVoiceConfig): List<VoiceRoleProfile> =
+        withContext(Dispatchers.IO) {
+            val existing = multiVoiceDao.getRolesForBookOnce(bookId).map { it.toProfile() }
+            if (existing.isNotEmpty()) return@withContext existing
+            val defaults = listOf(
+                VoiceRoleProfile.defaultNarrator(bookId, config.narratorVoiceId),
+                VoiceRoleProfile.defaultUnknownDialogue(bookId, config.fallbackDialogueVoiceId)
+            )
+            multiVoiceDao.upsertRoles(defaults.map { it.toEntity() })
+            defaults
+        }
+
+    suspend fun prepareChapterPlan(
+        bookId: String,
+        rawTitle: String,
+        rawParagraphs: List<String>,
+        chapterHash: String,
+        prefs: AppPreferences,
+        maxChunkChars: Int = 360
+    ): PreparedMultiVoiceChapter = withContext(Dispatchers.IO) {
+        val mvConfig = prefs.multiVoiceConfig
+        val segCfg = if (prefs.smartSegmentationConfig.enabled) {
+            prefs.smartSegmentationConfig
+        } else {
+            SmartSegmentationConfig(enabled = true)
+        }
+        // Run cleanup + segmentation FIRST without pronunciation substitutions so real character names stay intact
+        val readablePrepared = pipeline.prepareChapter(
+            rawTitle = rawTitle,
+            rawParagraphs = rawParagraphs,
+            config = prefs.textCleanupConfig,
+            bookId = bookId,
+            pronunciationConfig = com.example.audio.cleanup.PronunciationConfig(enabled = false),
+            segmentationConfig = segCfg
+        )
+        val segments = readablePrepared.utteranceSegments
+        val existingRoles = getRolesForBook(bookId, mvConfig)
+
+        val cacheKey = sha256("mv_cache|$bookId|$chapterHash|${mvConfig.configSignature(bookId)}").take(24)
+        val cachedEntry = multiVoiceDao.getChapterCache(cacheKey)
+        val manualOverrides = parseOverrides(cachedEntry?.manualOverridesJson)
+
+        var aiAssignments: Map<Int, Pair<String, Float>>? = parseAiAssignments(cachedEntry?.assignmentsJson)
+        var fallbackNotice: String? = null
+
+        if (mvConfig.recognitionMode == MultiVoiceRecognitionMode.AI_ASSISTED && aiAssignments == null && aiClient != null) {
+            val aiResp = aiClient.identifySpeakers(bookId, segments, existingRoles, mvConfig)
+            if (aiResp.success) {
+                aiAssignments = aiResp.assignments
+                multiVoiceDao.upsertChapterCache(
+                    ChapterMultiVoiceCacheEntity(
+                        cacheKey = cacheKey,
+                        bookId = bookId,
+                        chapterHash = chapterHash,
+                        configSignature = mvConfig.configSignature(bookId),
+                        assignmentsJson = serializeAiAssignments(aiResp.assignments),
+                        manualOverridesJson = serializeOverrides(manualOverrides)
+                    )
+                )
+            } else {
+                fallbackNotice = aiResp.fallbackReason
+            }
+        }
+
+        val attr = attributionEngine.attribute(
+            bookId = bookId,
+            segments = segments,
+            existingRoles = existingRoles,
+            config = mvConfig,
+            manualOverrides = manualOverrides,
+            aiAssignments = aiAssignments
+        )
+
+        // Persist newly discovered roles strictly scoped to this bookId
+        val roleEntities = attr.discoveredRoles.map { it.toEntity() }
+        multiVoiceDao.upsertRoles(roleEntities)
+
+        val chunks = MultiVoiceChapterPlanner.buildMultiVoicePlan(attr.utterances, maxChunkChars = maxChunkChars)
+        PreparedMultiVoiceChapter(
+            bookId = bookId,
+            chapterHash = chapterHash,
+            roles = attr.discoveredRoles,
+            utterances = attr.utterances,
+            chunks = chunks,
+            aiFallbackNotice = fallbackNotice
+        )
+    }
+
+    suspend fun synthesizeChunksWithGranularCache(
+        chunks: List<MultiVoiceChunkPlan>,
+        synthesizeFn: suspend (MultiVoiceChunkPlan) -> ByteArray
+    ): List<Pair<MultiVoiceChunkPlan, ByteArray>> = withContext(Dispatchers.IO) {
+        chunks.map { chunk ->
+            val cached = chunkAudioCache[chunk.cacheKey]
+            val bytes = if (cached != null) {
+                cached
+            } else {
+                synthesizeFn(chunk).also { chunkAudioCache[chunk.cacheKey] = it }
+            }
+            chunk to bytes
+        }
+    }
+
+    fun clearChunkCache() {
+        chunkAudioCache.clear()
+    }
+
+    suspend fun updateRoleVoice(bookId: String, roleId: String, newVoiceId: String) = withContext(Dispatchers.IO) {
+        val roles = multiVoiceDao.getRolesForBookOnce(bookId)
+        val target = roles.firstOrNull { it.roleId == roleId } ?: return@withContext
+        multiVoiceDao.upsertRole(target.copy(voiceId = newVoiceId, updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun mergeRoleAlias(bookId: String, targetRoleId: String, aliasName: String) = withContext(Dispatchers.IO) {
+        val clean = aliasName.trim()
+        if (clean.isEmpty()) return@withContext
+        val roles = multiVoiceDao.getRolesForBookOnce(bookId)
+        val target = roles.firstOrNull { it.roleId == targetRoleId } ?: return@withContext
+        val aliases = parseAliases(target.aliasesJson).toMutableList()
+        if (clean !in aliases && clean != target.canonicalName) {
+            aliases.add(clean)
+        }
+        multiVoiceDao.upsertRole(target.copy(aliasesJson = gson.toJson(aliases), updatedAt = System.currentTimeMillis()))
+        // Remove duplicate separate role if alias had been auto-created under that name
+        val dup = roles.firstOrNull { !it.isNarrator && !it.isUnknownDialogue && it.roleId != targetRoleId && it.canonicalName == clean }
+        if (dup != null) {
+            multiVoiceDao.deleteRole(dup.roleId)
+        }
+    }
+
+    suspend fun setManualOverride(
+        bookId: String,
+        chapterHash: String,
+        config: MultiVoiceConfig,
+        segmentId: Int,
+        roleId: String
+    ) = withContext(Dispatchers.IO) {
+        val cacheKey = sha256("mv_cache|$bookId|$chapterHash|${config.configSignature(bookId)}").take(24)
+        val existing = multiVoiceDao.getChapterCache(cacheKey)
+        val overrides = parseOverrides(existing?.manualOverridesJson).toMutableMap()
+        overrides[segmentId] = roleId
+        multiVoiceDao.upsertChapterCache(
+            ChapterMultiVoiceCacheEntity(
+                cacheKey = cacheKey,
+                bookId = bookId,
+                chapterHash = chapterHash,
+                configSignature = config.configSignature(bookId),
+                assignmentsJson = existing?.assignmentsJson ?: "{}",
+                manualOverridesJson = serializeOverrides(overrides),
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun resetBookRoles(bookId: String, config: MultiVoiceConfig) = withContext(Dispatchers.IO) {
+        multiVoiceDao.deleteRolesForBook(bookId)
+        multiVoiceDao.deleteCacheForBook(bookId)
+        getRolesForBook(bookId, config)
+    }
+
+    private fun parseAliases(json: String?): List<String> =
+        if (json.isNullOrBlank()) emptyList()
+        else runCatching { gson.fromJson<List<String>>(json, stringListType) ?: emptyList() }.getOrDefault(emptyList())
+
+    private fun parseOverrides(json: String?): Map<Int, String> {
+        if (json.isNullOrBlank() || json == "{}") return emptyMap()
+        return runCatching {
+            val raw: Map<String, String> = gson.fromJson(json, overrideMapType) ?: emptyMap()
+            raw.mapNotNull { (k, v) -> k.toIntOrNull()?.let { it to v } }.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun serializeOverrides(map: Map<Int, String>): String =
+        gson.toJson(map.mapKeys { it.key.toString() })
+
+    private fun parseAiAssignments(json: String?): Map<Int, Pair<String, Float>>? {
+        if (json.isNullOrBlank() || json == "{}") return null
+        return runCatching {
+            val raw: Map<String, List<Any>> = gson.fromJson(json, aiMapType) ?: return null
+            val out = LinkedHashMap<Int, Pair<String, Float>>()
+            for ((k, v) in raw) {
+                val id = k.toIntOrNull() ?: continue
+                val name = v.getOrNull(0)?.toString() ?: continue
+                val conf = (v.getOrNull(1) as? Number)?.toFloat() ?: 0.8f
+                out[id] = name to conf
+            }
+            if (out.isEmpty()) null else out
+        }.getOrNull()
+    }
+
+    private fun serializeAiAssignments(map: Map<Int, Pair<String, Float>>): String =
+        gson.toJson(map.entries.associate { it.key.toString() to listOf(it.value.first, it.value.second) })
+
+    private fun BookVoiceRoleEntity.toProfile() = VoiceRoleProfile(
+        roleId = roleId,
+        bookId = bookId,
+        canonicalName = canonicalName,
+        aliases = parseAliases(aliasesJson),
+        voiceId = voiceId,
+        speechRateDelta = speechRateDelta,
+        pitchDelta = pitchDelta,
+        isNarrator = isNarrator,
+        isUnknownDialogue = isUnknownDialogue
+    )
+
+    private fun VoiceRoleProfile.toEntity() = BookVoiceRoleEntity(
+        roleId = roleId,
+        bookId = bookId,
+        canonicalName = canonicalName,
+        aliasesJson = gson.toJson(aliases),
+        voiceId = voiceId,
+        speechRateDelta = speechRateDelta,
+        pitchDelta = pitchDelta,
+        isNarrator = isNarrator,
+        isUnknownDialogue = isUnknownDialogue
+    )
+}

@@ -375,3 +375,33 @@ interface OfflineAudioDao {
     @Query("DELETE FROM offline_download_tasks WHERE status IN ('COMPLETED', 'CANCELLED')")
     suspend fun clearFinishedTasks()
 }
+
+@Dao
+interface MultiVoiceDao {
+    @Query("SELECT * FROM book_voice_roles WHERE bookId = :bookId ORDER BY isNarrator DESC, isUnknownDialogue DESC, canonicalName ASC")
+    fun observeRolesForBook(bookId: String): Flow<List<BookVoiceRoleEntity>>
+
+    @Query("SELECT * FROM book_voice_roles WHERE bookId = :bookId ORDER BY isNarrator DESC, isUnknownDialogue DESC, canonicalName ASC")
+    suspend fun getRolesForBookOnce(bookId: String): List<BookVoiceRoleEntity>
+
+    @Upsert
+    suspend fun upsertRole(role: BookVoiceRoleEntity)
+
+    @Upsert
+    suspend fun upsertRoles(roles: List<BookVoiceRoleEntity>)
+
+    @Query("DELETE FROM book_voice_roles WHERE roleId = :roleId")
+    suspend fun deleteRole(roleId: String)
+
+    @Query("DELETE FROM book_voice_roles WHERE bookId = :bookId")
+    suspend fun deleteRolesForBook(bookId: String)
+
+    @Query("SELECT * FROM chapter_multi_voice_cache WHERE cacheKey = :cacheKey LIMIT 1")
+    suspend fun getChapterCache(cacheKey: String): ChapterMultiVoiceCacheEntity?
+
+    @Upsert
+    suspend fun upsertChapterCache(cache: ChapterMultiVoiceCacheEntity)
+
+    @Query("DELETE FROM chapter_multi_voice_cache WHERE bookId = :bookId")
+    suspend fun deleteCacheForBook(bookId: String)
+}

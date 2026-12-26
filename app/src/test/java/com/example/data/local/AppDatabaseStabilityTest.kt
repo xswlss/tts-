@@ -141,7 +141,8 @@ class AppDatabaseStabilityTest {
                     AppDatabase.MIGRATION_4_5,
                     AppDatabase.MIGRATION_5_6,
                     AppDatabase.MIGRATION_6_7,
-                    AppDatabase.MIGRATION_7_8
+                    AppDatabase.MIGRATION_7_8,
+                    AppDatabase.MIGRATION_8_9
                 )
                 .build()
 
@@ -306,7 +307,7 @@ class AppDatabaseStabilityTest {
 
             val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
-                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8)
+                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
                 .build()
             try {
                 val ch = migratedDb.chapterDao().getChapter("b_v2", 0)!!
@@ -352,7 +353,7 @@ class AppDatabaseStabilityTest {
             // Reopen DB and confirm v8 offline metadata persisted
             val reopened = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
-                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8)
+                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
                 .build()
             try {
                 val loadedPkg = reopened.offlineAudioDao().getPackage("pkg_test_1")
@@ -361,6 +362,31 @@ class AppDatabaseStabilityTest {
                 assertEquals(1024L, loadedPkg.totalBytes)
                 assertEquals(1, reopened.offlineAudioDao().getAllTasksOnce().size)
                 assertEquals("旧版测试书", reopened.bookDao().getBookById("b_v2")!!.title)
+
+                // Verify v9 multi-voice tables persist across reopen
+                reopened.multiVoiceDao().upsertRole(
+                    BookVoiceRoleEntity(
+                        roleId = "role_b_v2_linzhou",
+                        bookId = "b_v2",
+                        canonicalName = "林舟",
+                        aliasesJson = """["小舟"]""",
+                        voiceId = "zh-CN-YunyangNeural"
+                    )
+                )
+                reopened.multiVoiceDao().upsertChapterCache(
+                    ChapterMultiVoiceCacheEntity(
+                        cacheKey = "mv_k_1",
+                        bookId = "b_v2",
+                        chapterHash = "ch_hash",
+                        configSignature = "sig",
+                        assignmentsJson = """{"0":["林舟",0.9]}""",
+                        manualOverridesJson = """{"1":"role_b_v2_linzhou"}"""
+                    )
+                )
+                val savedRoles = reopened.multiVoiceDao().getRolesForBookOnce("b_v2")
+                assertEquals(1, savedRoles.size)
+                assertEquals("林舟", savedRoles.first().canonicalName)
+                assertNotNull(reopened.multiVoiceDao().getChapterCache("mv_k_1"))
             } finally {
                 reopened.close()
             }

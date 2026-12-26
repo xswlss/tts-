@@ -90,6 +90,7 @@ import com.example.ui.screens.AudioSynthStudioScreen
 import com.example.ui.screens.BookshelfScreen
 import com.example.ui.screens.McpConnectScreen
 import com.example.ui.screens.MeScreen
+import com.example.ui.screens.MultiVoiceSettingsScreen
 import com.example.ui.screens.OfflineAudioScreen
 import com.example.ui.screens.PronunciationSettingsScreen
 import com.example.ui.screens.ReaderScreen
@@ -111,6 +112,7 @@ private const val ROUTE_TEXT_CLEANUP_SETTINGS = "settings/tts/cleanup"
 private const val ROUTE_PRONUNCIATION_SETTINGS = "settings/tts/pronunciation"
 private const val ROUTE_SMART_SEGMENTATION_SETTINGS = "settings/tts/segmentation"
 private const val ROUTE_OFFLINE_AUDIO = "settings/offline_audio"
+private const val ROUTE_MULTI_VOICE_SETTINGS = "settings/tts/multivoice"
 private const val ROUTE_AUDIO_STUDIO = "studio/audio"
 private const val ROUTE_IMPORT_SETTINGS = "settings/import"
 private const val ROUTE_AGENT_CHAT = "agent/chat"
@@ -406,6 +408,9 @@ private fun AiFreeAudioBookRoot(
                                     onOpenOfflineAudio = {
                                         navController.navigate(ROUTE_OFFLINE_AUDIO) { launchSingleTop = true }
                                     },
+                                    onOpenMultiVoice = {
+                                        navController.navigate(ROUTE_MULTI_VOICE_SETTINGS) { launchSingleTop = true }
+                                    },
                                     onOpenTtsSettings = {
                                         navController.navigate(ROUTE_TTS_SETTINGS) { launchSingleTop = true }
                                     },
@@ -534,6 +539,13 @@ private fun AiFreeAudioBookRoot(
 
         composable(ROUTE_OFFLINE_AUDIO) {
             OfflineAudioScreen(
+                viewModel = mainViewModel,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(ROUTE_MULTI_VOICE_SETTINGS) {
+            MultiVoiceSettingsScreen(
                 viewModel = mainViewModel,
                 onBack = { navController.popBackStack() }
             )

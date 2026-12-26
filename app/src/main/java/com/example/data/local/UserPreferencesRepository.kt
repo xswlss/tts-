@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import com.example.audio.cleanup.PronunciationConfig
 import com.example.audio.cleanup.SmartSegmentationConfig
+import com.example.audio.multivoice.MultiVoiceConfig
 import com.example.audio.cleanup.TextCleanupConfig
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -75,6 +76,7 @@ data class AppPreferences(
     val textCleanupConfig: TextCleanupConfig = TextCleanupConfig(),
     val pronunciationConfig: PronunciationConfig = PronunciationConfig(),
     val smartSegmentationConfig: SmartSegmentationConfig = SmartSegmentationConfig(),
+    val multiVoiceConfig: MultiVoiceConfig = MultiVoiceConfig(),
     // Cloud server & per-device approval credentials
     val mcpServerUrl: String = "",
     val mcpAuthToken: String = "",
@@ -154,6 +156,7 @@ class UserPreferencesRepository(private val context: Context) {
         val TEXT_CLEANUP_CONFIG = stringPreferencesKey("text_cleanup_config_json")
         val PRONUNCIATION_CONFIG = stringPreferencesKey("pronunciation_config_json")
         val SMART_SEGMENTATION_CONFIG = stringPreferencesKey("smart_segmentation_config_json")
+        val MULTI_VOICE_CONFIG = stringPreferencesKey("multi_voice_config_json")
 
         val MCP_URL = stringPreferencesKey("mcp_server_url")
         val MCP_TOKEN = stringPreferencesKey("mcp_auth_token")
@@ -224,6 +227,7 @@ class UserPreferencesRepository(private val context: Context) {
             textCleanupConfig = TextCleanupConfig.fromJson(prefs[Keys.TEXT_CLEANUP_CONFIG]),
             pronunciationConfig = PronunciationConfig.fromJson(prefs[Keys.PRONUNCIATION_CONFIG]),
             smartSegmentationConfig = SmartSegmentationConfig.fromJson(prefs[Keys.SMART_SEGMENTATION_CONFIG]),
+            multiVoiceConfig = MultiVoiceConfig.fromJson(prefs[Keys.MULTI_VOICE_CONFIG]),
             mcpServerUrl = prefs[Keys.MCP_URL] ?: "",
             mcpAuthToken = prefs[Keys.MCP_TOKEN] ?: "",
             deviceId = prefs[Keys.DEVICE_ID] ?: "",
@@ -494,6 +498,18 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun resetSmartSegmentationConfig() {
         context.appDataStore.edit { prefs ->
             prefs[Keys.SMART_SEGMENTATION_CONFIG] = SmartSegmentationConfig().toJson()
+        }
+    }
+
+    suspend fun updateMultiVoiceConfig(config: MultiVoiceConfig) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.MULTI_VOICE_CONFIG] = config.toJson()
+        }
+    }
+
+    suspend fun resetMultiVoiceConfig() {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.MULTI_VOICE_CONFIG] = MultiVoiceConfig().toJson()
         }
     }
 

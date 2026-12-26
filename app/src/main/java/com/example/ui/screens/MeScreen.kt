@@ -80,6 +80,7 @@ fun MeScreen(
     onOpenAgentSettings: () -> Unit = {},
     onOpenAudioStudio: () -> Unit = {},
     onOpenOfflineAudio: () -> Unit = {},
+    onOpenMultiVoice: () -> Unit = {},
     onOpenTtsSettings: () -> Unit,
     onOpenImportSettings: () -> Unit,
     onOpenAnalytics: (originBounds: Rect?) -> Unit = {},
@@ -331,6 +332,19 @@ fun MeScreen(
                         title = "离线听书与缓存",
                         onClick = onOpenOfflineAudio,
                         testTag = "me_open_offline_audio"
+                    )
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+
+                    SettingsNavigationRow(
+                        icon = Icons.Filled.Tune,
+                        title = "AI 多角色有声书",
+                        trailingValue = if (prefs.multiVoiceConfig.enabled) "已启用" else "已关闭",
+                        onClick = onOpenMultiVoice,
+                        testTag = "me_open_multi_voice"
                     )
                 }
             }

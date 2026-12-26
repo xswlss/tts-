@@ -564,3 +564,37 @@ data class OfflineDownloadTaskEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+@Entity(
+    tableName = "book_voice_roles",
+    indices = [Index(value = ["bookId"])]
+)
+data class BookVoiceRoleEntity(
+    @PrimaryKey val roleId: String,
+    val bookId: String,
+    val canonicalName: String,
+    val aliasesJson: String = "[]",
+    val voiceId: String,
+    val speechRateDelta: Int = 0,
+    val pitchDelta: Int = 0,
+    val isNarrator: Boolean = false,
+    val isUnknownDialogue: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "chapter_multi_voice_cache",
+    indices = [
+        Index(value = ["bookId"]),
+        Index(value = ["bookId", "chapterHash"])
+    ]
+)
+data class ChapterMultiVoiceCacheEntity(
+    @PrimaryKey val cacheKey: String,
+    val bookId: String,
+    val chapterHash: String,
+    val configSignature: String,
+    val assignmentsJson: String = "{}",
+    val manualOverridesJson: String = "{}",
+    val updatedAt: Long = System.currentTimeMillis()
+)
