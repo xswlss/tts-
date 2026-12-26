@@ -1,5 +1,13 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -80,15 +88,18 @@ import com.example.data.local.BookEntity
 import com.example.data.local.CloudTtsModels
 import com.example.data.network.ColabUsageStatusDto
 import com.example.data.repository.BookRepository
+import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.AudioOrderTab
 import com.example.ui.components.BookCoverCard
 import com.example.ui.components.ChapterAudioWorkbenchSheet
 import com.example.ui.components.ColabTelemetryDetailSheet
 import com.example.ui.components.ModelAndEnginePickerSheet
 import com.example.ui.components.OrderStyleJobCard
+import com.example.ui.components.SlidingSegmentedControl
 import com.example.ui.components.StudioBookPickerSheet
 import com.example.ui.components.matchesOrderTab
 import com.example.ui.components.menuButtonMotion
+import com.example.ui.components.pressScaleFeedback
 import com.example.ui.components.rememberSecondaryEntranceDriver
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.MewcpBellGold
@@ -99,6 +110,7 @@ import com.example.ui.viewmodel.MainViewModel
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 private val DangerRed = Color(0xFFD32F2F)
 private val Qwen3Accent = Color(0xFF2E7D32)
@@ -453,159 +465,176 @@ fun AudioSynthStudioScreen(
             Spacer(Modifier.height(12.dp))
 
             // 3. Tab Body
-            when (primaryTab) {
-                StudioPrimaryTab.CREATE -> {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        if (cloudBooks.isEmpty()) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "书架暂无云端书籍，请先在书架同步云端小说后再发起压制。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(18.dp)
-                                )
-                            }
-                        } else if (selectedBook != null) {
-                            // Card 1: Clean Book Card with per-model progress bar
-                            CompactBookHeroCard(
-                                book = selectedBook,
-                                audioStatus = selectedAudioStatus,
-                                onChangeBook = { showBookPicker = true }
-                            )
-
-                            // Card 2: Chapter Range Card + Scheme C Chapter Workbench Entry
-                            CompactChapterSelectionCard(
-                                book = selectedBook,
-                                audioStatus = selectedAudioStatus,
-                                startChapterIndex = startChapterIndex,
-                                desiredCount = desiredCount,
-                                recommendationCount = recommendation.recommendedCount,
-                                remainingMissingCount = rangeBatchPlan.remainingMissingCount,
-                                skippedInRangeCount = rangeBatchPlan.skippedInRange.size,
-                                effectiveTargets = effectiveTargets,
-                                isCustomMode = customSelectedIndices != null,
-                                isLoadingStatus = isLoadingAudioStatus,
-                                onSelectPresetCount = { cnt ->
-                                    customSelectedIndices = null
-                                    desiredCount = cnt
-                                },
-                                onResetCustom = { customSelectedIndices = null },
-                                onOpenCustomCountDialog = { showCustomCountDialog = true },
-                                onOpenWorkbench = { showChapterWorkbench = true }
-                            )
-
-                            // Card 3: Single-Line Model & Voice Card (opens clean picker sheet)
-                            CompactModelSummaryCard(
-                                selectedTtsModel = selectedTtsModel,
-                                enginePreference = enginePreference,
-                                onClick = { showModelPicker = true }
-                            )
-                        }
-
-                        Spacer(Modifier.height(12.dp))
-                    }
-                }
-
-                StudioPrimaryTab.QUEUE -> {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                    ) {
-                        // Filter row + Clear button
-                        Row(
+            AnimatedContent(
+                targetState = primaryTab,
+                transitionSpec = {
+                    val forward = targetState.ordinal > initialState.ordinal
+                    (slideInHorizontally(
+                        animationSpec = tween(AppMotionSpec.TAB_SWITCH_MS, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                        initialOffsetX = { w -> ((if (forward) 1 else -1) * w * 0.08f).roundToInt() }
+                    ) + fadeIn(tween(AppMotionSpec.TAB_SWITCH_MS))) togetherWith
+                        (slideOutHorizontally(
+                            animationSpec = tween(180, easing = AppMotionSpec.EMPHASIZED_ACCEL),
+                            targetOffsetX = { w -> ((if (forward) -1 else 1) * w * 0.05f).roundToInt() }
+                        ) + fadeOut(tween(150)))
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                label = "studio_tab_content"
+            ) { currentTab ->
+                when (currentTab) {
+                    StudioPrimaryTab.CREATE -> {
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
                                 .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                AudioOrderTab.entries.forEach { tab ->
-                                    val count = tabCounts[tab] ?: 0
-                                    val isSel = selectedOrderTab == tab
-                                    FilterChip(
-                                        selected = isSel,
-                                        onClick = { selectedOrderTab = tab },
-                                        label = {
-                                            Text(
-                                                text = "${tab.label} $count",
-                                                fontSize = 12.sp,
-                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
-                                            )
-                                        },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MewcpMidnightBlue,
-                                            selectedLabelColor = Color.White
-                                        ),
-                                        modifier = Modifier.height(34.dp)
+                            if (cloudBooks.isEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "暂无云端书籍",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(18.dp)
                                     )
                                 }
-                            }
-                            if (clearableCount > 0) {
-                                IconButton(onClick = { showClearDialog = true }) {
-                                    Icon(
-                                        imageVector = Icons.Filled.DeleteSweep,
-                                        contentDescription = "清理记录",
-                                        tint = DangerRed,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                        }
+                            } else if (selectedBook != null) {
+                                // Card 1: Clean Book Card with per-model progress bar
+                                CompactBookHeroCard(
+                                    book = selectedBook,
+                                    audioStatus = selectedAudioStatus,
+                                    onChangeBook = { showBookPicker = true }
+                                )
 
-                        Spacer(Modifier.height(8.dp))
-
-                        if (filteredJobs.isEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(24.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = when (selectedOrderTab) {
-                                        AudioOrderTab.RUNNING -> "当前没有运行中或排队的压制任务"
-                                        AudioOrderTab.COMPLETED -> "暂无已完成的压制记录"
-                                        AudioOrderTab.FAILED -> "暂无失败或中断记录"
-                                        AudioOrderTab.ALL -> "暂无压制记录，切到「制作音频」即可发起"
+                                // Card 2: Chapter Range Card + Scheme C Chapter Workbench Entry
+                                CompactChapterSelectionCard(
+                                    book = selectedBook,
+                                    audioStatus = selectedAudioStatus,
+                                    startChapterIndex = startChapterIndex,
+                                    desiredCount = desiredCount,
+                                    recommendationCount = recommendation.recommendedCount,
+                                    remainingMissingCount = rangeBatchPlan.remainingMissingCount,
+                                    skippedInRangeCount = rangeBatchPlan.skippedInRange.size,
+                                    effectiveTargets = effectiveTargets,
+                                    isCustomMode = customSelectedIndices != null,
+                                    isLoadingStatus = isLoadingAudioStatus,
+                                    onSelectPresetCount = { cnt ->
+                                        customSelectedIndices = null
+                                        desiredCount = cnt
                                     },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    onResetCustom = { customSelectedIndices = null },
+                                    onOpenCustomCountDialog = { showCustomCountDialog = true },
+                                    onOpenWorkbench = { showChapterWorkbench = true }
+                                )
+
+                                // Card 3: Single-Line Model & Voice Card (opens clean picker sheet)
+                                CompactModelSummaryCard(
+                                    selectedTtsModel = selectedTtsModel,
+                                    enginePreference = enginePreference,
+                                    onClick = { showModelPicker = true }
                                 )
                             }
-                        } else {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+
+                            Spacer(Modifier.height(12.dp))
+                        }
+                    }
+
+                    StudioPrimaryTab.QUEUE -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .navigationBarsPadding()
+                        ) {
+                            // Filter row + Clear button
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                items(filteredJobs, key = { it.jobId }) { job ->
-                                    OrderStyleJobCard(
-                                        job = job,
-                                        isStopping = isStopping,
-                                        onStopJob = if (job.status == "running" || job.status == "pending" || job.status == "stalled") {
-                                            { viewModel.stopColabNow() }
-                                        } else null,
-                                        onDeleteJob = { viewModel.deleteAudioJob(job.jobId) }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    AudioOrderTab.entries.forEach { tab ->
+                                        val count = tabCounts[tab] ?: 0
+                                        val isSel = selectedOrderTab == tab
+                                        FilterChip(
+                                            selected = isSel,
+                                            onClick = { selectedOrderTab = tab },
+                                            label = {
+                                                Text(
+                                                    text = "${tab.label} $count",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
+                                                )
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = MewcpMidnightBlue,
+                                                selectedLabelColor = Color.White
+                                            ),
+                                            modifier = Modifier.height(34.dp)
+                                        )
+                                    }
+                                }
+                                if (clearableCount > 0) {
+                                    IconButton(onClick = { showClearDialog = true }) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DeleteSweep,
+                                            contentDescription = "清理记录",
+                                            tint = DangerRed,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+
+                            if (filteredJobs.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = when (selectedOrderTab) {
+                                            AudioOrderTab.RUNNING -> "暂无运行中任务"
+                                            AudioOrderTab.COMPLETED -> "暂无已完成记录"
+                                            AudioOrderTab.FAILED -> "暂无失败记录"
+                                            AudioOrderTab.ALL -> "暂无压制记录"
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                item { Spacer(Modifier.height(12.dp)) }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    items(filteredJobs, key = { it.jobId }) { job ->
+                                        OrderStyleJobCard(
+                                            job = job,
+                                            isStopping = isStopping,
+                                            onStopJob = if (job.status == "running" || job.status == "pending" || job.status == "stalled") {
+                                                { viewModel.stopColabNow() }
+                                            } else null,
+                                            onDeleteJob = { viewModel.deleteAudioJob(job.jobId) }
+                                        )
+                                    }
+                                    item { Spacer(Modifier.height(12.dp)) }
+                                }
                             }
                         }
                     }
@@ -780,6 +809,7 @@ private fun CompactColabStatusBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .pressScaleFeedback(pressedScale = 0.98f)
             .clip(RoundedCornerShape(14.dp))
             .background(Brush.horizontalGradient(listOf(MewcpMidnightBlue, Color(0xFF283B52))))
             .clickable(onClick = onOpenDetails)
@@ -853,60 +883,20 @@ private fun StudioSegmentedTabs(
     onSelectTab: (StudioPrimaryTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+    val queueBadge = if (runningJobsCount > 0) runningJobsCount else totalJobsCount
+    SlidingSegmentedControl(
+        items = StudioPrimaryTab.entries.map { it.label },
+        selectedIndex = selectedTab.ordinal,
+        onSelect = { onSelectTab(StudioPrimaryTab.entries[it]) },
+        height = 42.dp,
+        outerPadding = 4.dp,
+        cornerRadius = 12.dp,
+        selectedTextColor = MewcpMidnightBlue,
+        badgeCounts = listOf(0, queueBadge),
+        badgeActiveColor = if (runningJobsCount > 0) Qwen3Accent else MaterialTheme.colorScheme.outlineVariant,
+        itemTestTags = StudioPrimaryTab.entries.map { "studio_primary_tab_${it.name.lowercase()}" },
         modifier = modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            StudioPrimaryTab.entries.forEach { tab ->
-                val isSelected = selectedTab == tab
-                Surface(
-                    shape = RoundedCornerShape(9.dp),
-                    color = if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent,
-                    shadowElevation = if (isSelected) 1.dp else 0.dp,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(9.dp))
-                        .clickable { onSelectTab(tab) }
-                        .testTag("studio_primary_tab_${tab.name.lowercase()}")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(vertical = 9.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = tab.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isSelected) MewcpMidnightBlue else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (tab == StudioPrimaryTab.QUEUE && (runningJobsCount > 0 || totalJobsCount > 0)) {
-                            Spacer(Modifier.width(6.dp))
-                            Surface(
-                                shape = CircleShape,
-                                color = if (runningJobsCount > 0) Qwen3Accent else MaterialTheme.colorScheme.outlineVariant
-                            ) {
-                                Text(
-                                    text = if (runningJobsCount > 0) "$runningJobsCount" else "$totalJobsCount",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (runningJobsCount > 0) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    )
 }
 
 @Composable
@@ -931,8 +921,16 @@ private fun CompactBookHeroCard(
         }
         q3 to c2
     }
-    val q3Frac = (modelCounts.first.toFloat() / totalChapters).coerceIn(0f, 1f)
-    val c2Frac = (modelCounts.second.toFloat() / totalChapters).coerceIn(0f, 1f - q3Frac)
+    val q3Frac by animateFloatAsState(
+        targetValue = (modelCounts.first.toFloat() / totalChapters).coerceIn(0f, 1f),
+        animationSpec = tween(450, easing = AppMotionSpec.EMPHASIZED_DECEL),
+        label = "studio_q3_frac"
+    )
+    val c2Frac by animateFloatAsState(
+        targetValue = (modelCounts.second.toFloat() / totalChapters).coerceIn(0f, 1f - (modelCounts.first.toFloat() / totalChapters).coerceIn(0f, 1f)),
+        animationSpec = tween(450, easing = AppMotionSpec.EMPHASIZED_DECEL),
+        label = "studio_c2_frac"
+    )
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -940,6 +938,7 @@ private fun CompactBookHeroCard(
         shadowElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .pressScaleFeedback(pressedScale = 0.98f)
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onChangeBook)
             .testTag("studio_select_book_card")
@@ -1191,11 +1190,11 @@ private fun CompactChapterSelectionCard(
                         Spacer(Modifier.width(8.dp))
                     }
                     val summary = when {
-                        effectiveTargets.isEmpty() -> "第 ${startChapterIndex + 1} 章起均已压制或排队中，点右上角「章节地图」可调整起点或管理已压音频"
-                        isCustomMode -> "已在章节地图精准勾选 ${effectiveTargets.size} 章（第 ${effectiveTargets.first() + 1} ~ ${effectiveTargets.last() + 1} 章）"
+                        effectiveTargets.isEmpty() -> "第 ${startChapterIndex + 1} 章起均已就绪"
+                        isCustomMode -> "已选 ${effectiveTargets.size} 章（第 ${effectiveTargets.first() + 1} ~ ${effectiveTargets.last() + 1} 章）"
                         else -> {
-                            val skipPart = if (skippedInRangeCount > 0) " · 自动跳过 $skippedInRangeCount 章已压" else ""
-                            "将新压 ${effectiveTargets.size} 章（第 ${effectiveTargets.first() + 1} ~ ${effectiveTargets.last() + 1} 章）$skipPart"
+                            val skipPart = if (skippedInRangeCount > 0) " · 跳过 $skippedInRangeCount 章" else ""
+                            "新压 ${effectiveTargets.size} 章（第 ${effectiveTargets.first() + 1} ~ ${effectiveTargets.last() + 1} 章）$skipPart"
                         }
                     }
                     Text(
@@ -1247,6 +1246,7 @@ private fun CompactModelSummaryCard(
         shadowElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .pressScaleFeedback(pressedScale = 0.98f)
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
             .testTag("studio_model_summary_card")
@@ -1368,6 +1368,7 @@ private fun StudioStickyDispatchBar(
                     modifier = Modifier
                         .weight(1f)
                         .height(46.dp)
+                        .pressScaleFeedback(enabled = targetCount > 0 && !isCreating, pressedScale = 0.97f)
                         .testTag("studio_submit_job_button")
                 ) {
                     if (isCreating) {
@@ -1381,10 +1382,16 @@ private fun StudioStickyDispatchBar(
                     } else {
                         Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (targetCount == 0) "所选章节均已压制" else "开始压制 $targetCount 章",
-                            fontWeight = FontWeight.Bold
-                        )
+                        AnimatedContent(
+                            targetState = targetCount,
+                            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                            label = "studio_submit_count_text"
+                        ) { count ->
+                            Text(
+                                text = if (count == 0) "所选章节均已压制" else "开始压制 $count 章",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }

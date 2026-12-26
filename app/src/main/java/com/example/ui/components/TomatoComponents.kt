@@ -1,11 +1,17 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -121,6 +127,8 @@ fun BookCoverCard(
     modifier: Modifier = Modifier,
     wordCount: Long = 0L,
     sourceBadge: String? = null,
+    showWordCountBadge: Boolean = true,
+    showSourceBadge: Boolean = true,
     cornerRadius: Dp = 8.dp,
     preserveAspectRatio: Boolean = true,
     showShadow: Boolean = true
@@ -157,7 +165,7 @@ fun BookCoverCard(
             TypographicBookCover(title = title, author = author, colorSeed = colorSeed)
         }
 
-        if (wordCount > 0L) {
+        if (showWordCountBadge && wordCount > 0L) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -176,7 +184,7 @@ fun BookCoverCard(
             }
         }
 
-        if (!sourceBadge.isNullOrBlank()) {
+        if (showSourceBadge && !sourceBadge.isNullOrBlank()) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -330,6 +338,7 @@ fun FloatingMiniAudioBar(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp)
+            .pressScaleFeedback(pressedScale = 0.98f)
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onOpenPlayer)
             .testTag("mini_audio_bar"),
@@ -391,12 +400,21 @@ fun FloatingMiniAudioBar(
                             .background(TomatoGradientBrush),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (state.isPlaying) "暂停听书" else "继续听书",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        AnimatedContent(
+                            targetState = state.isPlaying,
+                            transitionSpec = {
+                                (scaleIn(initialScale = 0.72f, animationSpec = tween(160)) + fadeIn(tween(140))) togetherWith
+                                    (scaleOut(targetScale = 0.72f, animationSpec = tween(120)) + fadeOut(tween(120)))
+                            },
+                            label = "mini_play_pause_icon"
+                        ) { playing ->
+                            Icon(
+                                imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (playing) "暂停听书" else "继续听书",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -584,7 +602,7 @@ fun BookDetailAiSheet(
                             )
                         } else {
                             Text(
-                                text = "暂时还没有外部 AI 写回简评喵~ 可以在「MewCP」中连接 Cursor / Claude 自动试读前几章并调用 save_ai_book_review 写入排雷与标签，也可以点右上角自己记笔记。",
+                                text = "暂无简评，点右上角记录笔记或让 AI 试读生成。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -726,6 +744,7 @@ fun BookDetailAiSheet(
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
+                        .pressScaleFeedback(pressedScale = 0.96f)
                         .testTag("sheet_read_button"),
                     shape = RoundedCornerShape(24.dp)
                 ) {
@@ -738,6 +757,7 @@ fun BookDetailAiSheet(
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
+                        .pressScaleFeedback(pressedScale = 0.96f)
                         .testTag("sheet_listen_button"),
                     shape = RoundedCornerShape(24.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)

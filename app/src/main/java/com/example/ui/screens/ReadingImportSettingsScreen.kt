@@ -104,36 +104,37 @@ fun ReadingImportSettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
-                            text = "TXT 智能分章规则",
+                            text = "TXT 分章规则",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "导入本地 TXT 小说时自动按此规则拆分目录，默认规则可兼容绝大多数中文小说。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
                         OutlinedTextField(
                             value = txtRegex,
                             onValueChange = { txtRegex = it },
-                            label = { Text("章节标题识别规则") },
+                            label = { Text("章节匹配正则") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
 
                         Spacer(Modifier.height(4.dp))
 
-                        Text(
-                            text = "云端章节后台预缓存：$preCacheCount 章",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "听书或翻页时提前缓存后续章节，减少弱网等待。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "云端预缓存",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "$preCacheCount 章",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TomatoRed,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                         Slider(
                             value = preCacheCount.toFloat(),
                             onValueChange = { preCacheCount = it.toInt() },

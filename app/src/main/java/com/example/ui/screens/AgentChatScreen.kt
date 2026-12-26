@@ -4,13 +4,17 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -55,8 +59,6 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Psychology
@@ -114,7 +116,9 @@ import com.example.agent.AgentPromptDefaults
 import com.example.agent.AgentToolTrace
 import com.example.agent.AgentUiMessage
 import com.example.agent.LlmProviderRegistry
+import com.example.ui.components.AnimatedExpandChevron
 import com.example.ui.components.AppMotionSpec
+import com.example.ui.components.bubbleEnterMotion
 import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.pressScaleFeedback
 import com.example.ui.components.rememberSecondaryEntranceDriver
@@ -373,42 +377,51 @@ fun AgentChatScreen(
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.width(8.dp))
-                    if (isRunning) {
-                        Surface(
-                            onClick = { viewModel.stopRunning() },
-                            shape = CircleShape,
-                            color = Color(0xFFD32F2F),
-                            modifier = Modifier
-                                .size(48.dp)
-                                .pressScaleFeedback(pressedScale = 0.88f)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Filled.Stop, contentDescription = "停止生成", tint = Color.White)
-                            }
-                        }
-                    } else {
-                        val canSend = inputText.isNotBlank()
-                        Surface(
-                            onClick = {
-                                if (canSend) {
-                                    val toSend = inputText
-                                    inputText = ""
-                                    viewModel.sendMessage(toSend)
+                    AnimatedContent(
+                        targetState = isRunning,
+                        transitionSpec = {
+                            (scaleIn(initialScale = 0.72f, animationSpec = tween(160)) + fadeIn(tween(140))) togetherWith
+                                (scaleOut(targetScale = 0.72f, animationSpec = tween(120)) + fadeOut(tween(120)))
+                        },
+                        label = "chat_send_stop_button"
+                    ) { running ->
+                        if (running) {
+                            Surface(
+                                onClick = { viewModel.stopRunning() },
+                                shape = CircleShape,
+                                color = Color(0xFFD32F2F),
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .pressScaleFeedback(pressedScale = 0.88f)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Filled.Stop, contentDescription = "停止生成", tint = Color.White)
                                 }
-                            },
-                            shape = CircleShape,
-                            color = if (canSend) TomatoRed else MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .pressScaleFeedback(enabled = canSend, pressedScale = 0.88f)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "发送",
-                                    tint = if (canSend) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                            }
+                        } else {
+                            val canSend = inputText.isNotBlank()
+                            Surface(
+                                onClick = {
+                                    if (canSend) {
+                                        val toSend = inputText
+                                        inputText = ""
+                                        viewModel.sendMessage(toSend)
+                                    }
+                                },
+                                shape = CircleShape,
+                                color = if (canSend) TomatoRed else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .pressScaleFeedback(enabled = canSend, pressedScale = 0.88f)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "发送",
+                                        tint = if (canSend) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -506,14 +519,12 @@ fun AgentChatScreen(
                     ) {
                         Icon(Icons.Filled.Key, contentDescription = null, tint = TomatoRed, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("尚未填入 ${activeProvider.name} API Key", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                            Text(
-                                text = "点此配置 DeepSeek / OpenAI / OpenRouter / 硅基流动 / 智谱 / Gemini 等供应商并自定义提示词喵~",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = "尚未配置 ${activeProvider.shortName} API Key，点此设置",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
@@ -554,22 +565,16 @@ fun AgentChatScreen(
                                 )
                             }
                             Text(
-                                text = "主人好呀，小喵全网找书 Agent 就绪喵~",
+                                text = "找书猫娘就绪",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
-                            Text(
-                                text = "SSE 实时流式响应 · 多模型切换 · 内置 13 项工具与常见小说站点定制规则：支持全网任意站点找书爬书，遇番茄/起点等反爬、VIP 或字体加密自动换源寻找同名镜像站与 TXT 直链入库。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 12.dp)
-                            )
 
                             val quickPrompts = listOf(
-                                "查看我本地书架和服务器书架里都有哪些书",
-                                "帮我全网找《十日终焉》的可读完整书源（如番茄抓不了就自动换其他免费/镜像站），先抓取前 20 章到本地书架",
-                                "把我本地最新的书上传到服务器并备份到云盘",
-                                "帮我给书架里的书补充 AI 标签和一句话简评"
+                                "查看我的书架",
+                                "全网搜《十日终焉》并抓前20章",
+                                "把新书同步到云盘",
+                                "给书架书籍生成 AI 简评"
                             )
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -909,7 +914,9 @@ private fun ApiBalanceDialog(
 private fun AgentMessageBubble(message: AgentUiMessage) {
     val isUser = message.role == "user"
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .bubbleEnterMotion(message.id),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
     ) {
         if (isUser) {
@@ -1002,10 +1009,9 @@ private fun ReasoningBlock(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.width(2.dp))
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = if (expanded) "收起思考" else "展开思考",
-                    modifier = Modifier.size(16.dp)
+                AnimatedExpandChevron(
+                    expanded = expanded,
+                    contentDescription = if (expanded) "收起思考" else "展开思考"
                 )
             }
             AnimatedVisibility(
@@ -1072,10 +1078,9 @@ private fun ToolTracesPanel(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.width(2.dp))
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = if (expanded) "收起工具记录" else "展开工具记录",
-                    modifier = Modifier.size(16.dp)
+                AnimatedExpandChevron(
+                    expanded = expanded,
+                    contentDescription = if (expanded) "收起工具记录" else "展开工具记录"
                 )
             }
             AnimatedVisibility(

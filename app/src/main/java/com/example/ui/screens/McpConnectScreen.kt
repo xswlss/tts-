@@ -1,7 +1,14 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -28,12 +36,15 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -48,6 +59,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
@@ -59,6 +71,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.AppMotionSpec
+import com.example.ui.components.pressScaleFeedback
+import com.example.ui.components.rememberSecondaryEntranceDriver
+import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.TomatoRed
 import com.example.ui.theme.WarmGold
@@ -79,6 +95,8 @@ fun McpConnectScreen(
 
     var serverUrl by remember { mutableStateOf(prefs.mcpServerUrl) }
     var deviceName by remember { mutableStateOf(prefs.deviceName) }
+    var showHelpDialog by remember { mutableStateOf(false) }
+    val entrance = rememberSecondaryEntranceDriver()
 
     LaunchedEffect(prefs.mcpServerUrl, prefs.deviceName) {
         if (serverUrl.isBlank() && prefs.mcpServerUrl.isNotBlank()) serverUrl = prefs.mcpServerUrl
@@ -103,16 +121,21 @@ fun McpConnectScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .staggeredMenuEntrance(entrance, index = 0),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "MewCP 书阁",
+                    style = MaterialTheme.typography.headlineMedium
+                )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = "MewCP 书阁",
-                        style = MaterialTheme.typography.headlineMedium
-                    )
                     val badgeColor = when {
                         isApproved && mcpState.isLiveConnected -> EmeraldOnline
                         isApproved -> TomatoRed
@@ -120,29 +143,47 @@ fun McpConnectScreen(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     val badgeText = when {
-                        isApproved && mcpState.isLiveConnected -> "● 书阁已连通 · 实时在线喵"
-                        isApproved -> "● 书阁已连通"
-                        isPending -> "⏳ 等待同意放行喵"
-                        else -> "🔒 仅本地模式"
+                        isApproved && mcpState.isLiveConnected -> "实时在线"
+                        isApproved -> "已连接"
+                        isPending -> "待审批"
+                        else -> "本地模式"
                     }
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = badgeColor.copy(alpha = 0.14f)
                     ) {
-                        Text(
-                            text = badgeText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = badgeColor,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(badgeColor)
+                            )
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = badgeColor
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { showHelpDialog = true },
+                        modifier = Modifier
+                            .size(34.dp)
+                            .pressScaleFeedback(pressedScale = 0.88f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.HelpOutline,
+                            contentDescription = "协议与安全说明",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Meow Context Protocol（猫猫上下文协议）：新设备默认仅本地阅读与听书，提交申请并由管理员在服务端同意后，即可解锁云端书库与外部 AI 实时投喂喵~",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
 
@@ -152,7 +193,9 @@ fun McpConnectScreen(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .staggeredMenuEntrance(entrance, index = 1)
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -175,8 +218,8 @@ fun McpConnectScreen(
                     OutlinedTextField(
                         value = serverUrl,
                         onValueChange = { serverUrl = it },
-                        label = { Text("云端服务器地址") },
-                        placeholder = { Text("例如 https://ai-audiobook.tailc6fc8b.ts.net") },
+                        label = { Text("服务器地址") },
+                        placeholder = { Text("https://example.ts.net") },
                         enabled = !isApproved,
                         singleLine = true,
                         modifier = Modifier
@@ -187,8 +230,8 @@ fun McpConnectScreen(
                     OutlinedTextField(
                         value = deviceName,
                         onValueChange = { deviceName = it },
-                        label = { Text("本机设备备注名（便于管理员识别）") },
-                        placeholder = { Text("例如 我的主力手机") },
+                        label = { Text("设备备注名") },
+                        placeholder = { Text("我的主力手机") },
                         enabled = !isApproved,
                         singleLine = true,
                         modifier = Modifier
@@ -198,7 +241,7 @@ fun McpConnectScreen(
 
                     if (prefs.deviceId.isNotBlank()) {
                         Text(
-                            text = "本机设备 ID：${prefs.deviceId}",
+                            text = "设备 ID：${prefs.deviceId}",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -206,7 +249,11 @@ fun McpConnectScreen(
                     }
 
                     // Pending Approval Pairing Code Box
-                    if (isPending) {
+                    AnimatedVisibility(
+                        visible = isPending,
+                        enter = expandVertically(tween(220, easing = AppMotionSpec.EMPHASIZED_DECEL)) + fadeIn(),
+                        exit = shrinkVertically(tween(180)) + fadeOut()
+                    ) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = WarmGold.copy(alpha = 0.14f),
@@ -214,7 +261,7 @@ fun McpConnectScreen(
                         ) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(
@@ -225,22 +272,17 @@ fun McpConnectScreen(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = "等待服务器管理员在 SSH 终端同意",
+                                        text = "等待服务端审批",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                                 Text(
-                                    text = "6 位核对码：${prefs.pairingCode}",
-                                    style = MaterialTheme.typography.headlineSmall,
+                                    text = prefs.pairingCode,
+                                    style = MaterialTheme.typography.headlineMedium,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace,
                                     color = TomatoRed
-                                )
-                                Text(
-                                    text = "管理员在服务器执行以下命令即可放行，手机会自动解锁云端功能：",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
@@ -248,7 +290,7 @@ fun McpConnectScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
@@ -257,6 +299,8 @@ fun McpConnectScreen(
                                             color = Color(0xFFE5E7EB),
                                             fontFamily = FontFamily.Monospace,
                                             fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f)
                                         )
                                         TextButton(
@@ -265,7 +309,8 @@ fun McpConnectScreen(
                                                     AnnotatedString("audiobook-admin approve ${prefs.pairingCode}")
                                                 )
                                                 viewModel.showMessage("已复制审批命令")
-                                            }
+                                            },
+                                            modifier = Modifier.pressScaleFeedback(pressedScale = 0.9f)
                                         ) {
                                             Icon(
                                                 Icons.Filled.ContentCopy,
@@ -281,7 +326,11 @@ fun McpConnectScreen(
                     }
 
                     // Revoked / Rejected notice
-                    if (isRevokedOrRejected) {
+                    AnimatedVisibility(
+                        visible = isRevokedOrRejected,
+                        enter = expandVertically(tween(200)) + fadeIn(),
+                        exit = shrinkVertically(tween(160)) + fadeOut()
+                    ) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.errorContainer,
@@ -299,7 +348,7 @@ fun McpConnectScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "本设备未获准入或已被管理员吊销云端权限，当前仅可使用本地导入与听书功能。",
+                                    text = "权限已吊销或未获批准，当前仅限本地使用。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
@@ -308,30 +357,36 @@ fun McpConnectScreen(
                     }
 
                     // Status feedback chip
-                    mcpState.statusMessage?.let { msg ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (mcpState.isError) MaterialTheme.colorScheme.errorContainer
-                            else EmeraldOnline.copy(alpha = 0.14f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                    AnimatedVisibility(
+                        visible = mcpState.statusMessage != null,
+                        enter = expandVertically(tween(200)) + fadeIn(),
+                        exit = shrinkVertically(tween(160)) + fadeOut()
+                    ) {
+                        mcpState.statusMessage?.let { msg ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (mcpState.isError) MaterialTheme.colorScheme.errorContainer
+                                else EmeraldOnline.copy(alpha = 0.14f),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(
-                                    imageVector = if (mcpState.isError) Icons.Filled.ErrorOutline else Icons.Filled.CheckCircle,
-                                    contentDescription = null,
-                                    tint = if (mcpState.isError) MaterialTheme.colorScheme.error else EmeraldOnline,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = msg,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (mcpState.isError) MaterialTheme.colorScheme.onErrorContainer
-                                    else MaterialTheme.colorScheme.onSurface
-                                )
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (mcpState.isError) Icons.Filled.ErrorOutline else Icons.Filled.CheckCircle,
+                                        contentDescription = null,
+                                        tint = if (mcpState.isError) MaterialTheme.colorScheme.error else EmeraldOnline,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = msg,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (mcpState.isError) MaterialTheme.colorScheme.onErrorContainer
+                                        else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                             }
                         }
                     }
@@ -339,7 +394,7 @@ fun McpConnectScreen(
                     if (isApproved && prefs.lastMcpSyncTime > 0L) {
                         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
                         Text(
-                            text = "上次自动/手动同步：${fmt.format(Date(prefs.lastMcpSyncTime))}",
+                            text = "上次同步：${fmt.format(Date(prefs.lastMcpSyncTime))}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -359,6 +414,7 @@ fun McpConnectScreen(
                                 modifier = Modifier
                                     .weight(1.3f)
                                     .height(48.dp)
+                                    .pressScaleFeedback(enabled = !mcpState.isRequestingAccess, pressedScale = 0.96f)
                                     .testTag("request_cloud_access_button")
                             ) {
                                 if (mcpState.isRequestingAccess) {
@@ -378,6 +434,7 @@ fun McpConnectScreen(
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
+                                        .pressScaleFeedback(enabled = !mcpState.isTesting, pressedScale = 0.96f)
                                 ) {
                                     if (mcpState.isTesting) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -401,6 +458,7 @@ fun McpConnectScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
+                                    .pressScaleFeedback(enabled = !mcpState.isTesting, pressedScale = 0.96f)
                                     .testTag("mcp_test_connection_button")
                             ) {
                                 if (mcpState.isTesting) {
@@ -420,6 +478,7 @@ fun McpConnectScreen(
                                 modifier = Modifier
                                     .weight(1.3f)
                                     .height(48.dp)
+                                    .pressScaleFeedback(enabled = !mcpState.isSyncing, pressedScale = 0.96f)
                                     .testTag("mcp_sync_now_button")
                             ) {
                                 if (mcpState.isSyncing) {
@@ -427,7 +486,7 @@ fun McpConnectScreen(
                                 } else {
                                     Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("立即同步云端书架")
+                                    Text("同步云端书架")
                                 }
                             }
                         }
@@ -443,6 +502,7 @@ fun McpConnectScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp)
+                                    .pressScaleFeedback(enabled = !mcpState.isScanning, pressedScale = 0.96f)
                             ) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -454,10 +514,11 @@ fun McpConnectScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp)
+                                    .pressScaleFeedback(pressedScale = 0.96f)
                             ) {
                                 Icon(Icons.Filled.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("退回本地模式")
+                                Text("退回本地")
                             }
                         }
                     }
@@ -466,43 +527,56 @@ fun McpConnectScreen(
         }
 
         // Google Drive Cloud Storage Summary Card (visible when approved & health loaded)
-        if (isApproved && mcpState.health?.storage != null) {
-            val st = mcpState.health!!.storage!!
-            item {
-                Card(
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+        item {
+            AnimatedVisibility(
+                visible = isApproved && mcpState.health?.storage != null,
+                enter = expandVertically(tween(240, easing = AppMotionSpec.EMPHASIZED_DECEL)) + fadeIn(),
+                exit = shrinkVertically(tween(180)) + fadeOut()
+            ) {
+                mcpState.health?.storage?.let { st ->
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .staggeredMenuEntrance(entrance, index = 2)
                     ) {
-                        Text("Google Drive 云端小说存储", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = if (st.configured) "状态：✅ 已连接 (${st.remote})" else "状态：⚠️ 服务端尚未完成 rclone 授权",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (st.configured) EmeraldOnline else WarmGold
-                        )
-                        Text(
-                            text = "云端总书籍：${st.totalBooks} 本（已存 Google Drive ${st.cloudBackedBooks} 本）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Google Drive 云端存储", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = if (st.configured) "已连接 · ${st.remote}" else "未完成 rclone 授权",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (st.configured) EmeraldOnline else WarmGold
+                            )
+                            Text(
+                                text = "共 ${st.totalBooks} 本 · 云端备份 ${st.cloudBackedBooks} 本",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
         }
 
         // Client Fallback Download Tasks Queue Card (only when approved)
-        if (isApproved && downloadTasks.isNotEmpty()) {
-            item {
+        item {
+            AnimatedVisibility(
+                visible = isApproved && downloadTasks.isNotEmpty(),
+                enter = expandVertically(tween(240, easing = AppMotionSpec.EMPHASIZED_DECEL)) + fadeIn(),
+                exit = shrinkVertically(tween(180)) + fadeOut()
+            ) {
                 Card(
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredMenuEntrance(entrance, index = 3)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -511,7 +585,7 @@ fun McpConnectScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.CloudDownload, contentDescription = null, tint = TomatoRed, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("AI 下发手机端下载队列", style = MaterialTheme.typography.titleMedium)
+                            Text("手机端下载队列", style = MaterialTheme.typography.titleMedium)
                         }
                         downloadTasks.take(10).forEach { task ->
                             Surface(
@@ -532,10 +606,10 @@ fun McpConnectScreen(
                                         )
                                         Text(
                                             text = when (task.status) {
-                                                "pending" -> "等待手机端下载…"
-                                                "downloading" -> "正在下载并分章…"
-                                                "completed" -> "已下载并加入书架"
-                                                else -> "失败：${task.error ?: "链接不可用（AI 可改用正文直传）"}"
+                                                "pending" -> "等待下载"
+                                                "downloading" -> "下载分章中"
+                                                "completed" -> "已入书架"
+                                                else -> "失败：${task.error ?: "链接不可用"}"
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = when (task.status) {
@@ -548,7 +622,10 @@ fun McpConnectScreen(
                                         )
                                     }
                                     if (task.status == "failed" || task.status == "pending") {
-                                        TextButton(onClick = { viewModel.retryDownloadTask(task) }) {
+                                        TextButton(
+                                            onClick = { viewModel.retryDownloadTask(task) },
+                                            modifier = Modifier.pressScaleFeedback(pressedScale = 0.9f)
+                                        ) {
                                             Text("重试", color = TomatoRed)
                                         }
                                     }
@@ -559,27 +636,27 @@ fun McpConnectScreen(
                 }
             }
         }
+    }
 
-        // Security & Local Mode Explanation Card
-        item {
-            Card(
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text("安全与权限说明", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        text = "• 未经管理员在服务器 SSH 终端执行 audiobook-admin approve 同意的新手机，只能使用本地导入、本地阅读和本地听书功能。\n• 每台已批准手机拥有独立设备令牌，管理员可随时用 audiobook-admin revoke 单独吊销。\n• 外部 AI（Gemini / Claude / Cursor）使用服务端独立的 MCP_AUTH_TOKEN，且不具备审批新设备的权限。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+    if (showHelpDialog) {
+        AlertDialog(
+            onDismissRequest = { showHelpDialog = false },
+            title = { Text("MewCP 协议与安全说明", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Meow Context Protocol 用于连接个人云端书库与外部 AI 工具。\n\n" +
+                        "• 新设备默认处于本地模式，仅可使用本地导入、阅读与听书。\n" +
+                        "• 管理员在服务端执行 audiobook-admin approve 放行后，设备获得独立令牌。\n" +
+                        "• 可随时使用 audiobook-admin revoke 单独吊销任意设备权限。\n" +
+                        "• 外部 AI 使用独立 MCP_AUTH_TOKEN，无法审批新设备。",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showHelpDialog = false }) {
+                    Text("知道了")
                 }
             }
-        }
+        )
     }
 }

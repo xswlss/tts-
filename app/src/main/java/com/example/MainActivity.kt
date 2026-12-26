@@ -9,6 +9,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -16,6 +18,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -57,6 +60,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -294,13 +298,22 @@ private fun AiFreeAudioBookRoot(
                         ) {
                             tabs.forEachIndexed { index, item ->
                                 val selected = selectedTab == index
+                                val iconScale by animateFloatAsState(
+                                    targetValue = if (selected) 1.12f else 1.0f,
+                                    animationSpec = AppMotionSpec.SPRING_SNAPPY,
+                                    label = "nav_icon_scale_$index"
+                                )
                                 NavigationBarItem(
                                     selected = selected,
                                     onClick = { selectedTab = index },
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                            contentDescription = item.label
+                                            contentDescription = item.label,
+                                            modifier = Modifier.graphicsLayer {
+                                                scaleX = iconScale
+                                                scaleY = iconScale
+                                            }
                                         )
                                     },
                                     label = { Text(item.label) },
@@ -322,64 +335,80 @@ private fun AiFreeAudioBookRoot(
                             .padding(bottom = bottomBarHeight)
                     ) {
                         val extraBottom = if (audioState.isActive) 72.dp else 0.dp
-                        when (selectedTab) {
-                            0 -> BookshelfScreen(
-                                viewModel = mainViewModel,
-                                onOpenReader = { book, originBounds, showBadges ->
-                                    openBookWith3DTransition(
-                                        book = book,
-                                        originBoundsInRoot = originBounds,
-                                        showCoverBadges = showBadges
-                                    )
-                                },
-                                onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
-                                onQuickSynthAudio = { bookId, chapterIdx ->
-                                    quickSynthTarget = bookId to chapterIdx
-                                },
-                                onNavigateToMcp = { selectedTab = 1 },
-                                onOpenAgentChat = {
-                                    navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
-                                },
-                                hiddenBookId = bookTransitionController.hiddenShelfBookId,
-                                isTransitionBusy = bookTransitionController.isAnimating,
-                                onReportCoverBounds = { id, rect ->
-                                    coverBoundsRegistry[id] = rect
-                                },
-                                onClearCoverBounds = { id, lastBounds ->
-                                    if (lastBounds != null && coverBoundsRegistry[id] == lastBounds) {
-                                        coverBoundsRegistry.remove(id)
-                                    }
-                                },
-                                bottomContentPadding = extraBottom
-                            )
-                            1 -> McpConnectScreen(
-                                viewModel = mainViewModel,
-                                bottomContentPadding = extraBottom
-                            )
-                            2 -> MeScreen(
-                                viewModel = mainViewModel,
-                                onOpenAgentChat = {
-                                    navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
-                                },
-                                onOpenAgentSettings = {
-                                    navController.navigate(ROUTE_AGENT_SETTINGS) { launchSingleTop = true }
-                                },
-                                onOpenAudioStudio = {
-                                    navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
-                                },
-                                onOpenTtsSettings = {
-                                    navController.navigate(ROUTE_TTS_SETTINGS) { launchSingleTop = true }
-                                },
-                                onOpenImportSettings = {
-                                    navController.navigate(ROUTE_IMPORT_SETTINGS) { launchSingleTop = true }
-                                },
-                                onOpenAnalytics = { bounds ->
-                                    analyticsOriginBounds = bounds
-                                    analyticsInitialBookId = null
-                                    showAnalyticsOverlay = true
-                                },
-                                bottomContentPadding = extraBottom
-                            )
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = {
+                                val movingForward = targetState > initialState
+                                (slideInHorizontally(
+                                    animationSpec = tween(AppMotionSpec.TAB_SWITCH_MS, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                                    initialOffsetX = { w -> ((if (movingForward) 1 else -1) * w * 0.08f).roundToInt() }
+                                ) + fadeIn(tween(AppMotionSpec.TAB_SWITCH_MS, easing = AppMotionSpec.EMPHASIZED_DECEL))) togetherWith
+                                    (slideOutHorizontally(
+                                        animationSpec = tween(180, easing = AppMotionSpec.EMPHASIZED_ACCEL),
+                                        targetOffsetX = { w -> ((if (movingForward) -1 else 1) * w * 0.05f).roundToInt() }
+                                    ) + fadeOut(tween(150)))
+                            },
+                            label = "home_tab_transition"
+                        ) { tab ->
+                            when (tab) {
+                                0 -> BookshelfScreen(
+                                    viewModel = mainViewModel,
+                                    onOpenReader = { book, originBounds, showBadges ->
+                                        openBookWith3DTransition(
+                                            book = book,
+                                            originBoundsInRoot = originBounds,
+                                            showCoverBadges = showBadges
+                                        )
+                                    },
+                                    onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
+                                    onQuickSynthAudio = { bookId, chapterIdx ->
+                                        quickSynthTarget = bookId to chapterIdx
+                                    },
+                                    onNavigateToMcp = { selectedTab = 1 },
+                                    onOpenAgentChat = {
+                                        navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                    },
+                                    hiddenBookId = bookTransitionController.hiddenShelfBookId,
+                                    isTransitionBusy = bookTransitionController.isAnimating,
+                                    onReportCoverBounds = { id, rect ->
+                                        coverBoundsRegistry[id] = rect
+                                    },
+                                    onClearCoverBounds = { id, lastBounds ->
+                                        if (lastBounds != null && coverBoundsRegistry[id] == lastBounds) {
+                                            coverBoundsRegistry.remove(id)
+                                        }
+                                    },
+                                    bottomContentPadding = extraBottom
+                                )
+                                1 -> McpConnectScreen(
+                                    viewModel = mainViewModel,
+                                    bottomContentPadding = extraBottom
+                                )
+                                2 -> MeScreen(
+                                    viewModel = mainViewModel,
+                                    onOpenAgentChat = {
+                                        navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                    },
+                                    onOpenAgentSettings = {
+                                        navController.navigate(ROUTE_AGENT_SETTINGS) { launchSingleTop = true }
+                                    },
+                                    onOpenAudioStudio = {
+                                        navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
+                                    },
+                                    onOpenTtsSettings = {
+                                        navController.navigate(ROUTE_TTS_SETTINGS) { launchSingleTop = true }
+                                    },
+                                    onOpenImportSettings = {
+                                        navController.navigate(ROUTE_IMPORT_SETTINGS) { launchSingleTop = true }
+                                    },
+                                    onOpenAnalytics = { bounds ->
+                                        analyticsOriginBounds = bounds
+                                        analyticsInitialBookId = null
+                                        showAnalyticsOverlay = true
+                                    },
+                                    bottomContentPadding = extraBottom
+                                )
+                            }
                         }
                     }
 

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,6 +66,8 @@ import com.example.BuildConfig
 import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
 import com.example.ui.components.pressScaleFeedback
+import com.example.ui.components.rememberSecondaryEntranceDriver
+import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.TomatoGradientBrush
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
@@ -87,29 +90,28 @@ fun MeScreen(
     val cacheBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     var heroCardBounds by remember { mutableStateOf<Rect?>(null) }
+    val entrance = rememberSecondaryEntranceDriver()
 
     LaunchedEffect(Unit) {
         viewModel.refreshCacheSize()
     }
 
     val engineLabel = when (prefs.ttsEngineType) {
-        TtsEngineType.SYSTEM_TTS -> "系统语音 · 开箱即用"
+        TtsEngineType.SYSTEM_TTS -> "系统语音"
         TtsEngineType.EDGE_TTS_PROXY -> {
             val voice = TtsVoicePresets.neuralVoices.firstOrNull { it.id == prefs.neuralVoiceId }?.name ?: "晓晓"
-            "微软 Edge · $voice"
+            "Edge · $voice"
         }
         TtsEngineType.AZURE_SPEECH -> {
             val voice = TtsVoicePresets.neuralVoices.firstOrNull { it.id == prefs.neuralVoiceId }?.name ?: "晓晓"
-            "Azure 官方 · $voice"
+            "Azure · $voice"
         }
         TtsEngineType.CUSTOM_HTTP -> {
-            val name = prefs.customTtsName.ifBlank { "自定义接口" }
-            val voice = prefs.customTtsVoice.ifBlank { "默认音色" }
-            "$name · $voice"
+            prefs.customTtsName.ifBlank { "自定义接口" }
         }
     }
     val currentTtsSummary = if (prefs.preferCloudChapterAudio) {
-        "云端音轨优先 · $engineLabel"
+        "云端优先"
     } else {
         engineLabel
     }
@@ -127,11 +129,12 @@ fun MeScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Tomato-style Reading & Listening Stats Hero Card (Tap to expand into full analytics with mask animation)
+        // 1. Reading & Listening Stats Hero Card (Tap to expand into full analytics)
         item {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .staggeredMenuEntrance(entrance, index = 0)
                     .pressScaleFeedback(pressedScale = 0.97f)
                     .onGloballyPositioned { coords ->
                         heroCardBounds = coords.boundsInRoot()
@@ -139,7 +142,7 @@ fun MeScreen(
                     .clip(RoundedCornerShape(16.dp))
                     .background(TomatoGradientBrush)
                     .clickable { onOpenAnalytics(heroCardBounds) }
-                    .padding(18.dp)
+                    .padding(20.dp)
                     .testTag("me_stats_hero_card")
             ) {
                 Column {
@@ -162,19 +165,13 @@ fun MeScreen(
                             }
                         }
                         Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "喵CP听读档案",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "书架与听读记录乖乖存在本机，私密又安心喵~",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.88f)
-                            )
-                        }
+                        Text(
+                            text = "喵CP听读档案",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = Color.White.copy(alpha = 0.20f)
@@ -199,7 +196,7 @@ fun MeScreen(
                         }
                     }
 
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(20.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -222,21 +219,23 @@ fun MeScreen(
             }
         }
 
-        // 2. Core Preferences Group (Clean, scannable secondary menus — no bloated inline forms!)
+        // 2. Core Preferences Group (Clean Apple HIG single-line rows)
         item {
             Card(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .staggeredMenuEntrance(entrance, index = 1)
             ) {
                 Column {
-                    // Dark mode toggle (Zero color hex codes!)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .pressScaleFeedback(pressedScale = 0.98f)
                             .clickable { viewModel.setDarkMode(!prefs.darkMode) }
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
                             .testTag("me_dark_mode_row"),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -245,14 +244,11 @@ fun MeScreen(
                             tint = TomatoRed
                         )
                         Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("深色模式", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                text = "开启柔和护眼的暗色界面",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = "深色模式",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f)
+                        )
                         Switch(
                             checked = prefs.darkMode,
                             onCheckedChange = { viewModel.setDarkMode(it) },
@@ -266,11 +262,9 @@ fun MeScreen(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
 
-                    // Secondary Menu: Built-in DeepSeek Catgirl Book-Hunting Agent Chat
                     SettingsNavigationRow(
                         icon = Icons.Filled.Forum,
-                        title = "找书猫娘 AI 对话",
-                        subtitle = "内置 DeepSeek Agent · 联网爬书 · 本地/服务器书库管理",
+                        title = "找书猫娘 AI",
                         onClick = onOpenAgentChat,
                         testTag = "me_open_agent_chat"
                     )
@@ -280,11 +274,9 @@ fun MeScreen(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
 
-                    // Secondary Menu: DeepSeek API & Prompt Management System
                     SettingsNavigationRow(
                         icon = Icons.Filled.Psychology,
-                        title = "Agent API 与提示词管理",
-                        subtitle = "配置 DeepSeek 密钥 · 自由编辑猫娘人设与全部系统提示词",
+                        title = "Agent 与提示词",
                         onClick = onOpenAgentSettings,
                         testTag = "me_open_agent_settings"
                     )
@@ -294,15 +286,10 @@ fun MeScreen(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
 
-                    // Secondary Menu: Standalone Audio Synth Studio Dashboard
                     SettingsNavigationRow(
                         icon = Icons.Filled.AutoAwesome,
-                        title = "语音压制合成台",
-                        subtitle = if (prefs.isCloudApproved) {
-                            "Colab T4 算力仪表盘 · 实时进度 · 剩余点数与急停"
-                        } else {
-                            "需先在云端连接通过服务端审批后解锁"
-                        },
+                        title = "语音合成台",
+                        trailingValue = if (prefs.isCloudApproved) "已就绪" else "未授权",
                         onClick = onOpenAudioStudio,
                         testTag = "me_open_audio_studio"
                     )
@@ -312,11 +299,10 @@ fun MeScreen(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
 
-                    // Secondary Menu: TTS Engine & Voice
                     SettingsNavigationRow(
                         icon = Icons.Filled.RecordVoiceOver,
                         title = "听书引擎与音色",
-                        subtitle = currentTtsSummary,
+                        trailingValue = currentTtsSummary,
                         onClick = onOpenTtsSettings,
                         testTag = "me_open_tts_settings"
                     )
@@ -326,11 +312,10 @@ fun MeScreen(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
 
-                    // Secondary Menu: Import & Pre-cache Preferences
                     SettingsNavigationRow(
                         icon = Icons.Filled.Tune,
-                        title = "导入分章与预缓存",
-                        subtitle = "智能分章规则 · 后台预缓存 ${prefs.preCacheChapterCount} 章",
+                        title = "导入与预缓存",
+                        trailingValue = "预缓存 ${prefs.preCacheChapterCount} 章",
                         onClick = onOpenImportSettings,
                         testTag = "me_open_import_settings"
                     )
@@ -344,13 +329,14 @@ fun MeScreen(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .staggeredMenuEntrance(entrance, index = 2)
             ) {
                 Column {
                     SettingsNavigationRow(
                         icon = Icons.AutoMirrored.Filled.MenuBook,
-                        title = "使用手册与试听范本",
-                        subtitle = "把《喵CP阅读 · 快速上手手册》放回书架，随时体验喵~",
+                        title = "使用手册",
                         onClick = { viewModel.restoreDefaultGuideBook() },
                         testTag = "me_restore_guide_book"
                     )
@@ -363,7 +349,7 @@ fun MeScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         SettingsLeadingIcon(
@@ -371,21 +357,24 @@ fun MeScreen(
                             tint = TomatoRed
                         )
                         Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("本地缓存清理", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                text = "当前已占用 ${formatBytes(cacheBytes)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = "本地缓存清理",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = formatBytes(cacheBytes),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
                         TextButton(
                             onClick = { viewModel.clearLocalCaches() },
                             modifier = Modifier
                                 .pressScaleFeedback(pressedScale = 0.92f)
                                 .testTag("clear_cache_button")
                         ) {
-                            Text("一键清理", color = TomatoRed, fontWeight = FontWeight.SemiBold)
+                            Text("清理", color = TomatoRed, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -398,12 +387,16 @@ fun MeScreen(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .staggeredMenuEntrance(entrance, index = 3)
             ) {
+                val hasUpdate = updateState.availableRelease != null &&
+                    updateState.availableRelease!!.versionCode > BuildConfig.VERSION_CODE
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     SettingsLeadingIcon(
@@ -411,24 +404,18 @@ fun MeScreen(
                         tint = TomatoRed
                     )
                     Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("应用版本与更新", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = "当前版本 v${BuildConfig.VERSION_NAME}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (updateState.availableRelease != null &&
-                            updateState.availableRelease!!.versionCode > BuildConfig.VERSION_CODE
-                        ) {
-                            Text(
-                                text = "发现新版本 v${updateState.availableRelease!!.versionName}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TomatoRed,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
+                    Text(
+                        text = "应用版本",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = if (hasUpdate) "新版本" else "v${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasUpdate) TomatoRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (hasUpdate) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1
+                    )
                     TextButton(
                         onClick = { viewModel.checkAppUpdate(manual = true) },
                         enabled = !updateState.isChecking,
@@ -443,7 +430,7 @@ fun MeScreen(
                                 color = TomatoRed
                             )
                         } else {
-                            Text("检查更新", color = TomatoRed, fontWeight = FontWeight.SemiBold)
+                            Text("检查", color = TomatoRed, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -477,7 +464,7 @@ private fun SettingsLeadingIcon(
 private fun SettingsNavigationRow(
     icon: ImageVector,
     title: String,
-    subtitle: String,
+    trailingValue: String? = null,
     onClick: () -> Unit,
     testTag: String
 ) {
@@ -492,14 +479,21 @@ private fun SettingsNavigationRow(
     ) {
         SettingsLeadingIcon(icon = icon, tint = TomatoRed)
         Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.weight(1f)
+        )
+        if (!trailingValue.isNullOrBlank()) {
             Text(
-                text = subtitle,
+                text = trailingValue,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(max = 140.dp)
+                    .padding(end = 6.dp)
             )
         }
         Icon(
@@ -515,7 +509,7 @@ private fun StatMetricBox(value: String, label: String) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             text = value,
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
             color = Color.White,
             fontWeight = FontWeight.ExtraBold
         )

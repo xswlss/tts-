@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,10 +25,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudQueue
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -100,6 +107,7 @@ fun TtsSettingsScreen(
     var customFormat by remember { mutableStateOf(prefs.customTtsResponseFormat) }
     var customJsonField by remember { mutableStateOf(prefs.customTtsJsonAudioField) }
     var customInitialized by remember { mutableStateOf(false) }
+    var showCustomHelpDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(prefs.azureApiKey, prefs.azureRegion) {
         if (azureKey.isEmpty() && prefs.azureApiKey.isNotEmpty()) azureKey = prefs.azureApiKey
@@ -149,36 +157,7 @@ fun TtsSettingsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Speed adjustment reminder
-            item {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .staggeredMenuEntrance(entrance, index = 1)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Info,
-                            contentDescription = null,
-                            tint = TomatoRed,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "播放倍速已放在听书界面底部「倍速」按钮，听书时可随时微调并自动记住。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-            }
-
-            // 1. Cloud Chapter Audio & 3-Tier Smart Scheduling Card
+            // 1. Cloud Chapter Audio Card
             item {
                 Card(
                     shape = RoundedCornerShape(14.dp),
@@ -186,7 +165,7 @@ fun TtsSettingsScreen(
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .staggeredMenuEntrance(entrance, index = 2)
+                        .staggeredMenuEntrance(entrance, index = 1)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -201,7 +180,7 @@ fun TtsSettingsScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "云端章节音频与智能互补",
+                                text = "云端章节音频",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -219,14 +198,11 @@ fun TtsSettingsScreen(
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("优先播放云端精制章节音频", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    text = "AI 或云端 TTS 预生成整章音轨后自动接管播放，并按时间轴逐句同步高亮正文",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = "优先播放云端章节音频",
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f)
+                            )
                             Spacer(Modifier.width(8.dp))
                             Switch(
                                 checked = prefs.preferCloudChapterAudio,
@@ -246,7 +222,7 @@ fun TtsSettingsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "按进度后台预拉取后续章节",
+                                        text = "后台预拉取",
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Medium
                                     )
@@ -272,11 +248,6 @@ fun TtsSettingsScreen(
                                         .fillMaxWidth()
                                         .testTag("slider_audio_prefetch_count")
                                 )
-                                Text(
-                                    text = "听书时自动缓存接下来几章音频，不占整本存储空间，切章零卡顿",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
                             }
                         }
 
@@ -294,14 +265,11 @@ fun TtsSettingsScreen(
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("断网或接口异常自动切系统语音兜底", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    text = "当云端音轨或大厂/自建 API 不可用时无缝回落为本机 TTS，不断句不中断",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = "异常自动切系统语音",
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f)
+                            )
                             Spacer(Modifier.width(8.dp))
                             Switch(
                                 checked = prefs.autoFallbackToSystemTts,
@@ -316,7 +284,7 @@ fun TtsSettingsScreen(
                 }
             }
 
-            // 1.5 Entry Card to Standalone Audio Synth Studio Dashboard
+            // 1.5 Compact Entry Row to Audio Synth Studio
             item {
                 Card(
                     shape = RoundedCornerShape(14.dp),
@@ -324,42 +292,35 @@ fun TtsSettingsScreen(
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .staggeredMenuEntrance(entrance, index = 3)
+                        .staggeredMenuEntrance(entrance, index = 2)
                         .pressScaleFeedback(pressedScale = 0.98f)
                         .clickable { onOpenAudioStudio() }
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "打开独立「语音压制合成台」仪表盘",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TomatoRed
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = if (prefs.isCloudApproved) {
-                                    "查看剩余点数、预估可压时长、自动 vLLM 路由与紧急断连"
-                                } else {
-                                    "需先在「云端连接」通过服务端审批后使用"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        OutlinedButton(
-                            onClick = onOpenAudioStudio,
-                            modifier = Modifier.menuButtonMotion(entrance, index = 4)
-                        ) {
-                            Text("进入合成台")
-                        }
+                        Text(
+                            text = "语音压制合成台",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TomatoRed,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (prefs.isCloudApproved) "已就绪" else "未授权",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "进入合成台",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -372,14 +333,14 @@ fun TtsSettingsScreen(
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .staggeredMenuEntrance(entrance, index = 5)
+                        .staggeredMenuEntrance(entrance, index = 3)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "实时朗读引擎（未命中云端音轨时使用）",
+                            text = "实时朗读引擎",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -425,346 +386,363 @@ fun TtsSettingsScreen(
                 }
             }
 
-            // 3A. Custom HTTP TTS Engine Full Configuration Card
-            if (prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP) {
-                item {
-                    Card(
-                        shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "自定义 HTTP TTS 接口配置",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "一键套用常见自建或大厂模板，也可按任意接口文档自由定制：",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+            // 3. Animated Engine-Specific Configuration Card
+            item {
+                AnimatedContent(
+                    targetState = prefs.ttsEngineType,
+                    transitionSpec = {
+                        fadeIn(tween(220)) togetherWith fadeOut(tween(150))
+                    },
+                    label = "tts_engine_detail_panel"
+                ) { activeEngine ->
+                    when (activeEngine) {
+                        TtsEngineType.CUSTOM_HTTP -> {
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                CustomTtsPresets.all.forEachIndexed { presetIdx, preset ->
-                                    val isCurrentPreset = customName == preset.name
-                                    FilterChip(
-                                        selected = isCurrentPreset,
-                                        onClick = {
-                                            customName = preset.name
-                                            customUrl = preset.urlHint
-                                            customMethod = preset.method
-                                            customHeaders = preset.headersTemplate
-                                            customBody = preset.bodyTemplate
-                                            customVoice = preset.defaultVoice
-                                            customFormat = preset.responseFormat
-                                            customJsonField = preset.jsonAudioField
-                                        },
-                                        label = { Text(preset.name) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = TomatoRed,
-                                            selectedLabelColor = Color.White
-                                        ),
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "自定义 HTTP 接口",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        IconButton(
+                                            onClick = { showCustomHelpDialog = true },
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .pressScaleFeedback(pressedScale = 0.88f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.HelpOutline,
+                                                contentDescription = "占位符说明",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+                                    }
+
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        CustomTtsPresets.all.forEachIndexed { presetIdx, preset ->
+                                            val isCurrentPreset = customName == preset.name
+                                            FilterChip(
+                                                selected = isCurrentPreset,
+                                                onClick = {
+                                                    customName = preset.name
+                                                    customUrl = preset.urlHint
+                                                    customMethod = preset.method
+                                                    customHeaders = preset.headersTemplate
+                                                    customBody = preset.bodyTemplate
+                                                    customVoice = preset.defaultVoice
+                                                    customFormat = preset.responseFormat
+                                                    customJsonField = preset.jsonAudioField
+                                                },
+                                                label = { Text(preset.name) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = TomatoRed,
+                                                    selectedLabelColor = Color.White
+                                                ),
+                                                modifier = Modifier
+                                                    .menuButtonMotion(entrance, index = 6 + presetIdx, slideOffsetDp = 8.dp)
+                                                    .testTag("custom_tts_preset_${preset.id}")
+                                            )
+                                        }
+                                    }
+
+                                    OutlinedTextField(
+                                        value = customName,
+                                        onValueChange = { customName = it },
+                                        label = { Text("显示名称") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("请求方式", style = MaterialTheme.typography.labelLarge)
+                                        listOf("POST", "GET").forEach { m ->
+                                            FilterChip(
+                                                selected = customMethod.equals(m, ignoreCase = true),
+                                                onClick = { customMethod = m },
+                                                label = { Text(m) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = TomatoRed,
+                                                    selectedLabelColor = Color.White
+                                                ),
+                                                modifier = Modifier.pressScaleFeedback(pressedScale = 0.93f)
+                                            )
+                                        }
+                                    }
+
+                                    OutlinedTextField(
+                                        value = customUrl,
+                                        onValueChange = { customUrl = it },
+                                        label = { Text("接口地址") },
+                                        placeholder = { Text("https://api.example.com/v1/audio/speech") },
+                                        singleLine = true,
                                         modifier = Modifier
-                                            .menuButtonMotion(entrance, index = 6 + presetIdx, slideOffsetDp = 8.dp)
-                                            .testTag("custom_tts_preset_${preset.id}")
+                                            .fillMaxWidth()
+                                            .testTag("custom_tts_url_input")
                                     )
-                                }
-                            }
 
-                            OutlinedTextField(
-                                value = customName,
-                                onValueChange = { customName = it },
-                                label = { Text("接口显示名称") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("请求方式", style = MaterialTheme.typography.labelLarge)
-                                listOf("POST", "GET").forEach { m ->
-                                    FilterChip(
-                                        selected = customMethod.equals(m, ignoreCase = true),
-                                        onClick = { customMethod = m },
-                                        label = { Text(m) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = TomatoRed,
-                                            selectedLabelColor = Color.White
-                                        ),
-                                        modifier = Modifier.pressScaleFeedback(pressedScale = 0.93f)
+                                    OutlinedTextField(
+                                        value = customVoice,
+                                        onValueChange = { customVoice = it },
+                                        label = { Text("音色 ID") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
-                                }
-                            }
 
-                            OutlinedTextField(
-                                value = customUrl,
-                                onValueChange = { customUrl = it },
-                                label = { Text("接口地址（GET 模式可含 {{text}} / {{voice}}）") },
-                                placeholder = { Text("https://api.example.com/v1/audio/speech") },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("custom_tts_url_input")
-                            )
-
-                            OutlinedTextField(
-                                value = customVoice,
-                                onValueChange = { customVoice = it },
-                                label = { Text("音色 / Speaker ID（对应 {{voice}}）") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
-                            OutlinedTextField(
-                                value = customHeaders,
-                                onValueChange = { customHeaders = it },
-                                label = { Text("请求头（每行一项 Key: Value，或 JSON 对象）") },
-                                placeholder = { Text("Authorization: Bearer 你的密钥") },
-                                minLines = 2,
-                                maxLines = 4,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
-                            if (!customMethod.equals("GET", ignoreCase = true)) {
-                                OutlinedTextField(
-                                    value = customBody,
-                                    onValueChange = { customBody = it },
-                                    label = { Text("POST 请求体模板（支持 {{text}}、{{voice}}、{{speed}}）") },
-                                    minLines = 3,
-                                    maxLines = 6,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-
-                            Text("响应音频解析格式", style = MaterialTheme.typography.labelLarge)
-                            val responseFormats = listOf(
-                                "audio" to "音频流直出",
-                                "json_base64" to "JSON Base64",
-                                "json_hex" to "JSON Hex",
-                                "json_url" to "JSON 音频链接"
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                responseFormats.forEach { (code, label) ->
-                                    FilterChip(
-                                        selected = customFormat == code,
-                                        onClick = { customFormat = code },
-                                        label = { Text(label) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = TomatoRed,
-                                            selectedLabelColor = Color.White
-                                        ),
-                                        modifier = Modifier.pressScaleFeedback(pressedScale = 0.93f)
+                                    OutlinedTextField(
+                                        value = customHeaders,
+                                        onValueChange = { customHeaders = it },
+                                        label = { Text("请求头") },
+                                        placeholder = { Text("Authorization: Bearer KEY") },
+                                        minLines = 2,
+                                        maxLines = 4,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
-                                }
-                            }
 
-                            if (customFormat != "audio") {
-                                OutlinedTextField(
-                                    value = customJsonField,
-                                    onValueChange = { customJsonField = it },
-                                    label = { Text("JSON 字段路径（支持点号嵌套，如 data.audio）") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
+                                    if (!customMethod.equals("GET", ignoreCase = true)) {
+                                        OutlinedTextField(
+                                            value = customBody,
+                                            onValueChange = { customBody = it },
+                                            label = { Text("请求体模板") },
+                                            minLines = 3,
+                                            maxLines = 6,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        viewModel.updateTtsConfig(
-                                            engineType = TtsEngineType.CUSTOM_HTTP,
-                                            customTtsName = customName,
-                                            customTtsUrl = customUrl,
-                                            customTtsMethod = customMethod,
-                                            customTtsHeaders = customHeaders,
-                                            customTtsBodyTemplate = customBody,
-                                            customTtsVoice = customVoice,
-                                            customTtsResponseFormat = customFormat,
-                                            customTtsJsonAudioField = customJsonField
-                                        )
-                                    },
-                                    shape = RoundedCornerShape(22.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .menuButtonMotion(entrance, index = 8)
-                                        .testTag("save_custom_tts_button")
-                                ) {
-                                    Text("仅保存")
-                                }
+                                    Text("响应格式", style = MaterialTheme.typography.labelLarge)
+                                    val responseFormats = listOf(
+                                        "audio" to "音频流",
+                                        "json_base64" to "Base64",
+                                        "json_hex" to "Hex",
+                                        "json_url" to "音频链接"
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        responseFormats.forEach { (code, label) ->
+                                            FilterChip(
+                                                selected = customFormat == code,
+                                                onClick = { customFormat = code },
+                                                label = { Text(label) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = TomatoRed,
+                                                    selectedLabelColor = Color.White
+                                                ),
+                                                modifier = Modifier.pressScaleFeedback(pressedScale = 0.93f)
+                                            )
+                                        }
+                                    }
 
-                                Button(
-                                    onClick = {
-                                        viewModel.saveAndTestCustomTts(
-                                            name = customName,
-                                            url = customUrl,
-                                            method = customMethod,
-                                            headers = customHeaders,
-                                            bodyTemplate = customBody,
-                                            voice = customVoice,
-                                            responseFormat = customFormat,
-                                            jsonAudioField = customJsonField
+                                    if (customFormat != "audio") {
+                                        OutlinedTextField(
+                                            value = customJsonField,
+                                            onValueChange = { customJsonField = it },
+                                            label = { Text("JSON 音频字段") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
                                         )
-                                    },
-                                    enabled = !isTestingCustomTts,
-                                    shape = RoundedCornerShape(22.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
-                                    modifier = Modifier
-                                        .weight(1.3f)
-                                        .height(48.dp)
-                                        .menuButtonMotion(entrance, index = 9, enabled = !isTestingCustomTts)
-                                        .testTag("test_custom_tts_button")
-                                ) {
-                                    if (isTestingCustomTts) {
-                                        CircularProgressIndicator(
-                                            color = Color.White,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text("合成测试中…")
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Filled.PlayArrow,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("保存并试听")
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                viewModel.updateTtsConfig(
+                                                    engineType = TtsEngineType.CUSTOM_HTTP,
+                                                    customTtsName = customName,
+                                                    customTtsUrl = customUrl,
+                                                    customTtsMethod = customMethod,
+                                                    customTtsHeaders = customHeaders,
+                                                    customTtsBodyTemplate = customBody,
+                                                    customTtsVoice = customVoice,
+                                                    customTtsResponseFormat = customFormat,
+                                                    customTtsJsonAudioField = customJsonField
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(22.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .menuButtonMotion(entrance, index = 8)
+                                                .testTag("save_custom_tts_button")
+                                        ) {
+                                            Text("仅保存")
+                                        }
+
+                                        Button(
+                                            onClick = {
+                                                viewModel.saveAndTestCustomTts(
+                                                    name = customName,
+                                                    url = customUrl,
+                                                    method = customMethod,
+                                                    headers = customHeaders,
+                                                    bodyTemplate = customBody,
+                                                    voice = customVoice,
+                                                    responseFormat = customFormat,
+                                                    jsonAudioField = customJsonField
+                                                )
+                                            },
+                                            enabled = !isTestingCustomTts,
+                                            shape = RoundedCornerShape(22.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
+                                            modifier = Modifier
+                                                .weight(1.3f)
+                                                .height(48.dp)
+                                                .menuButtonMotion(entrance, index = 9, enabled = !isTestingCustomTts)
+                                                .testTag("test_custom_tts_button")
+                                        ) {
+                                            if (isTestingCustomTts) {
+                                                CircularProgressIndicator(
+                                                    color = Color.White,
+                                                    strokeWidth = 2.dp,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(Modifier.width(8.dp))
+                                                Text("测试中…")
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Filled.PlayArrow,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("保存并试听")
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                }
-            }
 
-            // 3B. Built-in Microsoft Edge Direct Status Card (Zero External Config)
-            if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
-                item {
-                    Card(
-                        shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "微软 Edge 官方语音（内置免配置）",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "已将微软 Edge 官方神经网络语音直连内置到软件内部，无需部署或填写任何外部代理接口与密钥，联网即可直接朗读，断网时自动切回系统语音兜底。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Button(
-                                onClick = { viewModel.previewEdgeVoice(prefs.neuralVoiceId) },
-                                enabled = !isTestingCustomTts,
-                                shape = RoundedCornerShape(22.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .menuButtonMotion(entrance, index = 8, enabled = !isTestingCustomTts)
-                                    .testTag("preview_edge_tts_button")
+                        TtsEngineType.EDGE_TTS_PROXY -> {
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                if (isTestingCustomTts) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(18.dp)
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "微软 Edge 语音",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
                                     )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("正在连接微软官方语音试听…")
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Filled.PlayArrow,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("试听当前微软官方音色")
+                                    Button(
+                                        onClick = { viewModel.previewEdgeVoice(prefs.neuralVoiceId) },
+                                        enabled = !isTestingCustomTts,
+                                        shape = RoundedCornerShape(22.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .menuButtonMotion(entrance, index = 8, enabled = !isTestingCustomTts)
+                                            .testTag("preview_edge_tts_button")
+                                    ) {
+                                        if (isTestingCustomTts) {
+                                            CircularProgressIndicator(
+                                                color = Color.White,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("试听中…")
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Filled.PlayArrow,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("试听当前音色")
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-            }
 
-            // 3C. Azure Official Speech Credentials Card (Only when Azure is selected)
-            if (prefs.ttsEngineType == TtsEngineType.AZURE_SPEECH) {
-                item {
-                    Card(
-                        shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "Azure 官方语音配置",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            OutlinedTextField(
-                                value = azureKey,
-                                onValueChange = { azureKey = it },
-                                label = { Text("Azure Speech 密钥") },
-                                singleLine = true,
+                        TtsEngineType.AZURE_SPEECH -> {
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                                 modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = azureRegion,
-                                onValueChange = { azureRegion = it },
-                                label = { Text("服务区域") },
-                                placeholder = { Text("例如 eastasia / eastus") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Button(
-                                onClick = {
-                                    viewModel.updateTtsConfig(
-                                        azureKey = azureKey,
-                                        azureRegion = azureRegion
-                                    )
-                                },
-                                shape = RoundedCornerShape(22.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .menuButtonMotion(entrance, index = 8)
-                                    .testTag("save_tts_credentials_button")
                             ) {
-                                Text("保存引擎配置")
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "Azure 语音配置",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    OutlinedTextField(
+                                        value = azureKey,
+                                        onValueChange = { azureKey = it },
+                                        label = { Text("Azure Speech 密钥") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = azureRegion,
+                                        onValueChange = { azureRegion = it },
+                                        label = { Text("服务区域") },
+                                        placeholder = { Text("eastasia / eastus") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Button(
+                                        onClick = {
+                                            viewModel.updateTtsConfig(
+                                                azureKey = azureKey,
+                                                azureRegion = azureRegion
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(22.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .menuButtonMotion(entrance, index = 8)
+                                            .testTag("save_tts_credentials_button")
+                                    ) {
+                                        Text("保存配置")
+                                    }
+                                }
                             }
+                        }
+
+                        TtsEngineType.SYSTEM_TTS -> {
+                            // No extra configuration needed for System TTS
                         }
                     }
                 }
@@ -1116,5 +1094,25 @@ fun TtsSettingsScreen(
                 }
             }
         }
+    }
+
+    if (showCustomHelpDialog) {
+        AlertDialog(
+            onDismissRequest = { showCustomHelpDialog = false },
+            title = { Text("自定义 HTTP 接口说明", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "• GET 地址或 POST 请求体均支持占位符：{{text}}、{{voice}}、{{speed}}。\n" +
+                        "• 请求头支持每行 Key: Value 或标准 JSON 对象。\n" +
+                        "• 若响应为 JSON 格式，字段路径支持点号嵌套（例如 data.audio）。",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showCustomHelpDialog = false }) {
+                    Text("知道了")
+                }
+            }
+        )
     }
 }

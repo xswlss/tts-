@@ -3,9 +3,17 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -182,6 +190,7 @@ fun BookshelfScreen(
                     color = Color.Transparent,
                     modifier = Modifier
                         .height(48.dp)
+                        .pressScaleFeedback(pressedScale = 0.94f)
                         .testTag("import_local_button")
                 ) {
                     Box(
@@ -231,14 +240,25 @@ fun BookshelfScreen(
 
                     IconButton(
                         onClick = { viewModel.toggleBookshelfGridMode() },
-                        modifier = Modifier.testTag("toggle_view_mode_button")
+                        modifier = Modifier
+                            .pressScaleFeedback(pressedScale = 0.88f)
+                            .testTag("toggle_view_mode_button")
                     ) {
-                        Icon(
-                            imageVector = if (prefs.bookshelfGridMode) Icons.AutoMirrored.Filled.ViewList else Icons.Filled.GridView,
-                            contentDescription = "切换宫格或列表视图",
-                            tint = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.size(24.dp)
-                        )
+                        AnimatedContent(
+                            targetState = prefs.bookshelfGridMode,
+                            transitionSpec = {
+                                (scaleIn(initialScale = 0.72f, animationSpec = tween(160)) + fadeIn(tween(140))) togetherWith
+                                    (scaleOut(targetScale = 0.72f, animationSpec = tween(120)) + fadeOut(tween(120)))
+                            },
+                            label = "bookshelf_view_icon"
+                        ) { gridMode ->
+                            Icon(
+                                imageVector = if (gridMode) Icons.AutoMirrored.Filled.ViewList else Icons.Filled.GridView,
+                                contentDescription = "切换宫格或列表视图",
+                                tint = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
 
                     IconButton(
@@ -246,7 +266,9 @@ fun BookshelfScreen(
                             manageMode = !manageMode
                             if (!manageMode) selectedIds = emptySet()
                         },
-                        modifier = Modifier.testTag("batch_manage_button")
+                        modifier = Modifier
+                            .pressScaleFeedback(pressedScale = 0.88f)
+                            .testTag("batch_manage_button")
                     ) {
                         Icon(
                             imageVector = if (manageMode) Icons.Filled.Close else Icons.Filled.SelectAll,
@@ -428,7 +450,7 @@ fun BookshelfScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "切书太快啦 · 书架顺序已暂锁（${sortLockState.remainingSeconds}s 后恢复）喵",
+                        text = "排序已暂锁 · ${sortLockState.remainingSeconds}s",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -488,112 +510,135 @@ fun BookshelfScreen(
                     bottomPadding = bottomContentPadding,
                     scrollState = emptyScrollState
                 )
-            } else if (prefs.bookshelfGridMode) {
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 6.dp,
-                        bottom = 16.dp + bottomContentPadding
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(filteredBooks, key = { it.id }) { book ->
-                        val isSelected = selectedIds.contains(book.id)
-                        var itemCoverBounds by remember(book.id) { mutableStateOf<Rect?>(null) }
-                        DisposableEffect(book.id) {
-                            onDispose { onClearCoverBounds(book.id, itemCoverBounds) }
-                        }
-                        BookshelfGridItem(
-                            book = book,
-                            manageMode = manageMode,
-                            isSelected = isSelected,
-                            isHiddenForTransition = hiddenBookId == book.id,
-                            onCoverBoundsChanged = { rect ->
-                                itemCoverBounds = rect
-                                onReportCoverBounds(book.id, rect)
-                            },
-                            onClick = {
-                                if (manageMode) {
-                                    selectedIds = if (isSelected) selectedIds - book.id else selectedIds + book.id
-                                } else if (!interactionBlocked) {
-                                    viewModel.recordBookSwitch(book.id)
-                                    onOpenReader(book, itemCoverBounds, true)
-                                }
-                            },
-                            onLongClick = {
-                                if (!manageMode && !interactionBlocked) {
-                                    manageMode = true
-                                    selectedIds = setOf(book.id)
-                                }
-                            },
-                            onQuickListen = {
-                                if (!interactionBlocked) {
-                                    viewModel.recordBookSwitch(book.id)
-                                    onStartListening(book.id)
-                                }
-                            },
-                            onOpenDetail = {
-                                if (!interactionBlocked) detailBook = book
-                            }
-                        )
-                    }
-                }
             } else {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 6.dp,
-                        bottom = 16.dp + bottomContentPadding
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(filteredBooks, key = { it.id }) { book ->
-                        val isSelected = selectedIds.contains(book.id)
-                        var itemCoverBounds by remember(book.id) { mutableStateOf<Rect?>(null) }
-                        DisposableEffect(book.id) {
-                            onDispose { onClearCoverBounds(book.id, itemCoverBounds) }
-                        }
-                        BookshelfListItem(
-                            book = book,
-                            manageMode = manageMode,
-                            isSelected = isSelected,
-                            isHiddenForTransition = hiddenBookId == book.id,
-                            onCoverBoundsChanged = { rect ->
-                                itemCoverBounds = rect
-                                onReportCoverBounds(book.id, rect)
-                            },
-                            onClick = {
-                                if (manageMode) {
-                                    selectedIds = if (isSelected) selectedIds - book.id else selectedIds + book.id
-                                } else if (!interactionBlocked) {
-                                    viewModel.recordBookSwitch(book.id)
-                                    onOpenReader(book, itemCoverBounds, false)
+                AnimatedContent(
+                    targetState = prefs.bookshelfGridMode,
+                    transitionSpec = {
+                        (fadeIn(tween(220)) + scaleIn(initialScale = 0.97f, animationSpec = tween(220))) togetherWith
+                            (fadeOut(tween(150)) + scaleOut(targetScale = 0.98f, animationSpec = tween(150)))
+                    },
+                    label = "bookshelf_layout_mode"
+                ) { isGrid ->
+                    if (isGrid) {
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(3),
+                            contentPadding = PaddingValues(
+                                start = 16.dp,
+                                end = 16.dp,
+                                top = 6.dp,
+                                bottom = 16.dp + bottomContentPadding
+                            ),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(filteredBooks, key = { it.id }) { book ->
+                                val isSelected = selectedIds.contains(book.id)
+                                var itemCoverBounds by remember(book.id) { mutableStateOf<Rect?>(null) }
+                                DisposableEffect(book.id) {
+                                    onDispose { onClearCoverBounds(book.id, itemCoverBounds) }
                                 }
-                            },
-                            onLongClick = {
-                                if (!manageMode && !interactionBlocked) {
-                                    manageMode = true
-                                    selectedIds = setOf(book.id)
-                                }
-                            },
-                            onQuickListen = {
-                                if (!interactionBlocked) {
-                                    viewModel.recordBookSwitch(book.id)
-                                    onStartListening(book.id)
-                                }
-                            },
-                            onOpenDetail = {
-                                if (!interactionBlocked) detailBook = book
+                                BookshelfGridItem(
+                                    book = book,
+                                    manageMode = manageMode,
+                                    isSelected = isSelected,
+                                    isHiddenForTransition = hiddenBookId == book.id,
+                                    interactionBlocked = interactionBlocked,
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(220),
+                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                        fadeOutSpec = tween(180)
+                                    ),
+                                    onCoverBoundsChanged = { rect ->
+                                        itemCoverBounds = rect
+                                        onReportCoverBounds(book.id, rect)
+                                    },
+                                    onClick = {
+                                        if (manageMode) {
+                                            selectedIds = if (isSelected) selectedIds - book.id else selectedIds + book.id
+                                        } else if (!interactionBlocked) {
+                                            viewModel.recordBookSwitch(book.id)
+                                            onOpenReader(book, itemCoverBounds, true)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (!manageMode && !interactionBlocked) {
+                                            manageMode = true
+                                            selectedIds = setOf(book.id)
+                                        }
+                                    },
+                                    onQuickListen = {
+                                        if (!interactionBlocked) {
+                                            viewModel.recordBookSwitch(book.id)
+                                            onStartListening(book.id)
+                                        }
+                                    },
+                                    onOpenDetail = {
+                                        if (!interactionBlocked) detailBook = book
+                                    }
+                                )
                             }
-                        )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(
+                                start = 16.dp,
+                                end = 16.dp,
+                                top = 6.dp,
+                                bottom = 16.dp + bottomContentPadding
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(filteredBooks, key = { it.id }) { book ->
+                                val isSelected = selectedIds.contains(book.id)
+                                var itemCoverBounds by remember(book.id) { mutableStateOf<Rect?>(null) }
+                                DisposableEffect(book.id) {
+                                    onDispose { onClearCoverBounds(book.id, itemCoverBounds) }
+                                }
+                                BookshelfListItem(
+                                    book = book,
+                                    manageMode = manageMode,
+                                    isSelected = isSelected,
+                                    isHiddenForTransition = hiddenBookId == book.id,
+                                    interactionBlocked = interactionBlocked,
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(220),
+                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                        fadeOutSpec = tween(180)
+                                    ),
+                                    onCoverBoundsChanged = { rect ->
+                                        itemCoverBounds = rect
+                                        onReportCoverBounds(book.id, rect)
+                                    },
+                                    onClick = {
+                                        if (manageMode) {
+                                            selectedIds = if (isSelected) selectedIds - book.id else selectedIds + book.id
+                                        } else if (!interactionBlocked) {
+                                            viewModel.recordBookSwitch(book.id)
+                                            onOpenReader(book, itemCoverBounds, false)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (!manageMode && !interactionBlocked) {
+                                            manageMode = true
+                                            selectedIds = setOf(book.id)
+                                        }
+                                    },
+                                    onQuickListen = {
+                                        if (!interactionBlocked) {
+                                            viewModel.recordBookSwitch(book.id)
+                                            onStartListening(book.id)
+                                        }
+                                    },
+                                    onOpenDetail = {
+                                        if (!interactionBlocked) detailBook = book
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -647,6 +692,8 @@ private fun BookshelfGridItem(
     manageMode: Boolean,
     isSelected: Boolean,
     isHiddenForTransition: Boolean,
+    interactionBlocked: Boolean,
+    modifier: Modifier = Modifier,
     onCoverBoundsChanged: (Rect) -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -661,8 +708,9 @@ private fun BookshelfGridItem(
     )
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .pressScaleFeedback(enabled = !interactionBlocked, pressedScale = 0.96f)
             .clip(RoundedCornerShape(10.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .testTag("book_grid_item_${book.id}")
@@ -681,6 +729,8 @@ private fun BookshelfGridItem(
                 colorSeed = book.coverColorSeed,
                 wordCount = book.totalWordCount,
                 sourceBadge = sourceBadgeLabel(book.sourceType),
+                showWordCountBadge = false,
+                showSourceBadge = false,
                 modifier = Modifier
                     .fillMaxWidth()
                     .graphicsLayer {
@@ -772,7 +822,7 @@ private fun BookshelfGridItem(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "已读 ${book.progressPercent}% · 第${book.currentChapterIndex + 1}章",
+                    text = "${book.progressPercent}% · 第${book.currentChapterIndex + 1}章",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -782,7 +832,9 @@ private fun BookshelfGridItem(
             if (!manageMode) {
                 IconButton(
                     onClick = onOpenDetail,
-                    modifier = Modifier.testTag("book_detail_btn_${book.id}")
+                    modifier = Modifier
+                        .size(28.dp)
+                        .testTag("book_detail_btn_${book.id}")
                 ) {
                     Icon(
                         imageVector = Icons.Filled.MoreVert,
@@ -803,6 +855,8 @@ private fun BookshelfListItem(
     manageMode: Boolean,
     isSelected: Boolean,
     isHiddenForTransition: Boolean,
+    interactionBlocked: Boolean,
+    modifier: Modifier = Modifier,
     onCoverBoundsChanged: (Rect) -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -815,8 +869,9 @@ private fun BookshelfListItem(
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .pressScaleFeedback(enabled = !interactionBlocked, pressedScale = 0.98f)
             .clip(RoundedCornerShape(12.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
@@ -826,7 +881,7 @@ private fun BookshelfListItem(
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (manageMode) {
+            AnimatedVisibility(visible = manageMode) {
                 Checkbox(
                     checked = isSelected,
                     onCheckedChange = { onClick() }
@@ -945,14 +1000,14 @@ private fun EmptyBookshelfView(
         )
         Spacer(Modifier.height(18.dp))
         Text(
-            text = if (isSearchResult) "没找到匹配的藏书喵~" else "书架空空如也，快来投喂新书喵~",
+            text = if (isSearchResult) "没找到匹配书籍" else "书架还是空的",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = if (isSearchResult) "换个书名、作者或 AI 标签关键词试试看喵"
-            else "本软件不内置搜书，去「MewCP」接入外部 AI（Cursor / Claude 等），用猫猫上下文协议帮你抓书投喂进书架；也支持导入本地 TXT / EPUB 喵！",
+            text = if (isSearchResult) "换个关键词试试"
+            else "导入本地小说，或让 AI 帮你全网找书",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

@@ -29,8 +29,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MenuBook
@@ -38,6 +36,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -87,6 +86,7 @@ import com.example.agent.AgentPromptConfig
 import com.example.agent.AgentPromptDefaults
 import com.example.agent.LegadoRuleEngine
 import com.example.agent.LlmProviderRegistry
+import com.example.ui.components.AnimatedExpandChevron
 import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.pressScaleFeedback
@@ -135,6 +135,8 @@ fun AgentSettingsScreen(
     var outputStylePrompt by remember(cfg.prompts.outputStylePrompt) { mutableStateOf(cfg.prompts.outputStylePrompt) }
 
     var showAssembledPreview by remember { mutableStateOf(false) }
+    var showAdvancedApiParams by remember { mutableStateOf(false) }
+    var showHelpDialog by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var showImportSourceDialog by remember { mutableStateOf(false) }
     var showSourceListExpanded by remember { mutableStateOf(false) }
@@ -165,14 +167,7 @@ fun AgentSettingsScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("Agent 多模型与提示词管理", fontWeight = FontWeight.Bold)
-                        Text(
-                            text = "多供应商 SSE 流式 · 17 项官方搜索/精准封面/按标签找书与书源",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text("Agent 设置", fontWeight = FontWeight.Bold)
                 },
                 navigationIcon = {
                     IconButton(
@@ -180,6 +175,18 @@ fun AgentSettingsScreen(
                         modifier = Modifier.menuButtonMotion(entrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { showHelpDialog = true },
+                        modifier = Modifier.pressScaleFeedback(pressedScale = 0.88f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.HelpOutline,
+                            contentDescription = "参数与书源说明",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -220,17 +227,12 @@ fun AgentSettingsScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "模型供应商与 API 接入（仅存本机）",
+                                text = "模型与密钥",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                         }
 
-                        Text(
-                            text = "选择模型供应商（每个供应商独立记住密钥与模型）",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold
-                        )
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -297,44 +299,17 @@ fun AgentSettingsScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "已锁定最新模型：${LlmProviderRegistry.DEEPSEEK_LATEST_MODEL_NAME}",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MewcpMidnightBlue
-                                        )
-                                        Text(
-                                            text = "官方 API 模型 ID：${selectedProvider.defaultModel}（1M 上下文 · 仅允许接入最新模型，已禁用旧版 V3 / R1）",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
+                                    Text(
+                                        text = "已锁定：${LlmProviderRegistry.DEEPSEEK_LATEST_MODEL_NAME} · ${selectedProvider.defaultModel}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MewcpMidnightBlue,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
                             }
-
-                            OutlinedTextField(
-                                value = selectedProvider.defaultModel,
-                                onValueChange = {},
-                                readOnly = true,
-                                enabled = false,
-                                label = { Text("模型名称 Model ID（已锁定最新）") },
-                                trailingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Filled.Lock,
-                                        contentDescription = "已锁定最新模型"
-                                    )
-                                },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
                         } else {
                             if (selectedProvider.suggestedModels.isNotEmpty()) {
-                                Text(
-                                    text = "快捷模型预设（下方输入框也可填任意模型 ID）",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold
-                                )
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -356,7 +331,7 @@ fun AgentSettingsScreen(
                             OutlinedTextField(
                                 value = model,
                                 onValueChange = { model = it },
-                                label = { Text("模型名称 Model ID") },
+                                label = { Text("Model ID") },
                                 placeholder = { Text(selectedProvider.defaultModel) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
@@ -369,18 +344,12 @@ fun AgentSettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Text(
-                                        text = "深度思考模式（Thinking Mode）",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = "默认开启，先推理再调工具并自动回传思考上下文；关闭后切为极速非思考模式",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                                Text(
+                                    text = "深度思考模式",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 Switch(
                                     checked = thinkingEnabled,
                                     onCheckedChange = { thinkingEnabled = it },
@@ -396,27 +365,20 @@ fun AgentSettingsScreen(
                                 enter = expandVertically(tween(180)) + fadeIn(),
                                 exit = shrinkVertically(tween(150)) + fadeOut()
                             ) {
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = "思考强度（reasoning_effort）",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        LlmProviderRegistry.THINKING_EFFORT_OPTIONS.forEach { (effortId, label) ->
-                                            FilterChip(
-                                                selected = reasoningEffort == effortId,
-                                                onClick = { reasoningEffort = effortId },
-                                                label = { Text(label) },
-                                                colors = FilterChipDefaults.filterChipColors(
-                                                    selectedContainerColor = MewcpMidnightBlue,
-                                                    selectedLabelColor = Color.White
-                                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    LlmProviderRegistry.THINKING_EFFORT_OPTIONS.forEach { (effortId, label) ->
+                                        FilterChip(
+                                            selected = reasoningEffort == effortId,
+                                            onClick = { reasoningEffort = effortId },
+                                            label = { Text(label) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = MewcpMidnightBlue,
+                                                selectedLabelColor = Color.White
                                             )
-                                        }
+                                        )
                                     }
                                 }
                             }
@@ -428,18 +390,12 @@ fun AgentSettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Text(
-                                        text = "优先使用 DeepSeek 官方搜索 / 抓取 API",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = "调用自研搜索引擎与云端抓页（¥5/千次，无结果或失败不扣费），显著减少分词污染与抓页拦截；关闭后回退必应/搜狗",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                                Text(
+                                    text = "官方搜索增强",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 Switch(
                                     checked = useDeepSeekSearchApi,
                                     onCheckedChange = { useDeepSeekSearchApi = it },
@@ -451,33 +407,17 @@ fun AgentSettingsScreen(
                             }
                         }
 
-                        OutlinedTextField(
-                            value = baseUrl,
-                            onValueChange = { baseUrl = it },
-                            label = { Text("API Base URL（OpenAI 兼容地址）") },
-                            placeholder = { Text(selectedProvider.defaultBaseUrl) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        // SSE Streaming Toggle
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                Text(
-                                    text = "SSE 流式逐字输出",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "实时逐字输出回复与深度思考过程（若少数中转站不兼容流式工具调用可关闭）",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = "SSE 流式输出",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
                             Switch(
                                 checked = streamEnabled,
                                 onCheckedChange = { streamEnabled = it },
@@ -488,40 +428,80 @@ fun AgentSettingsScreen(
                             )
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        // Collapsible Advanced API Parameters
+                        Surface(
+                            onClick = { showAdvancedApiParams = !showAdvancedApiParams },
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("单轮最大工具调用步数", style = MaterialTheme.typography.bodyMedium)
-                            Text("$maxToolSteps 步", color = TomatoRed, fontWeight = FontWeight.Bold)
-                        }
-                        Slider(
-                            value = maxToolSteps.toFloat(),
-                            onValueChange = { maxToolSteps = it.roundToInt().coerceIn(2, 20) },
-                            valueRange = 2f..20f,
-                            colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed)
-                        )
-
-                        if (!isReasoning) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("回复随机度 Temperature", style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    String.format(Locale.US, "%.2f", temperature),
-                                    color = TomatoRed,
-                                    fontWeight = FontWeight.Bold
-                                )
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "高级参数",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    AnimatedExpandChevron(expanded = showAdvancedApiParams)
+                                }
+                                AnimatedVisibility(
+                                    visible = showAdvancedApiParams,
+                                    enter = expandVertically(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)) + fadeIn(),
+                                    exit = shrinkVertically(tween(160)) + fadeOut()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(top = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            value = baseUrl,
+                                            onValueChange = { baseUrl = it },
+                                            label = { Text("API Base URL") },
+                                            placeholder = { Text(selectedProvider.defaultBaseUrl) },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text("最大工具步数", style = MaterialTheme.typography.bodyMedium)
+                                            Text("$maxToolSteps 步", color = TomatoRed, fontWeight = FontWeight.Bold)
+                                        }
+                                        Slider(
+                                            value = maxToolSteps.toFloat(),
+                                            onValueChange = { maxToolSteps = it.roundToInt().coerceIn(2, 20) },
+                                            valueRange = 2f..20f,
+                                            colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed)
+                                        )
+                                        if (!isReasoning) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text("Temperature", style = MaterialTheme.typography.bodyMedium)
+                                                Text(
+                                                    String.format(Locale.US, "%.2f", temperature),
+                                                    color = TomatoRed,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                            Slider(
+                                                value = temperature,
+                                                onValueChange = { temperature = it },
+                                                valueRange = 0f..1.3f,
+                                                colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed)
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                            Slider(
-                                value = temperature,
-                                onValueChange = { temperature = it },
-                                valueRange = 0f..1.3f,
-                                colors = SliderDefaults.colors(thumbColor = TomatoRed, activeTrackColor = TomatoRed)
-                            )
                         }
 
                         Button(
@@ -597,12 +577,6 @@ fun AgentSettingsScreen(
                                 }
                             }
                         }
-
-                        Text(
-                            text = "兼容「阅读 Legado」JSON 书源（含站内搜索与分类标签发现页）；AI 找书与按标签搜书时会优先走已导入书源，并自动屏蔽失效/反爬域名避免反复试错。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -806,12 +780,6 @@ fun AgentSettingsScreen(
                             }
                         }
 
-                        Text(
-                            text = "一键切换内置人设或管理自定义方案；默认已开启全网任意站点找书、遇反爬/VIP自动换源策略，下方 4 块提示词均可自由编辑。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -864,11 +832,10 @@ fun AgentSettingsScreen(
                 }
             }
 
-            // 3. Four Modular Prompt Editors
+            // 3. Four Collapsible Modular Prompt Editors
             item {
                 PromptEditorCard(
-                    title = "1. 人设与性格提示词（默认：找书猫娘）",
-                    hint = "定义 AI 的说话风格、称呼与性格",
+                    title = "1. 人设与性格",
                     value = personaPrompt,
                     onValueChange = { personaPrompt = it },
                     onRestoreDefault = { personaPrompt = AgentPromptDefaults.CATGIRL_PERSONA },
@@ -878,8 +845,7 @@ fun AgentSettingsScreen(
 
             item {
                 PromptEditorCard(
-                    title = "2. 全网找书与自动换源策略提示词",
-                    hint = "控制全站检索、遇反爬/VIP/全文保护自动换第三方镜像站及爬书策略",
+                    title = "2. 全网找书与换源策略",
                     value = bookSearchPrompt,
                     onValueChange = { bookSearchPrompt = it },
                     onRestoreDefault = { bookSearchPrompt = AgentPromptDefaults.BOOK_SEARCH_STRATEGY },
@@ -889,8 +855,7 @@ fun AgentSettingsScreen(
 
             item {
                 PromptEditorCard(
-                    title = "3. 工具调用与服务器权限规则",
-                    hint = "约束本地书架、跨站抓取与 VPS 受限下载/目录管理工具的使用规范",
+                    title = "3. 工具调用与权限规则",
                     value = toolRulesPrompt,
                     onValueChange = { toolRulesPrompt = it },
                     onRestoreDefault = { toolRulesPrompt = AgentPromptDefaults.TOOL_AND_SERVER_RULES },
@@ -900,8 +865,7 @@ fun AgentSettingsScreen(
 
             item {
                 PromptEditorCard(
-                    title = "4. 回复与汇报格式提示词",
-                    hint = "定义候选书源清单、换源说明与下载完成后的汇报模板",
+                    title = "4. 回复与汇报格式",
                     value = outputStylePrompt,
                     onValueChange = { outputStylePrompt = it },
                     onRestoreDefault = { outputStylePrompt = AgentPromptDefaults.OUTPUT_STYLE },
@@ -953,12 +917,12 @@ fun AgentSettingsScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f)
                                 )
-                                IconButton(
+                                TextButton(
                                     onClick = { showAssembledPreview = !showAssembledPreview },
-                                    modifier = Modifier.pressScaleFeedback(pressedScale = 0.88f)
+                                    modifier = Modifier.pressScaleFeedback(pressedScale = 0.92f)
                                 ) {
-                                    Icon(
-                                        imageVector = if (showAssembledPreview) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                    AnimatedExpandChevron(
+                                        expanded = showAssembledPreview,
                                         contentDescription = "展开预览"
                                     )
                                 }
@@ -1099,54 +1063,101 @@ fun AgentSettingsScreen(
             }
         )
     }
+    if (showHelpDialog) {
+        AlertDialog(
+            onDismissRequest = { showHelpDialog = false },
+            title = { Text("Agent 参数与书源说明", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "• 每个模型供应商独立保存 API Key 与模型设置，数据仅存本机。\n" +
+                        "• 开启「官方搜索增强」会调用 DeepSeek 搜索/抓取接口（无结果或失败不扣费），关闭则回退常规引擎。\n" +
+                        "• 支持导入 Legado JSON 书源（含分类标签发现页），自动屏蔽失效域名。\n" +
+                        "• 若中转站不支持流式工具调用，可在开关中关闭 SSE 流式输出。",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showHelpDialog = false }) {
+                    Text("知道了")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun PromptEditorCard(
     title: String,
-    hint: String,
     value: String,
     onValueChange: (String) -> Unit,
     onRestoreDefault: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var expanded by remember(title) { mutableStateOf(false) }
+
     Card(
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Surface(
+                onClick = { expanded = !expanded },
+                color = Color.Transparent,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = "$hint · ${value.length} 字",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                TextButton(
-                    onClick = onRestoreDefault,
-                    modifier = Modifier.pressScaleFeedback(pressedScale = 0.92f)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("恢复默认", color = TomatoRed, style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "${value.length} 字",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(end = 8.dp)
+                    )
+                    AnimatedExpandChevron(expanded = expanded)
                 }
             }
-            OutlinedTextField(
-                value = value,
-                onValueChange = onValueChange,
-                minLines = 4,
-                maxLines = 10,
-                modifier = Modifier.fillMaxWidth()
-            )
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)) + fadeIn(),
+                exit = shrinkVertically(tween(160)) + fadeOut()
+            ) {
+                Column(
+                    modifier = Modifier.padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = onRestoreDefault,
+                            modifier = Modifier.pressScaleFeedback(pressedScale = 0.92f)
+                        ) {
+                            Text("恢复默认", color = TomatoRed, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        minLines = 4,
+                        maxLines = 10,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
         }
     }
 }

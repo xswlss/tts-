@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -90,6 +93,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
@@ -115,8 +119,11 @@ import com.example.data.local.TtsEngineType
 import com.example.data.local.TtsVoicePresets
 import kotlin.math.roundToInt
 import com.example.ui.components.AnimatedAudioWave
+import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.BookCoverCard
+import com.example.ui.components.SlidingSegmentedControl
 import com.example.ui.components.menuButtonMotion
+import com.example.ui.components.pressScaleFeedback
 import com.example.ui.components.rememberCoverAdaptiveTheme
 import com.example.ui.components.rememberSecondaryEntranceDriver
 import com.example.ui.components.staggeredMenuEntrance
@@ -206,35 +213,26 @@ fun AudioPlayerScreen(
             }
 
             // Center Mode Switch Pill (Cover <-> Lyrics)
-            Row(
+            Box(
                 modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
+                contentAlignment = Alignment.Center
             ) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = Color.White.copy(alpha = 0.12f)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(3.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        PlayerModeChip(
-                            text = "封面",
-                            selected = !showFollowAlongLyrics,
-                            onClick = { showFollowAlongLyrics = false },
-                            testTag = "player_mode_cover",
-                            modifier = Modifier.menuButtonMotion(entrance, index = 1, slideOffsetDp = 8.dp)
-                        )
-                        PlayerModeChip(
-                            text = "跟读",
-                            selected = showFollowAlongLyrics,
-                            onClick = { showFollowAlongLyrics = true },
-                            testTag = "player_mode_lyrics",
-                            modifier = Modifier.menuButtonMotion(entrance, index = 2, slideOffsetDp = 8.dp)
-                        )
-                    }
-                }
+                SlidingSegmentedControl(
+                    items = listOf("封面", "跟读"),
+                    selectedIndex = if (showFollowAlongLyrics) 1 else 0,
+                    onSelect = { showFollowAlongLyrics = (it == 1) },
+                    height = 36.dp,
+                    outerPadding = 3.dp,
+                    cornerRadius = 18.dp,
+                    containerColor = Color.White.copy(alpha = 0.14f),
+                    indicatorColor = Color.White.copy(alpha = 0.28f),
+                    selectedTextColor = Color.White,
+                    unselectedTextColor = Color.White.copy(alpha = 0.68f),
+                    itemTestTags = listOf("player_mode_cover", "player_mode_lyrics"),
+                    modifier = Modifier
+                        .width(148.dp)
+                        .menuButtonMotion(entrance, index = 1, slideOffsetDp = 8.dp)
+                )
             }
 
             if (onQuickSynthAudio != null && state.bookId.isNotBlank() && !state.bookId.startsWith("builtin_")) {
@@ -466,19 +464,28 @@ fun AudioPlayerScreen(
                     .testTag("player_play_pause_button")
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    if (state.isBuffering) {
-                        CircularProgressIndicator(
-                            color = adaptiveTheme.topColor,
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (state.isPlaying) "暂停朗读" else "开始朗读",
-                            tint = adaptiveTheme.bottomColor,
-                            modifier = Modifier.size(36.dp)
-                        )
+                    AnimatedContent(
+                        targetState = state.isBuffering to state.isPlaying,
+                        transitionSpec = {
+                            (scaleIn(initialScale = 0.7f, animationSpec = tween(170)) + fadeIn(tween(140))) togetherWith
+                                (scaleOut(targetScale = 0.7f, animationSpec = tween(120)) + fadeOut(tween(120)))
+                        },
+                        label = "player_main_transport_icon"
+                    ) { (buffering, playing) ->
+                        if (buffering) {
+                            CircularProgressIndicator(
+                                color = adaptiveTheme.topColor,
+                                strokeWidth = 3.dp,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (playing) "暂停朗读" else "开始朗读",
+                                tint = adaptiveTheme.bottomColor,
+                                modifier = Modifier.size(36.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -746,6 +753,17 @@ private fun TomatoCoverCenterStage(
     onOpenVoicePicker: () -> Unit,
     onOpenLyrics: () -> Unit
 ) {
+    val coverScale by animateFloatAsState(
+        targetValue = if (state.isPlaying) 1.0f else 0.92f,
+        animationSpec = AppMotionSpec.SPRING_GENTLE,
+        label = "player_cover_scale"
+    )
+    val haloAlpha by animateFloatAsState(
+        targetValue = if (state.isPlaying) 0.22f else 0.08f,
+        animationSpec = tween(320),
+        label = "player_cover_halo_alpha"
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -753,28 +771,43 @@ private fun TomatoCoverCenterStage(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceEvenly
     ) {
-        // Elevated 3:4 Tomato Book Cover with soft ambient halo
-        Box(contentAlignment = Alignment.Center) {
+        // Elevated 3:4 Tomato Book Cover with play-state breathing & chapter transition
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.graphicsLayer {
+                scaleX = coverScale
+                scaleY = coverScale
+            }
+        ) {
             Box(
                 modifier = Modifier
                     .size(width = 194.dp, height = 258.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(accentColor.copy(alpha = 0.16f))
+                    .background(accentColor.copy(alpha = haloAlpha))
             )
-            BookCoverCard(
-                title = state.bookTitle.ifBlank { "喵CP阅读" },
-                author = state.bookAuthor,
-                coverUrl = state.coverUrl,
-                colorSeed = state.coverColorSeed,
-                modifier = Modifier
-                    .width(184.dp)
-                    .shadow(22.dp, RoundedCornerShape(14.dp))
-                    .border(
-                        width = 1.dp,
-                        color = Color.White.copy(alpha = 0.22f),
-                        shape = RoundedCornerShape(14.dp)
-                    )
-            )
+            AnimatedContent(
+                targetState = "${state.bookId}_${state.chapterIndex}",
+                transitionSpec = {
+                    (fadeIn(tween(240)) + scaleIn(initialScale = 0.95f, animationSpec = tween(240))) togetherWith
+                        (fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)))
+                },
+                label = "player_cover_transition"
+            ) { _ ->
+                BookCoverCard(
+                    title = state.bookTitle.ifBlank { "喵CP阅读" },
+                    author = state.bookAuthor,
+                    coverUrl = state.coverUrl,
+                    colorSeed = state.coverColorSeed,
+                    modifier = Modifier
+                        .width(184.dp)
+                        .shadow(22.dp, RoundedCornerShape(14.dp))
+                        .border(
+                            width = 1.dp,
+                            color = Color.White.copy(alpha = 0.22f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                )
+            }
         }
 
         // Book Title, Chapter Subtitle & Tappable Voice Pill
@@ -825,6 +858,7 @@ private fun TomatoCoverCenterStage(
                 },
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
+                    .pressScaleFeedback(pressedScale = 0.94f)
                     .testTag("player_voice_pill")
             ) {
                 Row(
@@ -969,16 +1003,13 @@ private fun TomatoFollowAlongLyricsStage(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = if (state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO) {
-                        val modeText = if (state.isExactTimelineAligned) "精准时间轴逐句锁定" else "智能语速时间轴对齐"
-                        "$modeText · 轻点任意段落立即跳转"
-                    } else {
-                        "轻点任意段落立即跳转朗读"
-                    },
-                    color = Color.White.copy(alpha = 0.62f),
-                    style = MaterialTheme.typography.labelSmall
-                )
+                if (state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO) {
+                    Text(
+                        text = if (state.isExactTimelineAligned) "精准对齐" else "语速对齐",
+                        color = Color.White.copy(alpha = 0.62f),
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
             }
             TextButton(onClick = onBackToCover) {
                 Text("返回封面", color = accentColor)

@@ -125,17 +125,17 @@ val Typography = Typography(
         lineHeight = 19.sp
     ),
     labelMedium = TextStyle(
-        fontFamily = MewcpAccentFontFamily,
+        fontFamily = MewcpBodyFontFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
         lineHeight = 16.sp,
-        letterSpacing = 0.3.sp
+        letterSpacing = 0.2.sp
     ),
     labelSmall = TextStyle(
-        fontFamily = MewcpAccentFontFamily,
+        fontFamily = MewcpBodyFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 10.5.sp,
+        fontSize = 11.sp,
         lineHeight = 14.sp,
-        letterSpacing = 0.25.sp
+        letterSpacing = 0.15.sp
     )
 )
