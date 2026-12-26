@@ -221,7 +221,8 @@ class NovelTextCleanupEngineUnitTest {
         val prepared = pipeline.prepareChapter("超长章节压测", paras, standardEnabled(), "perf_book")
         val elapsedMs = System.currentTimeMillis() - startMs
         assertTrue("Expected 1500-paragraph cleanup < 1500ms, took ${elapsedMs}ms", elapsedMs < 1500L)
-        assertTrue(prepared.filteredParagraphCount >= 80)
+        // Exact union count: 50 (i%30==0) + 34 (i%45==0) - 17 (i%90==0) = 67
+        assertEquals(67, prepared.filteredParagraphCount)
         assertEquals(1500, prepared.spokenParagraphsAligned.size)
     }
 

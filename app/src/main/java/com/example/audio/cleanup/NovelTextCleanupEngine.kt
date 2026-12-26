@@ -110,13 +110,9 @@ class NovelTextCleanupEngine {
                 continue
             }
 
-            // 3. Site ads / watermarks / bare URLs
+            // 3. Site ads / watermarks / bare URLs (strip inline bracketed watermarks & URLs FIRST
+            //    so normal story sentences containing an inline watermark are preserved!)
             if (config.filterSiteAdsAndUrls) {
-                if (isStandaloneSiteAdOrUrl(current)) {
-                    hits.add(CleanupHit("site_ad", "网站广告水印", current.length))
-                    results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
-                    continue
-                }
                 val afterBracketAd = INLINE_BRACKET_AD_REGEX.replace(current, "").trim()
                 if (afterBracketAd.length < current.length) {
                     hits.add(CleanupHit("site_ad", "网站广告水印", current.length - afterBracketAd.length))
@@ -126,6 +122,15 @@ class NovelTextCleanupEngine {
                 if (afterUrl.length < current.length) {
                     hits.add(CleanupHit("url", "推广网址链接", current.length - afterUrl.length))
                     current = afterUrl
+                }
+                if (current.isEmpty()) {
+                    results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
+                    continue
+                }
+                if (isStandaloneSiteAdOrUrl(current)) {
+                    hits.add(CleanupHit("site_ad", "网站广告水印", current.length))
+                    results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
+                    continue
                 }
             }
 
@@ -412,7 +417,7 @@ class NovelTextCleanupEngine {
         )
 
         private val NAVIGATION_LINE_REGEX = Regex(
-            """^[（(\[【<\s]*(?:上一章|下一章|返回目录|查看目录|返回书页|章节目录|加入书签|书签|章节报错|报错|本章完|本章未完|未完待续|待续|请翻页继续阅读|请点击下一页继续阅读|点击下一页继续阅读|翻页继续阅读|（本章未完，请翻页）|本章未完，请点击下一页继续阅读！)[）)\]】>\s！!。~～，,、/|\-·]*$"""
+            """^[（(\[【<\s]*(?:上一章|下一章|返回目录|查看目录|返回书页|章节目录|加入书签|书签|章节报错|报错|本章完|本章未完(?:[，,\s]*(?:请)?(?:点击)?(?:翻页|下一页)继续阅读)?|未完待续|待续|请翻页继续阅读|请点击下一页继续阅读|点击下一页继续阅读|翻页继续阅读)[）)\]】>\s！!。~～，,、/|\-·]*$"""
         )
 
         private val BARE_URL_LINE_REGEX = Regex(
@@ -441,7 +446,7 @@ class NovelTextCleanupEngine {
         )
 
         private val PROMO_LINE_REGEX = Regex(
-            """^[（(\[【\s]*(?:(?:跪求|拜求|疯求|诚求|求一波|求一下|求个|求|大家有|各位|兄弟们|大佬们|书友们|麻烦|喜欢本书|觉得好看|支持一下)[^“”「」『』"]{0,32}(?:月票|推荐票|推荐|收藏|订阅|打赏|追读|鲜花|评价票|五星好评|催更|票票|票)|(?:月票|推荐票|收藏|订阅|打赏|追读|加更|爆更)[^“”「」『』"]{0,24}(?:加更|支持|谢谢|感谢|拜谢|冲榜|走起|投给))[）)\]】\s！!。~～，,、.·]*$"""
+            """^[（(\[【\s]*(?:(?:跪求|拜求|疯求|诚求|求一波|求一下|求个|求|大家有|各位|兄弟们|大佬们|书友们|麻烦|喜欢本书|觉得好看|支持一下)[^“”「」『』"]{0,32}(?:月票|推荐票|推荐|收藏|订阅|打赏|追读|鲜花|评价票|五星好评|催更|票票|票)|(?:月票|推荐票|收藏|订阅|打赏|追读|加更|爆更)[^“”「」『』"]{0,24}(?:加更|支持|谢谢|感谢|拜谢|冲榜|走起|投给))(?:[！!。~～，,、.\s·]*(?:兄弟们|大佬们|书友们|各位|大家|支持一下|谢谢|感谢|拜谢|多谢|加更|爆更|走起|冲榜|求月票|求推荐票|求推荐|求收藏|求订阅|求打赏|求追读))*[）)\]】\s！!。~～，,、.·]*$"""
         )
 
         private val INLINE_BRACKET_PROMO_REGEX = Regex(
