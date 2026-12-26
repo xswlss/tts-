@@ -79,6 +79,7 @@ fun MeScreen(
     onOpenAgentChat: () -> Unit = {},
     onOpenAgentSettings: () -> Unit = {},
     onOpenAudioStudio: () -> Unit = {},
+    onOpenOfflineAudio: () -> Unit = {},
     onOpenTtsSettings: () -> Unit,
     onOpenImportSettings: () -> Unit,
     onOpenAnalytics: (originBounds: Rect?) -> Unit = {},
@@ -318,6 +319,18 @@ fun MeScreen(
                         trailingValue = "预缓存 ${prefs.preCacheChapterCount} 章",
                         onClick = onOpenImportSettings,
                         testTag = "me_open_import_settings"
+                    )
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+
+                    SettingsNavigationRow(
+                        icon = Icons.Filled.CleaningServices,
+                        title = "离线听书与缓存",
+                        onClick = onOpenOfflineAudio,
+                        testTag = "me_open_offline_audio"
                     )
                 }
             }

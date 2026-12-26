@@ -18,7 +18,9 @@ import java.util.Locale
         ChapterEntity::class,
         BookmarkEntity::class,
         ReadingStatsEntity::class,
-        ReadingActivitySessionEntity::class
+        ReadingActivitySessionEntity::class,
+        OfflineAudioPackageEntity::class,
+        OfflineDownloadTaskEntity::class
     ],
     version = AppDatabase.DB_VERSION,
     exportSchema = false
@@ -29,10 +31,11 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun bookmarkDao(): BookmarkDao
     abstract fun readingStatsDao(): ReadingStatsDao
     abstract fun readingActivityDao(): ReadingActivityDao
+    abstract fun offlineAudioDao(): OfflineAudioDao
 
     companion object {
         const val DB_NAME = "ai_free_audiobook.db"
-        const val DB_VERSION = 7
+        const val DB_VERSION = 8
         private const val MAX_DB_BACKUPS = 3
 
         @Volatile
@@ -115,6 +118,63 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 addColumnIfMissing(db, "chapters", "lastAudioSourceIdentity", "TEXT")
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS offline_audio_packages (
+                        packageKey TEXT NOT NULL PRIMARY KEY,
+                        bookId TEXT NOT NULL,
+                        chapterIndex INTEGER NOT NULL,
+                        chapterId INTEGER NOT NULL,
+                        chapterTitle TEXT NOT NULL,
+                        rawContentHash TEXT NOT NULL,
+                        spokenContentHash TEXT NOT NULL,
+                        engineType TEXT NOT NULL,
+                        voiceId TEXT NOT NULL,
+                        speechRate REAL NOT NULL,
+                        speechPitch INTEGER NOT NULL,
+                        plannerVersion TEXT NOT NULL,
+                        manifestPath TEXT NOT NULL,
+                        directoryPath TEXT NOT NULL,
+                        totalBytes INTEGER NOT NULL,
+                        chunkCount INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        createdAt INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_offline_audio_packages_bookId ON offline_audio_packages(bookId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_offline_audio_packages_bookId_chapterIndex ON offline_audio_packages(bookId, chapterIndex)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_offline_audio_packages_bookId_rawContentHash_spokenContentHash ON offline_audio_packages(bookId, rawContentHash, spokenContentHash)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS offline_download_tasks (
+                        taskId TEXT NOT NULL PRIMARY KEY,
+                        bookId TEXT NOT NULL,
+                        chapterIndex INTEGER NOT NULL,
+                        chapterId INTEGER NOT NULL,
+                        chapterTitle TEXT NOT NULL,
+                        scopeType TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        wifiOnly INTEGER NOT NULL,
+                        progressCurrent INTEGER NOT NULL,
+                        progressTotal INTEGER NOT NULL,
+                        errorMessage TEXT,
+                        retryCount INTEGER NOT NULL,
+                        configSignature TEXT NOT NULL,
+                        createdAt INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_offline_download_tasks_bookId ON offline_download_tasks(bookId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_offline_download_tasks_bookId_chapterIndex ON offline_download_tasks(bookId, chapterIndex)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_offline_download_tasks_status ON offline_download_tasks(status)")
             }
         }
 
@@ -207,7 +267,7 @@ abstract class AppDatabase : RoomDatabase() {
                         AppDatabase::class.java,
                         DB_NAME
                     )
-                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                         .build()
                         .also { INSTANCE = it }
                 }

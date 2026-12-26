@@ -715,9 +715,8 @@ class BookRepository(
         val chapter = database.chapterDao().getChapter(bookId, chapterIndex)
         val contentHash12 = ChapterContentFingerprint.compute(chapter?.content)?.take(12)
         val existingPath = chapter?.audioLocalPath
-        if (!forceCheckRemote && !existingPath.isNullOrBlank()) {
+        val validLocalAudio: ResolvedChapterAudio? = if (!existingPath.isNullOrBlank()) {
             val file = File(existingPath)
-            // Validate internal app-cached audio filename matches current full content hash (never delete user's original files)
             val isManagedCache = runCatching {
                 file.canonicalPath.startsWith(chapterAudioCacheDir.canonicalPath)
             }.getOrDefault(false)
@@ -729,7 +728,6 @@ class BookRepository(
                 true
             }
             if (hashTagMatch && file.exists() && file.length() > 256L) {
-                file.setLastModified(System.currentTimeMillis())
                 val cues = parseAlignmentCues(chapter.audioAlignmentJson)
                 val resolvedModelId = CloudTtsModels.normalizeModelId(
                     raw = chapter.audioTtsModel,
@@ -740,7 +738,7 @@ class BookRepository(
                     ttsModelLabel = chapter.audioTtsModelLabel,
                     voiceLabel = chapter.audioVoiceLabel
                 )
-                return ResolvedChapterAudio(
+                ResolvedChapterAudio(
                     audioFile = file,
                     durationMs = chapter.audioDurationMs,
                     voiceLabel = chapter.audioVoiceLabel.orEmpty().ifBlank { "云端精制音轨" },
@@ -749,11 +747,19 @@ class BookRepository(
                     alignmentMode = chapter.audioAlignmentMode.orEmpty().ifBlank { if (cues.isNotEmpty()) "cues" else "auto_weighted" },
                     cues = cues
                 )
+            } else {
+                null
             }
+        } else {
+            null
+        }
+        if (!forceCheckRemote && validLocalAudio != null) {
+            validLocalAudio.audioFile.setLastModified(System.currentTimeMillis())
+            return validLocalAudio
         }
 
         val prefs = preferences.preferencesFlow.first()
-        if (!prefs.isCloudApproved) return null
+        if (!prefs.isCloudApproved) return validLocalAudio
 
         val book = database.bookDao().getBookById(bookId)
         val mayHaveCloudAudio = forceCheckRemote ||
@@ -761,7 +767,7 @@ class BookRepository(
             (book != null && book.audioChaptersCount > 0)
 
         if (!mayHaveCloudAudio && !forceCheckRemote) {
-            return null
+            return validLocalAudio
         }
 
         val metaResult = handleAuthFailure(
@@ -773,7 +779,8 @@ class BookRepository(
                 chapterIndex = chapterIndex
             )
         )
-        val meta = metaResult.getOrNull() ?: return null
+        // Offline-first safety: if remote check fails, fall back to valid local cached audio
+        val meta = metaResult.getOrNull() ?: return validLocalAudio
 
         val safeBookDir = File(chapterAudioCacheDir, sanitizeCacheName(bookId)).apply { mkdirs() }
         val ext = when {
@@ -1382,20 +1389,60 @@ class BookRepository(
     }
 
     // Cache Management
-    suspend fun calculateCacheSizeBytes(): Long = withContext(Dispatchers.IO) {
+    suspend fun calculateCacheBreakdown(): com.example.audio.offline.CacheBreakdown = withContext(Dispatchers.IO) {
         val ttsCacheDir = File(context.cacheDir, "tts_audio")
+        val edgeCacheDir = File(context.cacheDir, "edge_chapters")
+        val offlineDir = com.example.audio.offline.OfflineAudioStorage.rootDir(context)
         val ttsBytes = ttsCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-        val chapterAudioBytes = chapterAudioCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-        val chapterBytes = database.chapterDao().getRemoteCacheBytes()
-        ttsBytes + chapterAudioBytes + chapterBytes
+        val edgeBytes = edgeCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val craftBytes = chapterAudioCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val textBytes = database.chapterDao().getRemoteCacheBytes()
+        val offlineBytes = offlineDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        com.example.audio.offline.CacheBreakdown(
+            textCacheBytes = textBytes,
+            tempTtsCacheBytes = ttsBytes,
+            edgeCacheBytes = edgeBytes,
+            craftAudioBytes = craftBytes,
+            offlineAudioBytes = offlineBytes
+        )
     }
 
-    suspend fun clearLocalCaches() = withContext(Dispatchers.IO) {
-        File(context.cacheDir, "tts_audio").deleteRecursively()
-        chapterAudioCacheDir.deleteRecursively()
-        chapterAudioCacheDir.mkdirs()
+    suspend fun calculateCacheSizeBytes(): Long = calculateCacheBreakdown().temporaryTotalBytes
+
+    /**
+     * Clears ONLY temporary/evictable caches (`tts_audio`, `edge_chapters`, remote text cache,
+     * and non-protected craft audio cache). Strictly preserves:
+     * - user-saved offline audio under `filesDir/offline_audio`
+     * - active playback/download paths passed in [activeProtectedPaths]
+     * - original TXT/EPUB books, bookmarks, reading progress, and listening stats
+     */
+    suspend fun clearTemporaryCaches(activeProtectedPaths: Set<String> = emptySet()) = withContext(Dispatchers.IO) {
+        val protectedCanonical = activeProtectedPaths.mapNotNull {
+            runCatching { File(it).canonicalPath }.getOrNull()
+        }.toSet()
+        val offlineRootCanonical = runCatching {
+            com.example.audio.offline.OfflineAudioStorage.rootDir(context).canonicalPath
+        }.getOrDefault("")
+
+        fun deleteDirSafely(dir: File) {
+            if (!dir.exists()) return
+            dir.walkBottomUp().forEach { f ->
+                val canon = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                if (offlineRootCanonical.isNotEmpty() && canon.startsWith(offlineRootCanonical)) return@forEach
+                if (canon in protectedCanonical || f.name.endsWith(".tmp")) return@forEach
+                if (f != dir && f.isFile) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+
+        deleteDirSafely(File(context.cacheDir, "tts_audio"))
+        deleteDirSafely(File(context.cacheDir, "edge_chapters"))
+        deleteDirSafely(chapterAudioCacheDir)
         database.chapterDao().clearRemoteChapterCaches()
     }
+
+    suspend fun clearLocalCaches() = clearTemporaryCaches()
 
     companion object {
         fun resolveRemoteCoverUrl(baseUrl: String, remoteCoverUrl: String?): String? {

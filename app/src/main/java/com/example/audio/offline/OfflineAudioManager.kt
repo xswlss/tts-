@@ -1,0 +1,569 @@
+package com.example.audio.offline
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.example.audio.EdgeChapterChunkPlan
+import com.example.audio.EdgeChapterPlanner
+import com.example.audio.EdgeSentenceCue
+import com.example.audio.cleanup.SpeechTextPipeline
+import com.example.data.local.AppDatabase
+import com.example.data.local.AppPreferences
+import com.example.data.local.ChapterContentFingerprint
+import com.example.data.local.OfflineAudioPackageEntity
+import com.example.data.local.OfflineDownloadTaskEntity
+import com.example.data.local.UserPreferencesRepository
+import com.example.data.network.ChapterAudioCueDto
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class SynthesizedChunkResult(
+    val audioBytes: ByteArray,
+    val durationMs: Long,
+    val cues: List<EdgeSentenceCue> = emptyList()
+)
+
+data class ResolvedOfflineChapter(
+    val entity: OfflineAudioPackageEntity,
+    val manifest: OfflineAudioManifest,
+    val directory: File
+) {
+    fun chunkFile(chunkIndex: Int): File {
+        val entry = manifest.chunks.first { it.chunkIndex == chunkIndex }
+        return File(directory, entry.fileName)
+    }
+
+    fun allCues(): List<ChapterAudioCueDto> {
+        val out = ArrayList<ChapterAudioCueDto>()
+        for (c in manifest.chunks) {
+            out.addAll(c.cues)
+        }
+        return out
+    }
+}
+
+/**
+ * Manages persistent offline audiobook pre-generation, integrity verification,
+ * task queue persistence & crash recovery, and zero-network playback resolution.
+ *
+ * Guarantees:
+ * - Zero side-effects on reading progress, current book, bookmarks, or listening stats.
+ * - Never deletes user-saved offline packages during temporary cache cleanups.
+ * - Atomic chunk writes with SHA-256 verification and single-chunk repair.
+ * - Content-hash + spoken-hash + voice + engine + prosody matching (never chapter index alone).
+ */
+class OfflineAudioManager(
+    private val context: Context,
+    private val database: AppDatabase,
+    private val preferences: UserPreferencesRepository,
+    private val chunkSynthesizer: suspend (chunk: EdgeChapterChunkPlan, voiceId: String, prefs: AppPreferences) -> SynthesizedChunkResult,
+    private val wifiAvailableProvider: () -> Boolean = { isWifiConnected(context) },
+    private val availableBytesProvider: (File) -> Long = { it.usableSpace },
+    private val maxConcurrency: Int = 2,
+    private val customScope: CoroutineScope? = null
+) {
+    private val scope = customScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pipeline = SpeechTextPipeline()
+    private val concurrencySemaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
+    private val queueMutex = Mutex()
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val queuePaused = AtomicBoolean(false)
+
+    private val _isPaused = MutableStateFlow(false)
+    val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
+
+    private val _activePlaybackPriority = MutableStateFlow(false)
+    val activePlaybackPriority: StateFlow<Boolean> = _activePlaybackPriority.asStateFlow()
+
+    private val _lastNotice = MutableStateFlow<String?>(null)
+    val lastNotice: StateFlow<String?> = _lastNotice.asStateFlow()
+
+    val tasksFlow: Flow<List<OfflineDownloadTaskEntity>> = database.offlineAudioDao().observeAllTasks()
+    val packagesFlow: Flow<List<OfflineAudioPackageEntity>> = database.offlineAudioDao().observeAllPackages()
+
+    /**
+     * Optional multi-voice plan hook populated by Phase C.
+     * Returns custom (chunks, voiceIdPerChunk, roleMapJson) when multi-voice is active for the chapter.
+     */
+    @Volatile
+    var multiVoicePlanHook: (suspend (bookId: String, chapterIndex: Int, rawTitle: String, rawParagraphs: List<String>, prefs: AppPreferences) -> Triple<List<EdgeChapterChunkPlan>, Map<Int, String>, String?>)? = null
+
+    fun setActivePlaybackPriority(active: Boolean) {
+        _activePlaybackPriority.value = active
+    }
+
+    /**
+     * Restores interrupted RUNNING tasks back to QUEUED after process restart.
+     */
+    suspend fun recoverAfterRestart(): Int = withContext(Dispatchers.IO) {
+        val resetCount = database.offlineAudioDao().resetRunningTasksToQueued()
+        if (resetCount > 0) {
+            _lastNotice.value = "已恢复 $resetCount 个中断的离线任务"
+        }
+        resetCount
+    }
+
+    fun plannerVersionFor(prefs: AppPreferences, bookId: String = ""): String {
+        val segSig = prefs.smartSegmentationConfig.configSignature()
+        val cleanSig = if (prefs.textCleanupConfig.enabled) prefs.textCleanupConfig.configSignature(bookId) else ""
+        val pronSig = if (prefs.pronunciationConfig.enabled) prefs.pronunciationConfig.configSignature(bookId) else ""
+        return "off_v1|$cleanSig|$pronSig|$segSig"
+    }
+
+    suspend fun enqueueChapters(
+        bookId: String,
+        chapterIndices: List<Int>,
+        scopeType: OfflineTaskScope,
+        wifiOnly: Boolean = true,
+        autoStart: Boolean = true
+    ): List<OfflineDownloadTaskEntity> = withContext(Dispatchers.IO) {
+        val prefs = preferences.preferencesFlow.first()
+        val configSig = "${prefs.ttsEngineType.name}|${prefs.neuralVoiceId}|${"%.2f".format(prefs.ttsSpeechRate)}|${prefs.edgeTtsPitchHz}|${plannerVersionFor(prefs, bookId)}"
+        val created = ArrayList<OfflineDownloadTaskEntity>()
+        queueMutex.withLock {
+            for (chIdx in chapterIndices.distinct().sorted()) {
+                val chapter = database.chapterDao().getChapter(bookId, chIdx) ?: continue
+                // Deduplicate identical active/queued/paused task for the same book + chapter + config
+                val existing = database.offlineAudioDao().findActiveTask(bookId, chIdx, configSig)
+                if (existing != null) {
+                    created.add(existing)
+                    continue
+                }
+                val task = OfflineDownloadTaskEntity(
+                    taskId = "off_${UUID.randomUUID().toString().take(12)}",
+                    bookId = bookId,
+                    chapterIndex = chIdx,
+                    chapterId = chapter.id,
+                    chapterTitle = chapter.title,
+                    scopeType = scopeType.name,
+                    status = OfflineTaskStatus.QUEUED.name,
+                    wifiOnly = wifiOnly,
+                    progressCurrent = 0,
+                    progressTotal = 0,
+                    configSignature = configSig
+                )
+                database.offlineAudioDao().upsertTask(task)
+                created.add(task)
+            }
+        }
+        if (autoStart && !_isPaused.value) {
+            processQueueAsync()
+        }
+        created
+    }
+
+    suspend fun enqueueNextN(bookId: String, startChapterIndex: Int, count: Int, wifiOnly: Boolean = true, autoStart: Boolean = true): List<OfflineDownloadTaskEntity> {
+        val all = database.chapterDao().getChaptersForBookOnce(bookId)
+        val targets = all.map { it.chapterIndex }.filter { it >= startChapterIndex }.take(count.coerceAtLeast(1))
+        return enqueueChapters(bookId, targets, OfflineTaskScope.NEXT_N, wifiOnly, autoStart)
+    }
+
+    suspend fun enqueueRange(bookId: String, startInclusive: Int, endInclusive: Int, wifiOnly: Boolean = true, autoStart: Boolean = true): List<OfflineDownloadTaskEntity> {
+        val targets = (startInclusive..endInclusive).toList()
+        return enqueueChapters(bookId, targets, OfflineTaskScope.RANGE, wifiOnly, autoStart)
+    }
+
+    suspend fun enqueueFullBook(bookId: String, wifiOnly: Boolean = true, autoStart: Boolean = true): List<OfflineDownloadTaskEntity> {
+        val all = database.chapterDao().getChaptersForBookOnce(bookId)
+        return enqueueChapters(bookId, all.map { it.chapterIndex }, OfflineTaskScope.FULL_BOOK, wifiOnly, autoStart)
+    }
+
+    suspend fun pauseAll() = withContext(Dispatchers.IO) {
+        queuePaused.set(true)
+        _isPaused.value = true
+        activeJobs.values.forEach { it.cancel() }
+        activeJobs.clear()
+        val tasks = database.offlineAudioDao().getAllTasksOnce()
+        for (t in tasks) {
+            if (t.status == OfflineTaskStatus.QUEUED.name || t.status == OfflineTaskStatus.RUNNING.name) {
+                database.offlineAudioDao().updateTaskStatus(t.taskId, OfflineTaskStatus.PAUSED.name)
+            }
+        }
+    }
+
+    suspend fun resumeAll(autoStart: Boolean = true) = withContext(Dispatchers.IO) {
+        queuePaused.set(false)
+        _isPaused.value = false
+        val tasks = database.offlineAudioDao().getAllTasksOnce()
+        for (t in tasks) {
+            if (t.status == OfflineTaskStatus.PAUSED.name) {
+                database.offlineAudioDao().updateTaskStatus(t.taskId, OfflineTaskStatus.QUEUED.name)
+            }
+        }
+        if (autoStart) {
+            processQueueAsync()
+        }
+    }
+
+    suspend fun cancelTask(taskId: String) = withContext(Dispatchers.IO) {
+        activeJobs.remove(taskId)?.cancel()
+        database.offlineAudioDao().updateTaskStatus(taskId, OfflineTaskStatus.CANCELLED.name)
+    }
+
+    suspend fun retryFailedTasks(autoStart: Boolean = true): Int = withContext(Dispatchers.IO) {
+        val tasks = database.offlineAudioDao().getAllTasksOnce()
+        var retried = 0
+        for (t in tasks) {
+            if (t.status == OfflineTaskStatus.FAILED.name) {
+                database.offlineAudioDao().upsertTask(
+                    t.copy(
+                        status = OfflineTaskStatus.QUEUED.name,
+                        errorMessage = null,
+                        retryCount = t.retryCount + 1,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                retried++
+            }
+        }
+        if (retried > 0 && autoStart && !_isPaused.value) {
+            processQueueAsync()
+        }
+        retried
+    }
+
+    fun processQueueAsync(): Job = scope.launch {
+        processQueueSuspending()
+    }
+
+    /**
+     * Runs all currently queued tasks honoring wifiOnly, pause, cancel, and bounded concurrency.
+     * Callable directly in tests for deterministic awaiting.
+     */
+    suspend fun processQueueSuspending() = withContext(Dispatchers.IO) {
+        val tasks = database.offlineAudioDao().getAllTasksOnce()
+            .filter { it.status == OfflineTaskStatus.QUEUED.name }
+        for (task in tasks) {
+            if (queuePaused.get()) break
+            if (task.wifiOnly && !wifiAvailableProvider()) {
+                database.offlineAudioDao().updateTaskStatus(
+                    task.taskId,
+                    OfflineTaskStatus.PAUSED.name,
+                    error = "仅 Wi-Fi 下载：当前无 Wi-Fi 连接"
+                )
+                continue
+            }
+            val effectivePermits = if (_activePlaybackPriority.value) 1 else maxConcurrency
+            val job = scope.launch {
+                concurrencySemaphore.withPermit {
+                    if (effectivePermits == 1 && _activePlaybackPriority.value) {
+                        // Cooperative yield when live playback has priority
+                        kotlinx.coroutines.yield()
+                    }
+                    executeTask(task)
+                }
+            }
+            activeJobs[task.taskId] = job
+            job.join()
+            activeJobs.remove(task.taskId)
+        }
+    }
+
+    private suspend fun executeTask(task: OfflineDownloadTaskEntity) {
+        try {
+            if (queuePaused.get()) return
+            database.offlineAudioDao().updateTaskStatus(task.taskId, OfflineTaskStatus.RUNNING.name)
+
+            val chapter = database.chapterDao().getChapter(task.bookId, task.chapterIndex)
+                ?: error("章节不存在：${task.bookId}#${task.chapterIndex}")
+            val body = chapter.content.orEmpty()
+            val rawParagraphs = body.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+            if (rawParagraphs.isEmpty()) {
+                error("章节正文为空，无法离线生成")
+            }
+
+            val prefs = preferences.preferencesFlow.first()
+            val prepared = pipeline.prepareChapter(
+                rawTitle = chapter.title,
+                rawParagraphs = rawParagraphs,
+                config = prefs.textCleanupConfig,
+                bookId = task.bookId,
+                pronunciationConfig = prefs.pronunciationConfig,
+                segmentationConfig = prefs.smartSegmentationConfig
+            )
+            val rawHash = ChapterContentFingerprint.compute(body).orEmpty()
+            val spokenHash = prepared.spokenContentFingerprint
+            val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
+            val plannerVer = plannerVersionFor(prefs, task.bookId)
+
+            val mvHook = multiVoicePlanHook
+            val customPlan = mvHook?.invoke(task.bookId, task.chapterIndex, chapter.title, rawParagraphs, prefs)
+            val chunks: List<EdgeChapterChunkPlan>
+            val chunkVoiceMap: Map<Int, String>
+            val roleMapJson: String?
+
+            if (customPlan != null && customPlan.first.isNotEmpty()) {
+                chunks = customPlan.first
+                chunkVoiceMap = customPlan.second
+                roleMapJson = customPlan.third
+            } else {
+                chunks = if (prepared.utteranceSegments.isNotEmpty()) {
+                    EdgeChapterPlanner.buildPlanFromSegments(
+                        segments = prepared.utteranceSegments,
+                        prosodyRatePercent = prefs.edgeTtsRatePercent,
+                        firstMaxChars = prefs.smartSegmentationConfig.firstChunkMaxChars,
+                        secondMaxChars = prefs.smartSegmentationConfig.secondChunkMaxChars,
+                        steadyMaxChars = prefs.smartSegmentationConfig.steadyChunkMaxChars
+                    )
+                } else {
+                    EdgeChapterPlanner.buildPlan(prepared.spokenParagraphs, prefs.edgeTtsRatePercent)
+                }
+                chunkVoiceMap = chunks.associate { it.chunkIndex to voiceId }
+                roleMapJson = null
+            }
+
+            val pkgKey = OfflineAudioStorage.buildPackageKey(
+                bookId = task.bookId,
+                rawContentHash = rawHash,
+                spokenContentHash = spokenHash,
+                engineType = prefs.ttsEngineType.name,
+                voiceId = voiceId + (if (roleMapJson != null) "|mv" else ""),
+                speechRate = prefs.ttsSpeechRate,
+                speechPitch = prefs.edgeTtsPitchHz,
+                plannerVersion = plannerVer
+            )
+            val pkgDir = OfflineAudioStorage.packageDir(context, task.bookId, pkgKey)
+            val existingVerification = OfflineAudioStorage.verifyPackage(pkgDir, expectedChunkCount = chunks.size)
+            val existingManifestChunks = existingVerification.manifest?.chunks?.associateBy { it.chunkIndex }.orEmpty()
+            val validIndices = existingVerification.validChunks.toSet()
+
+            val manifestChunks = ArrayList<OfflineChunkManifest>(chunks.size)
+            var totalBytes = 0L
+            var globalOffsetMs = 0L
+
+            database.offlineAudioDao().upsertTask(
+                task.copy(
+                    status = OfflineTaskStatus.RUNNING.name,
+                    progressCurrent = validIndices.size,
+                    progressTotal = chunks.size,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+
+            for (chunk in chunks) {
+                if (queuePaused.get()) {
+                    database.offlineAudioDao().updateTaskStatus(task.taskId, OfflineTaskStatus.PAUSED.name)
+                    return
+                }
+                val latestTask = database.offlineAudioDao().getTask(task.taskId)
+                if (latestTask?.status == OfflineTaskStatus.CANCELLED.name) return
+
+                val chunkVoice = chunkVoiceMap[chunk.chunkIndex] ?: voiceId
+                val existingEntry = existingManifestChunks[chunk.chunkIndex]
+                val canReuse = chunk.chunkIndex in validIndices &&
+                    existingEntry != null &&
+                    existingEntry.text == chunk.text &&
+                    existingEntry.voiceId == chunkVoice
+
+                val entry = if (canReuse && existingEntry != null) {
+                    existingEntry
+                } else {
+                    val synth = chunkSynthesizer(chunk, chunkVoice, prefs)
+                    val fileName = "chunk_${chunk.chunkIndex}.mp3"
+                    val (writtenFile, sha) = OfflineAudioStorage.writeChunkAtomically(
+                        dir = pkgDir,
+                        fileName = fileName,
+                        bytes = synth.audioBytes,
+                        availableBytesProvider = availableBytesProvider
+                    )
+                    val dur = synth.durationMs.coerceAtLeast(100L)
+                    val chunkCues = if (synth.cues.isNotEmpty()) {
+                        synth.cues.map { c ->
+                            ChapterAudioCueDto(
+                                startMs = globalOffsetMs + c.startMs.coerceIn(0L, dur),
+                                endMs = globalOffsetMs + c.endMs.coerceIn(c.startMs + 20L, dur.coerceAtLeast(c.startMs + 20L)),
+                                text = c.text
+                            )
+                        }
+                    } else {
+                        val firstSeg = chunk.segments.firstOrNull()
+                        listOf(
+                            ChapterAudioCueDto(
+                                startMs = globalOffsetMs,
+                                endMs = globalOffsetMs + dur,
+                                text = chunk.text,
+                                paragraphIndex = firstSeg?.rawParagraphIndex ?: chunk.paragraphIndices.firstOrNull(),
+                                charStart = firstSeg?.spokenStartInParagraph,
+                                charEnd = chunk.segments.lastOrNull()?.spokenEndInParagraph
+                            )
+                        )
+                    }
+                    OfflineChunkManifest(
+                        chunkIndex = chunk.chunkIndex,
+                        fileName = writtenFile.name,
+                        byteLength = writtenFile.length(),
+                        sha256 = sha,
+                        text = chunk.text,
+                        voiceId = chunkVoice,
+                        paragraphIndices = chunk.paragraphIndices,
+                        spokenStartInParagraph = chunk.segments.firstOrNull()?.spokenStartInParagraph ?: 0,
+                        spokenEndInParagraph = chunk.segments.lastOrNull()?.spokenEndInParagraph ?: 0,
+                        rawStartInParagraph = chunk.segments.firstOrNull()?.rawStartInParagraph ?: 0,
+                        rawEndInParagraph = chunk.segments.lastOrNull()?.rawEndInParagraph ?: 0,
+                        estimatedDurationMs = dur,
+                        cues = chunkCues
+                    )
+                }
+                globalOffsetMs += entry.estimatedDurationMs
+                totalBytes += entry.byteLength
+                manifestChunks.add(entry)
+                database.offlineAudioDao().upsertTask(
+                    task.copy(
+                        status = OfflineTaskStatus.RUNNING.name,
+                        progressCurrent = manifestChunks.size,
+                        progressTotal = chunks.size,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+
+            val manifest = OfflineAudioManifest(
+                packageKey = pkgKey,
+                bookId = task.bookId,
+                chapterIndex = task.chapterIndex,
+                chapterTitle = chapter.title,
+                rawContentHash = rawHash,
+                spokenContentHash = spokenHash,
+                engineType = prefs.ttsEngineType.name,
+                voiceId = voiceId + (if (roleMapJson != null) "|mv" else ""),
+                speechRate = prefs.ttsSpeechRate,
+                speechPitch = prefs.edgeTtsPitchHz,
+                plannerVersion = plannerVer,
+                chunks = manifestChunks,
+                multiVoiceRoleMapJson = roleMapJson
+            )
+            val mFile = OfflineAudioStorage.writeManifestAtomically(pkgDir, manifest)
+
+            // Mark older packages for the same chapter as STALE (never delete silently)
+            val oldPkgs = database.offlineAudioDao().getPackagesForBook(task.bookId)
+                .filter { it.chapterIndex == task.chapterIndex && it.packageKey != pkgKey && it.status == OfflinePackageStatus.READY.name }
+            for (old in oldPkgs) {
+                database.offlineAudioDao().updatePackageStatus(old.packageKey, OfflinePackageStatus.STALE.name)
+            }
+
+            database.offlineAudioDao().upsertPackage(
+                OfflineAudioPackageEntity(
+                    packageKey = pkgKey,
+                    bookId = task.bookId,
+                    chapterIndex = task.chapterIndex,
+                    chapterId = chapter.id,
+                    chapterTitle = chapter.title,
+                    rawContentHash = rawHash,
+                    spokenContentHash = spokenHash,
+                    engineType = prefs.ttsEngineType.name,
+                    voiceId = manifest.voiceId,
+                    speechRate = prefs.ttsSpeechRate,
+                    speechPitch = prefs.edgeTtsPitchHz,
+                    plannerVersion = plannerVer,
+                    manifestPath = mFile.absolutePath,
+                    directoryPath = pkgDir.absolutePath,
+                    totalBytes = totalBytes,
+                    chunkCount = manifestChunks.size,
+                    status = OfflinePackageStatus.READY.name
+                )
+            )
+            database.offlineAudioDao().upsertTask(
+                task.copy(
+                    status = OfflineTaskStatus.COMPLETED.name,
+                    progressCurrent = chunks.size,
+                    progressTotal = chunks.size,
+                    errorMessage = null,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        } catch (ce: CancellationException) {
+            if (queuePaused.get()) {
+                database.offlineAudioDao().updateTaskStatus(task.taskId, OfflineTaskStatus.PAUSED.name)
+            }
+            throw ce
+        } catch (t: Throwable) {
+            database.offlineAudioDao().updateTaskStatus(
+                task.taskId,
+                OfflineTaskStatus.FAILED.name,
+                error = t.message ?: "离线生成失败"
+            )
+        }
+    }
+
+    /**
+     * Resolves a verified READY offline package matching exact raw + spoken fingerprints,
+     * engine, voice, prosody, and planner version (never chapter index alone).
+     */
+    suspend fun resolveReadyPackage(
+        bookId: String,
+        rawContent: String,
+        spokenContentHash: String,
+        prefs: AppPreferences,
+        isMultiVoice: Boolean = false
+    ): ResolvedOfflineChapter? = withContext(Dispatchers.IO) {
+        val rawHash = ChapterContentFingerprint.compute(rawContent).orEmpty()
+        val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
+        val plannerVer = plannerVersionFor(prefs, bookId)
+        val entity = database.offlineAudioDao().findReadyPackage(
+            bookId = bookId,
+            rawHash = rawHash,
+            spokenHash = spokenContentHash,
+            engineType = prefs.ttsEngineType.name,
+            voiceId = voiceId,
+            plannerVersion = plannerVer
+        ) ?: return@withContext null
+
+        val dir = File(entity.directoryPath)
+        val verification = OfflineAudioStorage.verifyPackage(dir, entity.chunkCount)
+        if (!verification.isComplete || verification.manifest == null) {
+            database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.PARTIAL.name)
+            return@withContext null
+        }
+        ResolvedOfflineChapter(entity, verification.manifest, dir)
+    }
+
+    suspend fun deleteOfflinePackage(packageKey: String) = withContext(Dispatchers.IO) {
+        val entity = database.offlineAudioDao().getPackage(packageKey) ?: return@withContext
+        File(entity.directoryPath).deleteRecursively()
+        database.offlineAudioDao().deletePackage(packageKey)
+    }
+
+    suspend fun deleteOfflineAudioForBook(bookId: String) = withContext(Dispatchers.IO) {
+        val pkgs = database.offlineAudioDao().getPackagesForBook(bookId)
+        for (p in pkgs) {
+            File(p.directoryPath).deleteRecursively()
+        }
+        File(OfflineAudioStorage.rootDir(context), OfflineAudioStorage.sanitizeSegment(bookId)).deleteRecursively()
+        database.offlineAudioDao().deletePackagesForBook(bookId)
+        database.offlineAudioDao().deleteTasksForBook(bookId)
+    }
+
+    suspend fun calculateOfflineBytes(): Long = withContext(Dispatchers.IO) {
+        OfflineAudioStorage.dirSizeBytes(OfflineAudioStorage.rootDir(context))
+    }
+
+    companion object {
+        fun isWifiConnected(context: Context): Boolean {
+            return runCatching {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+                val network = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(network) ?: return false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            }.getOrDefault(false)
+        }
+    }
+}

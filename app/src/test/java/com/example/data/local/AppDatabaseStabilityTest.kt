@@ -140,7 +140,8 @@ class AppDatabaseStabilityTest {
                     AppDatabase.MIGRATION_3_4,
                     AppDatabase.MIGRATION_4_5,
                     AppDatabase.MIGRATION_5_6,
-                    AppDatabase.MIGRATION_6_7
+                    AppDatabase.MIGRATION_6_7,
+                    AppDatabase.MIGRATION_7_8
                 )
                 .build()
 
@@ -305,15 +306,63 @@ class AppDatabaseStabilityTest {
 
             val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
-                .addMigrations(AppDatabase.MIGRATION_6_7)
+                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8)
                 .build()
             try {
                 val ch = migratedDb.chapterDao().getChapter("b_v2", 0)!!
                 assertEquals(25_000L, ch.lastAudioPositionMs)
                 assertEquals(3, ch.lastAudioParagraphIndex)
                 assertNull("Legacy v6 record must have null sourceIdentity until saved under v7", ch.lastAudioSourceIdentity)
+                // Verify v8 tables are usable and persist across reopen
+                val pkg = OfflineAudioPackageEntity(
+                    packageKey = "pkg_test_1",
+                    bookId = "b_v2",
+                    chapterIndex = 0,
+                    chapterId = ch.id,
+                    chapterTitle = ch.title,
+                    rawContentHash = "raw123",
+                    spokenContentHash = "spk123",
+                    engineType = "EDGE_TTS_PROXY",
+                    voiceId = "zh-CN-XiaoxiaoNeural",
+                    speechRate = 1.0f,
+                    speechPitch = 0,
+                    plannerVersion = "off_v1|||",
+                    manifestPath = "/tmp/m.json",
+                    directoryPath = "/tmp/pkg",
+                    totalBytes = 1024L,
+                    chunkCount = 1,
+                    status = "READY"
+                )
+                migratedDb.offlineAudioDao().upsertPackage(pkg)
+                migratedDb.offlineAudioDao().upsertTask(
+                    OfflineDownloadTaskEntity(
+                        taskId = "task_1",
+                        bookId = "b_v2",
+                        chapterIndex = 0,
+                        chapterTitle = ch.title,
+                        status = "COMPLETED",
+                        progressCurrent = 1,
+                        progressTotal = 1
+                    )
+                )
             } finally {
                 migratedDb.close()
+            }
+
+            // Reopen DB and confirm v8 offline metadata persisted
+            val reopened = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8)
+                .build()
+            try {
+                val loadedPkg = reopened.offlineAudioDao().getPackage("pkg_test_1")
+                assertNotNull(loadedPkg)
+                assertEquals("READY", loadedPkg!!.status)
+                assertEquals(1024L, loadedPkg.totalBytes)
+                assertEquals(1, reopened.offlineAudioDao().getAllTasksOnce().size)
+                assertEquals("旧版测试书", reopened.bookDao().getBookById("b_v2")!!.title)
+            } finally {
+                reopened.close()
             }
         } finally {
             tempDir.deleteRecursively()

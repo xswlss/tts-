@@ -289,3 +289,89 @@ interface ReadingActivityDao {
     @Query("SELECT * FROM reading_activity_sessions ORDER BY startedAt DESC LIMIT 600")
     fun observeAllSessions(): Flow<List<ReadingActivitySessionEntity>>
 }
+
+@Dao
+interface OfflineAudioDao {
+    @Query("SELECT * FROM offline_audio_packages ORDER BY updatedAt DESC")
+    fun observeAllPackages(): Flow<List<OfflineAudioPackageEntity>>
+
+    @Query("SELECT * FROM offline_audio_packages WHERE bookId = :bookId ORDER BY chapterIndex ASC")
+    suspend fun getPackagesForBook(bookId: String): List<OfflineAudioPackageEntity>
+
+    @Query("SELECT * FROM offline_audio_packages WHERE packageKey = :packageKey LIMIT 1")
+    suspend fun getPackage(packageKey: String): OfflineAudioPackageEntity?
+
+    @Query(
+        """
+        SELECT * FROM offline_audio_packages
+        WHERE bookId = :bookId
+          AND rawContentHash = :rawHash
+          AND spokenContentHash = :spokenHash
+          AND engineType = :engineType
+          AND voiceId = :voiceId
+          AND plannerVersion = :plannerVersion
+          AND status = 'READY'
+        ORDER BY updatedAt DESC LIMIT 1
+        """
+    )
+    suspend fun findReadyPackage(
+        bookId: String,
+        rawHash: String,
+        spokenHash: String,
+        engineType: String,
+        voiceId: String,
+        plannerVersion: String
+    ): OfflineAudioPackageEntity?
+
+    @Upsert
+    suspend fun upsertPackage(pkg: OfflineAudioPackageEntity)
+
+    @Query("UPDATE offline_audio_packages SET status = :status, updatedAt = :updatedAt WHERE packageKey = :packageKey")
+    suspend fun updatePackageStatus(packageKey: String, status: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM offline_audio_packages WHERE packageKey = :packageKey")
+    suspend fun deletePackage(packageKey: String)
+
+    @Query("DELETE FROM offline_audio_packages WHERE bookId = :bookId")
+    suspend fun deletePackagesForBook(bookId: String)
+
+    @Query("SELECT COALESCE(SUM(totalBytes), 0) FROM offline_audio_packages WHERE status = 'READY'")
+    suspend fun getTotalReadyBytes(): Long
+
+    @Query("SELECT * FROM offline_download_tasks ORDER BY createdAt ASC")
+    fun observeAllTasks(): Flow<List<OfflineDownloadTaskEntity>>
+
+    @Query("SELECT * FROM offline_download_tasks ORDER BY createdAt ASC")
+    suspend fun getAllTasksOnce(): List<OfflineDownloadTaskEntity>
+
+    @Query("SELECT * FROM offline_download_tasks WHERE taskId = :taskId LIMIT 1")
+    suspend fun getTask(taskId: String): OfflineDownloadTaskEntity?
+
+    @Query(
+        """
+        SELECT * FROM offline_download_tasks
+        WHERE bookId = :bookId AND chapterIndex = :chapterIndex AND configSignature = :configSignature
+          AND status IN ('QUEUED', 'RUNNING', 'PAUSED')
+        LIMIT 1
+        """
+    )
+    suspend fun findActiveTask(bookId: String, chapterIndex: Int, configSignature: String): OfflineDownloadTaskEntity?
+
+    @Upsert
+    suspend fun upsertTask(task: OfflineDownloadTaskEntity)
+
+    @Query("UPDATE offline_download_tasks SET status = 'QUEUED', updatedAt = :updatedAt WHERE status = 'RUNNING'")
+    suspend fun resetRunningTasksToQueued(updatedAt: Long = System.currentTimeMillis()): Int
+
+    @Query("UPDATE offline_download_tasks SET status = :status, errorMessage = :error, updatedAt = :updatedAt WHERE taskId = :taskId")
+    suspend fun updateTaskStatus(taskId: String, status: String, error: String? = null, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM offline_download_tasks WHERE taskId = :taskId")
+    suspend fun deleteTask(taskId: String)
+
+    @Query("DELETE FROM offline_download_tasks WHERE bookId = :bookId")
+    suspend fun deleteTasksForBook(bookId: String)
+
+    @Query("DELETE FROM offline_download_tasks WHERE status IN ('COMPLETED', 'CANCELLED')")
+    suspend fun clearFinishedTasks()
+}

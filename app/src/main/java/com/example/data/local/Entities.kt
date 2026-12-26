@@ -508,3 +508,59 @@ data class ReadingActivitySessionEntity(
     val durationSeconds: Long = 0L,
     val exitedBook: Boolean = false
 )
+
+@Entity(
+    tableName = "offline_audio_packages",
+    indices = [
+        Index(value = ["bookId"]),
+        Index(value = ["bookId", "chapterIndex"]),
+        Index(value = ["bookId", "rawContentHash", "spokenContentHash"])
+    ]
+)
+data class OfflineAudioPackageEntity(
+    @PrimaryKey val packageKey: String,
+    val bookId: String,
+    val chapterIndex: Int,
+    val chapterId: Long = 0L,
+    val chapterTitle: String = "",
+    val rawContentHash: String,
+    val spokenContentHash: String,
+    val engineType: String,
+    val voiceId: String,
+    val speechRate: Float,
+    val speechPitch: Int,
+    val plannerVersion: String,
+    val manifestPath: String,
+    val directoryPath: String,
+    val totalBytes: Long = 0L,
+    val chunkCount: Int = 0,
+    val status: String = "READY", // READY | STALE | PARTIAL | FAILED
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "offline_download_tasks",
+    indices = [
+        Index(value = ["bookId"]),
+        Index(value = ["bookId", "chapterIndex"]),
+        Index(value = ["status"])
+    ]
+)
+data class OfflineDownloadTaskEntity(
+    @PrimaryKey val taskId: String,
+    val bookId: String,
+    val chapterIndex: Int,
+    val chapterId: Long = 0L,
+    val chapterTitle: String = "",
+    val scopeType: String = "CHAPTER", // CHAPTER | NEXT_N | RANGE | FULL_BOOK
+    val status: String = "QUEUED", // QUEUED | RUNNING | PAUSED | COMPLETED | FAILED | CANCELLED
+    val wifiOnly: Boolean = true,
+    val progressCurrent: Int = 0,
+    val progressTotal: Int = 0,
+    val errorMessage: String? = null,
+    val retryCount: Int = 0,
+    val configSignature: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)

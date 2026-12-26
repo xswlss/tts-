@@ -1638,6 +1638,55 @@ class TtsEngineManager(private val context: Context) {
         return md.joinToString("") { "%02x".format(it) }
     }
 
+    /**
+     * Synthesizes a single chapter chunk for persistent offline storage (Phase 2.4).
+     * Returns real audio bytes, duration estimate/measurement, and Edge SentenceBoundary cues.
+     */
+    suspend fun synthesizeChunkForOffline(
+        chunk: EdgeChapterChunkPlan,
+        voiceId: String,
+        prefs: AppPreferences
+    ): com.example.audio.offline.SynthesizedChunkResult = withContext(Dispatchers.IO) {
+        val effectivePrefs = prefs.copy(neuralVoiceId = voiceId.ifBlank { prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } })
+        val pauseMs = chunk.segments.lastOrNull()?.pauseAfterMs ?: 0
+        when (effectivePrefs.ttsEngineType) {
+            TtsEngineType.EDGE_TTS_PROXY -> {
+                val prosody = resolveProsody(effectivePrefs)
+                val res = edgeTtsClient.synthesizeTimed(
+                    rawText = chunk.text,
+                    voiceId = effectivePrefs.neuralVoiceId,
+                    rate = prosody.rateAttr,
+                    pitch = prosody.pitchAttr,
+                    volume = prosody.volumeAttr
+                )
+                val estDur = res.durationMs.takeIf { it > 0L }
+                    ?: EdgeChapterPlanner.estimateDurationMs(chunk.text, effectivePrefs.edgeTtsRatePercent)
+                com.example.audio.offline.SynthesizedChunkResult(
+                    audioBytes = res.audioBytes,
+                    durationMs = estDur,
+                    cues = res.cues
+                )
+            }
+            TtsEngineType.AZURE_SPEECH -> {
+                val bytes = requestAzureSpeech(chunk.text, effectivePrefs, pauseMs)
+                com.example.audio.offline.SynthesizedChunkResult(
+                    audioBytes = bytes,
+                    durationMs = EdgeChapterPlanner.estimateDurationMs(chunk.text, effectivePrefs.edgeTtsRatePercent)
+                )
+            }
+            TtsEngineType.CUSTOM_HTTP -> {
+                val bytes = requestCustomHttpTts(chunk.text, effectivePrefs)
+                com.example.audio.offline.SynthesizedChunkResult(
+                    audioBytes = bytes,
+                    durationMs = EdgeChapterPlanner.estimateDurationMs(chunk.text, effectivePrefs.edgeTtsRatePercent)
+                )
+            }
+            TtsEngineType.SYSTEM_TTS -> {
+                error("系统 TTS 引擎不支持离线文件预生成，请切换微软 Edge / Azure / 自定义 HTTP 引擎")
+            }
+        }
+    }
+
     private fun escapeXml(input: String): String = input
         .replace("&", "&amp;")
         .replace("<", "&lt;")

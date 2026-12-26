@@ -156,6 +156,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _cacheSizeBytes = MutableStateFlow(0L)
     val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
 
+    private val _cacheBreakdown = MutableStateFlow(com.example.audio.offline.CacheBreakdown())
+    val cacheBreakdown: StateFlow<com.example.audio.offline.CacheBreakdown> = _cacheBreakdown.asStateFlow()
+
+    val offlineAudioManager: com.example.audio.offline.OfflineAudioManager by lazy {
+        com.example.audio.offline.OfflineAudioManager(
+            context = app.applicationContext,
+            database = app.database,
+            preferences = repository.preferences,
+            chunkSynthesizer = { chunk, voiceId, prefs ->
+                playbackController.engineManager.synthesizeChunkForOffline(chunk, voiceId, prefs)
+            }
+        ).also { mgr ->
+            playbackController.offlineAudioManager = mgr
+            viewModelScope.launch { mgr.recoverAfterRestart() }
+        }
+    }
+
+    val offlineTasks: StateFlow<List<com.example.data.local.OfflineDownloadTaskEntity>> by lazy {
+        offlineAudioManager.tasksFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
+
+    val offlinePackages: StateFlow<List<com.example.data.local.OfflineAudioPackageEntity>> by lazy {
+        offlineAudioManager.packagesFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
+
+    val isOfflineQueuePaused: StateFlow<Boolean> by lazy {
+        offlineAudioManager.isPaused
+    }
+
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
@@ -969,15 +998,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshCacheSize() {
         viewModelScope.launch {
-            _cacheSizeBytes.value = repository.calculateCacheSizeBytes()
+            val bd = repository.calculateCacheBreakdown()
+            _cacheBreakdown.value = bd
+            _cacheSizeBytes.value = bd.temporaryTotalBytes
         }
     }
 
     fun clearLocalCaches() {
         viewModelScope.launch {
-            repository.clearLocalCaches()
-            _cacheSizeBytes.value = repository.calculateCacheSizeBytes()
-            _snackbarMessage.value = "缓存都清理干净啦喵~"
+            repository.clearTemporaryCaches()
+            val bd = repository.calculateCacheBreakdown()
+            _cacheBreakdown.value = bd
+            _cacheSizeBytes.value = bd.temporaryTotalBytes
+            _snackbarMessage.value = "临时缓存已清理（离线听书文件已保留）"
+        }
+    }
+
+    fun enqueueOfflineChapter(bookId: String, chapterIndex: Int, wifiOnly: Boolean) {
+        viewModelScope.launch {
+            offlineAudioManager.enqueueChapters(bookId, listOf(chapterIndex), com.example.audio.offline.OfflineTaskScope.CHAPTER, wifiOnly)
+            _snackbarMessage.value = "已加入离线队列"
+        }
+    }
+
+    fun enqueueOfflineNextN(bookId: String, startIndex: Int, count: Int, wifiOnly: Boolean) {
+        viewModelScope.launch {
+            offlineAudioManager.enqueueNextN(bookId, startIndex, count, wifiOnly)
+            _snackbarMessage.value = "已将后续 $count 章加入离线队列"
+        }
+    }
+
+    fun enqueueOfflineFullBook(bookId: String, wifiOnly: Boolean) {
+        viewModelScope.launch {
+            offlineAudioManager.enqueueFullBook(bookId, wifiOnly)
+            _snackbarMessage.value = "已将整本书加入离线队列"
+        }
+    }
+
+    fun toggleOfflineQueuePause() {
+        viewModelScope.launch {
+            if (offlineAudioManager.isPaused.value) {
+                offlineAudioManager.resumeAll()
+            } else {
+                offlineAudioManager.pauseAll()
+            }
+        }
+    }
+
+    fun retryFailedOfflineTasks() {
+        viewModelScope.launch {
+            val count = offlineAudioManager.retryFailedTasks()
+            _snackbarMessage.value = if (count > 0) "已重新排队 $count 个失败任务" else "没有失败的任务"
+        }
+    }
+
+    fun deleteOfflinePackage(packageKey: String) {
+        viewModelScope.launch {
+            offlineAudioManager.deleteOfflinePackage(packageKey)
+            refreshCacheSize()
+        }
+    }
+
+    fun deleteOfflineAudioForBook(bookId: String) {
+        viewModelScope.launch {
+            offlineAudioManager.deleteOfflineAudioForBook(bookId)
+            refreshCacheSize()
         }
     }
 

@@ -148,6 +148,20 @@ class TtsPlaybackController(
     private var activeSegmentIndex: Int = -1
     private var segmentPauseJob: Job? = null
 
+    /**
+     * Optional persistent offline audiobook resolver (Phase 2.4).
+     * When a verified READY package matches the chapter's exact raw + spoken fingerprints
+     * and active speech config, playback runs completely offline with ZERO network calls.
+     */
+    @Volatile
+    var offlineAudioManager: com.example.audio.offline.OfflineAudioManager? = null
+
+    @Volatile
+    var activeOfflineChapter: com.example.audio.offline.ResolvedOfflineChapter? = null
+        private set
+
+    internal var offlinePlaybackInterceptorForTest: ((chapterIndex: Int, packageKey: String, chunks: List<com.example.audio.offline.OfflineChunkManifest>, startChunkIndex: Int, offsetMs: Long) -> Boolean)? = null
+
     internal var auditionExecutorForTest: (suspend (String, AppPreferences) -> Result<String>)? = null
     internal var pauseDelayForTest: (suspend (Long) -> Unit)? = null
 
@@ -869,6 +883,65 @@ class TtsPlaybackController(
             }
 
             val realtimeOverride = preferRealtimeOverrideBookChapter == (bookId to chapterIndex)
+            // Tier 0: Verified Persistent Offline Package (zero network calls!)
+            val offlinePkg = offlineAudioManager?.resolveReadyPackage(
+                bookId = bookId,
+                rawContent = chapter.content,
+                spokenContentHash = prepared.spokenContentFingerprint,
+                prefs = prefs,
+                isMultiVoice = false
+            )
+            if (offlinePkg != null && myVersion == playbackLoadVersion.get()) {
+                activeOfflineChapter = offlinePkg
+                val allCues = offlinePkg.allCues()
+                val totalDur = offlinePkg.manifest.chunks.sumOf { it.estimatedDurationMs.coerceAtLeast(100L) }
+                val timeline = ChapterTimelineAligner.buildTimeline(
+                    chapterTitle = chapter.title,
+                    paragraphs = paragraphs,
+                    cues = allCues,
+                    durationMs = totalDur
+                )
+                currentTimeline = timeline
+                val startMs = if (explicitStartParagraph != null) {
+                    timeline.segments.firstOrNull { it.paragraphIndex >= initialPara }?.startMs ?: 0L
+                } else {
+                    (cached?.positionMs ?: chapter.lastAudioPositionMs).coerceIn(0L, totalDur)
+                }
+                val startSeg = timeline.segments.lastOrNull { it.startMs <= startMs } ?: timeline.segments.firstOrNull()
+                val initPara = startSeg?.paragraphIndex?.coerceIn(0, maxParaIdx) ?: initialPara
+                val durations = offlinePkg.manifest.chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
+                val (startChunkIdx, offsetInChunkMs) = EdgeChapterPlanner.locatePosition(durations, startMs)
+                activeTimelineIdentity = "offline|${offlinePkg.entity.packageKey}"
+                _state.update {
+                    it.copy(
+                        playbackMode = AudioPlaybackMode.CHAPTER_AUDIO,
+                        isCraftChapterAudio = false,
+                        isExactTimelineAligned = allCues.isNotEmpty(),
+                        currentParagraphIndex = initPara,
+                        activeHighlightStart = startSeg?.charStartInParagraph ?: 0,
+                        activeHighlightEnd = startSeg?.charEndInParagraph ?: (paragraphs.getOrNull(initPara)?.length ?: 0),
+                        audioPositionMs = startMs,
+                        audioDurationMs = totalDur,
+                        isPlaying = autoStart,
+                        isBuffering = false,
+                        activeSourceBadge = "离线听书（免流量）",
+                        errorMessage = null
+                    )
+                }
+                val intercepted = offlinePlaybackInterceptorForTest?.invoke(
+                    chapterIndex,
+                    offlinePkg.entity.packageKey,
+                    offlinePkg.manifest.chunks,
+                    startChunkIdx,
+                    offsetInChunkMs
+                ) == true
+                if (intercepted) return@onSuccess
+                playOfflineChunk(offlinePkg, startChunkIdx, offsetInChunkMs, prefs.ttsSpeechRate, totalDur)
+                return@onSuccess
+            } else {
+                activeOfflineChapter = null
+            }
+
             // Tier 1: Cloud/AI Pre-rendered Chapter Audio with Zero-Drift Timeline
             val resolvedAudio = if (prefs.preferCloudChapterAudio && !realtimeOverride) {
                 repository.resolveChapterAudio(
@@ -1486,8 +1559,67 @@ class TtsPlaybackController(
             )
         }
         lastSavedChapterSecond = clamped / 1000L
-        engineManager.seekChapterAudio(clamped)
+        val offlinePkg = activeOfflineChapter
+        if (offlinePkg != null) {
+            val durations = offlinePkg.manifest.chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
+            val (targetChunkIdx, offsetInChunk) = EdgeChapterPlanner.locatePosition(durations, clamped)
+            val intercepted = offlinePlaybackInterceptorForTest?.invoke(
+                s.chapterIndex,
+                offlinePkg.entity.packageKey,
+                offlinePkg.manifest.chunks,
+                targetChunkIdx,
+                offsetInChunk
+            ) == true
+            if (!intercepted) {
+                playOfflineChunk(offlinePkg, targetChunkIdx, offsetInChunk, s.speechRate, timeline.totalDurationMs)
+            }
+        } else {
+            engineManager.seekChapterAudio(clamped)
+        }
         persistCurrentChapterAudioProgress()
+    }
+
+    private fun playOfflineChunk(
+        offlinePkg: com.example.audio.offline.ResolvedOfflineChapter,
+        chunkIdx: Int,
+        offsetInChunkMs: Long,
+        speechRate: Float,
+        totalDurMs: Long
+    ) {
+        val chunks = offlinePkg.manifest.chunks
+        if (chunkIdx !in chunks.indices) {
+            handleChapterAudioCompleted()
+            return
+        }
+        val durations = chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
+        val file = runCatching { offlinePkg.chunkFile(chunkIdx) }.getOrNull()
+        if (file == null || !file.exists()) {
+            stopListeningTracker()
+            _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = "离线音频分块缺失，请前往离线听书修复") }
+            return
+        }
+        startListeningTracker()
+        engineManager.playChapterAudio(
+            audioFile = file,
+            startPositionMs = offsetInChunkMs,
+            speechRate = speechRate,
+            onDurationReady = { },
+            onPositionTick = { posMs, _ ->
+                val globalPos = EdgeChapterPlanner.chunkStartMs(durations, chunkIdx) + posMs
+                handleChapterAudioTick(globalPos, totalDurMs)
+            },
+            onChapterDone = {
+                if (chunkIdx + 1 < chunks.size && _state.value.isPlaying) {
+                    playOfflineChunk(offlinePkg, chunkIdx + 1, 0L, _state.value.speechRate, totalDurMs)
+                } else {
+                    handleChapterAudioCompleted()
+                }
+            },
+            onError = { err ->
+                stopListeningTracker()
+                _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = err) }
+            }
+        )
     }
 
     /**
