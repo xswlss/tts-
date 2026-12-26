@@ -947,7 +947,38 @@ class TtsEngineManager(private val context: Context) {
      * Rapid clicks cancel previous requests; late responses never override newer state;
      * engine failure returns Result.failure without triggering main-book fallback or chapter skip.
      */
-    suspend fun auditionText(text: String, prefs: AppPreferences): Result<String> {
+    /**
+     * Auditions a sequence of segmented utterances with real inter-segment pause scheduling
+     * for non-Edge engines, isolated from main book playback.
+     */
+    suspend fun auditionSegments(
+        segments: List<SpokenUtteranceSegment>,
+        prefs: AppPreferences
+    ): Result<String> {
+        val speakable = segments.filter { it.text.isNotBlank() }
+        if (speakable.isEmpty()) {
+            return Result.failure(IllegalArgumentException("没有可试听的分段文本"))
+        }
+        val myAudVer = auditionVersion.incrementAndGet()
+        activeAuditionJob?.cancel()
+        activeAuditionJob = null
+        val job = scope.launch {
+            for (idx in speakable.indices) {
+                if (myAudVer != auditionVersion.get() || !isActive) break
+                val seg = speakable[idx]
+                auditionText(seg.text, prefs, seg.pauseAfterMs)
+                if (idx < speakable.lastIndex) {
+                    val estMs = EdgeChapterPlanner.estimateDurationMs(seg.text, prefs.edgeTtsRatePercent)
+                    val waitPause = seg.pauseAfterMs.coerceIn(0, 1200).toLong()
+                    delay(estMs.coerceAtMost(4500L) + waitPause)
+                }
+            }
+        }
+        activeAuditionJob = job
+        return Result.success("已开始分段试听（${speakable.size} 段）")
+    }
+
+    suspend fun auditionText(text: String, prefs: AppPreferences, pauseAfterMs: Int = 0): Result<String> {
         val sample = text.trim()
         if (sample.isEmpty()) {
             return Result.failure(IllegalArgumentException("试听文本为空"))
@@ -1001,7 +1032,7 @@ class TtsEngineManager(private val context: Context) {
                             Triple("自定义 HTTP 试听", b, "custom_pron_preview.audio")
                         }
                         else -> {
-                            val b = requestAzureSpeech(sample, prefs)
+                            val b = requestAzureSpeech(sample, prefs, pauseAfterMs)
                             Triple("Azure 试听", b, "azure_pron_preview.audio")
                         }
                     }
@@ -1139,14 +1170,15 @@ class TtsEngineManager(private val context: Context) {
             volumePercent = prefs.edgeTtsVolumePercent
         )
 
-    private fun requestAzureSpeech(text: String, prefs: AppPreferences): ByteArray {
+    private fun requestAzureSpeech(text: String, prefs: AppPreferences, pauseAfterMs: Int = 0): ByteArray {
         require(prefs.azureApiKey.isNotBlank()) { "请先在「我的 → 朗读音色与接口」填写 Azure Speech Key" }
         val region = prefs.azureRegion.ifBlank { "eastasia" }
         val voice = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
         val prosody = resolveProsody(prefs)
         val escaped = escapeXml(text)
+        val breakTag = if (pauseAfterMs > 0) "<break time='${pauseAfterMs.coerceIn(50, 2000)}ms'/>" else ""
         val innerProsody =
-            "<prosody rate='${prosody.rateAttr}' pitch='${prosody.pitchAttr}' volume='${prosody.volumeAttr}'>$escaped</prosody>"
+            "<prosody rate='${prosody.rateAttr}' pitch='${prosody.pitchAttr}' volume='${prosody.volumeAttr}'>$escaped$breakTag</prosody>"
         val voiceBody = if (prosody.azureStyle.isNotBlank()) {
             val deg = String.format(Locale.US, "%.2f", prosody.styleIntensity)
             "<mstts:express-as style='${prosody.azureStyle}' styledegree='$deg'>$innerProsody</mstts:express-as>"

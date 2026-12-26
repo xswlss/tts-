@@ -1,5 +1,6 @@
 package com.example.audio
 
+import com.example.audio.cleanup.SmartSegmentationEngine
 import com.example.audio.cleanup.SpokenUtteranceSegment
 import com.example.data.network.ChapterAudioCueDto
 import kotlin.math.roundToLong
@@ -98,6 +99,7 @@ object EdgeChapterPlanner {
         val curSegments = ArrayList<SpokenUtteranceSegment>()
         val curParagraphSet = LinkedHashSet<Int>()
         val curText = StringBuilder()
+        val segEngine = SmartSegmentationEngine()
 
         fun maxCharsFor(chunkIdx: Int): Int = when (chunkIdx) {
             0 -> firstMaxChars.coerceAtLeast(40)
@@ -116,14 +118,13 @@ object EdgeChapterPlanner {
             }
             val idx = chunks.size
             val charCount = merged.count { !it.isWhitespace() }.coerceAtLeast(1)
-            val pauseBonusMs = curSegments.sumOf { it.pauseAfterMs.coerceAtLeast(0).toLong() }
             chunks.add(
                 EdgeChapterChunkPlan(
                     chunkIndex = idx,
                     paragraphIndices = curParagraphSet.toList(),
                     text = merged,
                     charCount = charCount,
-                    estimatedDurationMs = estimateDurationMs(merged, prosodyRatePercent) + pauseBonusMs / 2L,
+                    estimatedDurationMs = estimateDurationMs(merged, prosodyRatePercent),
                     segments = curSegments.toList()
                 )
             )
@@ -132,7 +133,11 @@ object EdgeChapterPlanner {
             curText.setLength(0)
         }
 
-        for (seg in segments) {
+        val queue = ArrayDeque<SpokenUtteranceSegment>()
+        segments.forEach { if (it.text.isNotEmpty()) queue.addLast(it) }
+
+        while (queue.isNotEmpty()) {
+            val seg = queue.removeFirst()
             val segText = seg.text
             if (segText.isEmpty()) continue
             val limit = maxCharsFor(chunks.size)
@@ -140,6 +145,31 @@ object EdgeChapterPlanner {
             val sepLen = if (needsNewline) 1 else 0
             if (curSegments.isNotEmpty() && curText.length + sepLen + segText.length > limit) {
                 flush()
+                queue.addFirst(seg)
+                continue
+            }
+            if (curSegments.isEmpty() && segText.length > limit) {
+                val splitAt = segEngine.findSafeWrapPoint(segText, 0, limit, segText.length)
+                if (splitAt in 1 until segText.length) {
+                    val leftText = segText.substring(0, splitAt)
+                    val rightText = segText.substring(splitAt)
+                    val rawSpan = (seg.rawEndInParagraph - seg.rawStartInParagraph).coerceAtLeast(0)
+                    val rawSplitOffset = ((splitAt.toDouble() / segText.length.toDouble()) * rawSpan).toInt().coerceIn(0, rawSpan)
+                    val leftSeg = seg.copy(
+                        spokenEndInParagraph = seg.spokenStartInParagraph + splitAt,
+                        rawEndInParagraph = seg.rawStartInParagraph + rawSplitOffset,
+                        text = leftText,
+                        isParagraphEnd = false
+                    )
+                    val rightSeg = seg.copy(
+                        spokenStartInParagraph = seg.spokenStartInParagraph + splitAt,
+                        rawStartInParagraph = seg.rawStartInParagraph + rawSplitOffset,
+                        text = rightText
+                    )
+                    queue.addFirst(rightSeg)
+                    queue.addFirst(leftSeg)
+                    continue
+                }
             }
             if (curSegments.isNotEmpty() && curSegments.last().rawParagraphIndex != seg.rawParagraphIndex) {
                 curText.append('\n')

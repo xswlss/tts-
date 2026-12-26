@@ -58,7 +58,7 @@ import com.example.audio.EdgeChapterPlanner
 import com.example.audio.cleanup.PauseStrength
 import com.example.audio.cleanup.ProsodyStyle
 import com.example.audio.cleanup.SegmentationEngineCompatibility
-import com.example.audio.cleanup.SmartSegmentationEngine
+import com.example.audio.cleanup.SpeechTextPipeline
 import com.example.audio.cleanup.SpokenUtteranceSegment
 import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.rememberSecondaryEntranceDriver
@@ -111,22 +111,30 @@ fun SmartSegmentationSettingsScreen(
         }
     }
 
-    val segEngine = remember { SmartSegmentationEngine() }
+    val pipeline = remember { SpeechTextPipeline() }
     val effectiveParas = if (useSample) DEFAULT_SEG_SAMPLE else previewParagraphs
     var previewSegments by remember { mutableStateOf<List<SpokenUtteranceSegment>>(emptyList()) }
     var chunkCount by remember { mutableStateOf(0) }
     var firstChunkChars by remember { mutableStateOf(0) }
 
-    LaunchedEffect(effectiveParas, config) {
+    LaunchedEffect(
+        effectiveParas,
+        config,
+        prefs.textCleanupConfig,
+        prefs.pronunciationConfig,
+        audioState.bookId
+    ) {
         val (segs, chunks, firstChars) = withContext(Dispatchers.Default) {
             val evalCfg = if (config.enabled) config else config.copy(enabled = true)
-            val allSegs = ArrayList<SpokenUtteranceSegment>()
-            for ((idx, p) in effectiveParas.take(12).withIndex()) {
-                val list = segEngine.previewText(p, evalCfg).map {
-                    it.copy(segmentIndex = allSegs.size + it.segmentIndex, rawParagraphIndex = idx)
-                }
-                allSegs.addAll(list)
-            }
+            val prepared = pipeline.prepareChapter(
+                rawTitle = audioState.chapterTitle.ifBlank { "预览章节" },
+                rawParagraphs = effectiveParas.take(12),
+                config = prefs.textCleanupConfig,
+                bookId = audioState.bookId.ifBlank { "preview" },
+                pronunciationConfig = prefs.pronunciationConfig,
+                segmentationConfig = evalCfg
+            )
+            val allSegs = prepared.utteranceSegments
             val plan = EdgeChapterPlanner.buildPlanFromSegments(
                 segments = allSegs,
                 firstMaxChars = evalCfg.firstChunkMaxChars,
@@ -390,9 +398,12 @@ fun SmartSegmentationSettingsScreen(
 
                         Button(
                             onClick = {
-                                val sample = previewSegments.take(2).joinToString(" ") { it.text }
-                                    .ifBlank { DEFAULT_SEG_SAMPLE.first() }
-                                viewModel.auditionPronunciationText(sample)
+                                val sampleSegs = previewSegments.take(3)
+                                if (sampleSegs.isNotEmpty()) {
+                                    viewModel.auditionSegmentedText(sampleSegs)
+                                } else {
+                                    viewModel.auditionPronunciationText(DEFAULT_SEG_SAMPLE.first())
+                                }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
                             modifier = Modifier.fillMaxWidth()

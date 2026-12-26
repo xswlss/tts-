@@ -85,9 +85,6 @@ class SmartSegmentationEngine {
         val len = text.length
         if (len == 0) return emptyList()
         val safeMax = maxUtteranceChars.coerceAtLeast(16)
-        if (len <= safeMax && !optimizeDialogueBreaks) {
-            return listOf(0 to len)
-        }
 
         val rawBounds = ArrayList<Int>()
         var i = 0
@@ -106,6 +103,10 @@ class SmartSegmentationEngine {
                     if (isClosingQuote(text[end])) sawClosingQuote = true
                     end++
                 }
+                // Attach trailing whitespace after sentence boundaries to the preceding sentence
+                while (end < len && text[end].isWhitespace()) {
+                    end++
+                }
                 if (end < len) {
                     // For dialogue optimization, always allow splitting right after closing quote of a terminated sentence
                     if (optimizeDialogueBreaks && sawClosingQuote) {
@@ -122,7 +123,13 @@ class SmartSegmentationEngine {
                 val prev = if (i > 0) text[i - 1] else '\u0000'
                 val next = text[i + 1]
                 if (isPunctuationBeforeQuoteEnd(prev) && !isClosingQuoteOrBracket(next)) {
-                    rawBounds.add(i + 1)
+                    var splitEnd = i + 1
+                    while (splitEnd < len && text[splitEnd].isWhitespace()) {
+                        splitEnd++
+                    }
+                    rawBounds.add(splitEnd)
+                    i = splitEnd
+                    continue
                 }
             }
             i = advanceOneCodePoint(text, i)
@@ -153,7 +160,39 @@ class SmartSegmentationEngine {
                 splitLongRange(text, rs, re, safeMax, finalRanges)
             }
         }
-        return finalRanges
+        return foldBlankAndOrphanRanges(text, finalRanges)
+    }
+
+    private fun foldBlankAndOrphanRanges(
+        text: String,
+        ranges: List<Pair<Int, Int>>
+    ): List<Pair<Int, Int>> {
+        if (ranges.size <= 1) return ranges
+        val result = ArrayList<Pair<Int, Int>>(ranges.size)
+        for ((s, e) in ranges) {
+            if (e <= s) continue
+            val slice = text.substring(s, e)
+            val isBlank = slice.isBlank()
+            val isOrphanTail = slice.length <= 4 && slice.all {
+                it.isWhitespace() || isClosingQuoteOrBracket(it) || isSentenceTerminatorOrContinuation(text, s)
+            }
+            if ((isBlank || isOrphanTail) && result.isNotEmpty()) {
+                val (ps, _) = result.removeAt(result.lastIndex)
+                result.add(ps to e)
+            } else {
+                result.add(s to e)
+            }
+        }
+        // If the very first range was blank, merge it forward into the next range
+        if (result.size >= 2) {
+            val (s0, e0) = result[0]
+            if (text.substring(s0, e0).isBlank()) {
+                val (_, e1) = result[1]
+                result[1] = s0 to e1
+                result.removeAt(0)
+            }
+        }
+        return result
     }
 
     private fun splitLongRange(
@@ -165,28 +204,7 @@ class SmartSegmentationEngine {
     ) {
         var cur = rangeStart
         while (rangeEnd - cur > maxChars) {
-            val hardLimit = clampToCodePointBoundary(text, (cur + maxChars).coerceAtMost(rangeEnd), cur)
-            // Prefer splitting after a soft clause boundary (comma, semicolon, colon, space) inside [cur + maxChars/3, hardLimit]
-            val minSoft = cur + (maxChars / 3).coerceAtLeast(8)
-            var splitAt = -1
-            for (k in hardLimit downTo minSoft) {
-                if (k <= cur || k >= rangeEnd) continue
-                val prev = text[k - 1]
-                val curr = text[k]
-                if (isSoftBreakChar(prev) && !isProtectedNumericPunct(text, k - 1) && !isClosingQuoteOrBracket(curr)) {
-                    // Never split inside paired ellipsis "……" or em-dash "——"
-                    if ((prev == '…' && curr == '…') || (prev == '—' && curr == '—')) continue
-                    splitAt = k
-                    break
-                }
-            }
-            if (splitAt <= cur) {
-                // Safe codepoint-aligned fallback (never cuts surrogate-pair emoji or numbers like 12:30 / 3.14 / v1.2.3)
-                splitAt = avoidSplittingTokenOrEmoji(text, cur, hardLimit, rangeEnd)
-            }
-            if (splitAt <= cur) {
-                splitAt = advanceOneCodePoint(text, cur).coerceAtMost(rangeEnd)
-            }
+            val splitAt = findSafeWrapPoint(text, cur, maxChars, rangeEnd)
             out.add(cur to splitAt)
             cur = splitAt
         }
@@ -195,15 +213,94 @@ class SmartSegmentationEngine {
         }
     }
 
+    internal fun findSafeWrapPoint(
+        text: String,
+        start: Int,
+        maxChars: Int,
+        rangeEnd: Int
+    ): Int {
+        val safeMax = maxChars.coerceAtLeast(16)
+        val rawLimit = (start + safeMax).coerceAtMost(rangeEnd)
+        if (rawLimit >= rangeEnd) return rangeEnd
+        val hardLimit = clampToGraphemeBoundary(text, rawLimit, start)
+
+        // Prefer splitting after a soft clause boundary (comma, semicolon, colon, space) inside [start + maxChars/3, hardLimit]
+        val minSoft = start + (safeMax / 3).coerceAtLeast(8)
+        var splitAt = -1
+        for (k in hardLimit downTo minSoft) {
+            if (k <= start || k >= rangeEnd) continue
+            val prev = text[k - 1]
+            val curr = text[k]
+            if (isSoftBreakChar(prev) && !isProtectedNumericPunct(text, k - 1) && !isClosingQuoteOrBracket(curr)) {
+                if ((prev == '…' && curr == '…') || (prev == '—' && curr == '—')) continue
+                splitAt = k
+                break
+            }
+        }
+        if (splitAt <= start) {
+            splitAt = avoidSplittingTokenOrEmoji(text, start, hardLimit, rangeEnd)
+        }
+        // Keep trailing orphan punctuation/closing quotes attached to actual words
+        val remaining = rangeEnd - splitAt
+        if (remaining in 1..4) {
+            val tail = text.substring(splitAt, rangeEnd)
+            if (tail.all { it.isWhitespace() || isClosingQuoteOrBracket(it) || isPunctRunChar(it) }) {
+                val pulled = (splitAt - 4).coerceAtLeast(start + 1)
+                splitAt = clampToGraphemeBoundary(text, pulled, start)
+            }
+        }
+        // Ensure a short remaining dialogue tail like "！”" isn't split across the boundary
+        if (splitAt in (start + 2) until rangeEnd) {
+            val nextSliceEnd = (splitAt + 4).coerceAtMost(rangeEnd)
+            var trailEnd = splitAt
+            while (trailEnd < nextSliceEnd && (isClosingQuoteOrBracket(text[trailEnd]) || isPunctRunChar(text[trailEnd]))) {
+                trailEnd++
+            }
+            if (trailEnd > splitAt && trailEnd < rangeEnd && isPunctRunChar(text[splitAt - 1])) {
+                // Step back before the expressive run + attached body char
+                val pulled = avoidSplittingPunctRun(text, start, splitAt, rangeEnd)
+                if (pulled > start) splitAt = pulled
+            } else if (trailEnd > splitAt && trailEnd == rangeEnd) {
+                val pulled = (splitAt - 4).coerceAtLeast(start + 1)
+                splitAt = clampToGraphemeBoundary(text, pulled, start)
+            }
+        }
+        if (splitAt <= start) {
+            splitAt = advanceOneGrapheme(text, start).coerceAtMost(rangeEnd)
+        }
+        return splitAt
+    }
+
+    private fun avoidSplittingPunctRun(text: String, start: Int, pos: Int, rangeEnd: Int): Int {
+        var back = pos
+        val floor = (start + (pos - start) / 2).coerceAtLeast(start + 1)
+        while (back > floor && isPunctRunChar(text[back - 1])) {
+            back--
+        }
+        return if (back > floor && back < rangeEnd) clampToGraphemeBoundary(text, back, start) else pos
+    }
+
     private fun avoidSplittingTokenOrEmoji(
         text: String,
         start: Int,
         limit: Int,
         rangeEnd: Int
     ): Int {
-        var pos = clampToCodePointBoundary(text, limit, start)
-        // Walk back slightly if we landed inside an ASCII/digit/version token like "12:30", "3.14", "v1.2.3"
+        var pos = clampToGraphemeBoundary(text, limit, start)
         val floor = (start + (limit - start) / 2).coerceAtLeast(start + 1)
+        // Walk back before any consecutive expressive / paired punctuation run (……, ——, ！？, !!!)
+        var punctBack = pos
+        if (punctBack < rangeEnd && isPunctRunChar(text[punctBack]) &&
+            punctBack > start && isPunctRunChar(text[punctBack - 1])
+        ) {
+            while (punctBack > floor && isPunctRunChar(text[punctBack - 1])) {
+                punctBack--
+            }
+            if (punctBack > floor) {
+                pos = punctBack
+            }
+        }
+        // Walk back if we landed inside an ASCII/digit/version token like "12:30", "3.14", "v1.2.3"
         var back = pos
         while (back > floor && isAsciiTokenChar(text[back - 1]) && back < rangeEnd && isAsciiTokenChar(text[back])) {
             back--
@@ -211,8 +308,11 @@ class SmartSegmentationEngine {
         if (back > floor) {
             pos = back
         }
-        return clampToCodePointBoundary(text, pos, start)
+        return clampToGraphemeBoundary(text, pos, start)
     }
+
+    private fun isPunctRunChar(ch: Char): Boolean =
+        ch == '…' || ch == '—' || ch == '！' || ch == '？' || ch == '!' || ch == '?' || ch == '。' || ch == '.'
 
     private fun isAsciiTokenChar(ch: Char): Boolean =
         ch.isLetterOrDigit() && ch.code < 128 || ch == '.' || ch == ':' || ch == '-' || ch == '_'
@@ -283,15 +383,54 @@ class SmartSegmentationEngine {
         }
     }
 
-    private fun clampToCodePointBoundary(text: String, pos: Int, minPos: Int): Int {
+    private fun advanceOneGrapheme(text: String, index: Int): Int {
+        if (index >= text.length) return text.length
+        var i = advanceOneCodePoint(text, index)
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            when {
+                cp == 0x200D -> { // ZWJ joins next code point into same grapheme
+                    i = advanceOneCodePoint(text, i)
+                    if (i < text.length) i = advanceOneCodePoint(text, i)
+                }
+                isGraphemeExtend(cp) -> {
+                    i = advanceOneCodePoint(text, i)
+                }
+                else -> break
+            }
+        }
+        return i
+    }
+
+    private fun isGraphemeExtend(cp: Int): Boolean =
+        cp == 0xFE0E || cp == 0xFE0F ||
+            cp in 0x1F3FB..0x1F3FF ||
+            cp in 0x0300..0x036F ||
+            cp in 0x1AB0..0x1AFF ||
+            cp in 0x1DC0..0x1DFF ||
+            cp in 0x20D0..0x20FF ||
+            cp in 0xFE20..0xFE2F ||
+            cp == 0x20E3
+
+    private fun clampToGraphemeBoundary(text: String, pos: Int, minPos: Int): Int {
         var p = pos.coerceIn(minPos, text.length)
-        if (p > minPos && p < text.length &&
-            Character.isLowSurrogate(text[p]) &&
-            Character.isHighSurrogate(text[p - 1])
-        ) {
+        if (p <= minPos || p >= text.length) return p
+        // Never split a surrogate pair
+        if (Character.isLowSurrogate(text[p]) && Character.isHighSurrogate(text[p - 1])) {
             p--
         }
-        return p
+        // Walk back out of ZWJ / variation selector / skin-tone / combining-mark grapheme cluster
+        var changed = true
+        while (changed && p > minPos && p < text.length) {
+            changed = false
+            val prevCp = Character.codePointBefore(text, p)
+            val currCp = Character.codePointAt(text, p)
+            if (prevCp == 0x200D || currCp == 0x200D || isGraphemeExtend(currCp)) {
+                p -= Character.charCount(prevCp)
+                changed = true
+            }
+        }
+        return p.coerceAtLeast(minPos)
     }
 
     private fun resolveProsodyHint(

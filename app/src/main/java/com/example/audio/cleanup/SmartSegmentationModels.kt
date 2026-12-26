@@ -45,7 +45,7 @@ data class SmartSegmentationConfig(
      */
     fun configSignature(): String {
         if (!enabled) return ""
-        val raw = "seg_v1|$firstChunkMaxChars|$secondChunkMaxChars|$steadyChunkMaxChars|$maxUtteranceChars|${pauseStrength.name}|${prosodyStyle.name}|${if (optimizeDialogueBreaks) '1' else '0'}"
+        val raw = "seg_v2|$firstChunkMaxChars|$secondChunkMaxChars|$steadyChunkMaxChars|$maxUtteranceChars|${pauseStrength.name}|${prosodyStyle.name}|${if (optimizeDialogueBreaks) '1' else '0'}"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }.take(16)
     }
@@ -93,10 +93,17 @@ data class SpokenUtteranceSegment(
 )
 
 object SegmentationEngineCompatibility {
+    fun supportsCustomPause(engineType: TtsEngineType): Boolean = when (engineType) {
+        TtsEngineType.EDGE_TTS_PROXY -> false
+        TtsEngineType.SYSTEM_TTS -> true
+        TtsEngineType.CUSTOM_HTTP -> true
+        TtsEngineType.AZURE_SPEECH -> true
+    }
+
     fun formatBadge(engineType: TtsEngineType): String = when (engineType) {
-        TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge：智能分块首音加速 + 自然标点节奏（不读标签）"
-        TtsEngineType.SYSTEM_TTS -> "系统 TTS：逐句断句 + 独立静音停顿（不读标签）"
+        TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge：智能分块首音加速（仅自然标点节奏，不支持自定义句间静音停顿）"
+        TtsEngineType.SYSTEM_TTS -> "系统 TTS：逐句断句 + 独立静音停顿调度（不读标签）"
         TtsEngineType.CUSTOM_HTTP -> "自定义 HTTP：逐句断句 + 独立停顿调度（不读标签）"
-        TtsEngineType.AZURE_SPEECH -> "Azure：逐句断句 + 原生 SSML 停顿与韵律"
+        TtsEngineType.AZURE_SPEECH -> "Azure：逐句断句 + 原生 SSML <break> 停顿与韵律"
     }
 }

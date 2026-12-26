@@ -1278,6 +1278,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun auditionSegmentedText(segments: List<com.example.audio.cleanup.SpokenUtteranceSegment>) {
+        auditionJob?.cancel()
+        auditionJob = viewModelScope.launch {
+            playbackController.auditionSegments(segments)
+                .onSuccess { msg -> _snackbarMessage.value = msg }
+                .onFailure { err ->
+                    if (err !is kotlinx.coroutines.CancellationException) {
+                        _snackbarMessage.value = err.message ?: "分段试听失败"
+                    }
+                }
+        }
+    }
+
     fun stopAudition() {
         auditionJob?.cancel()
         auditionJob = null

@@ -145,10 +145,12 @@ object ChapterTimelineAligner {
                         )
                     )
                     lastParagraphIndex = serverPara
-                    // Advance local cursor past this span so subsequent unmapped cues stay aligned
-                    val matchedIdx = normMap.indexOfFirst { it.paragraphIndex == serverPara && it.charIndex >= e - 1 }
-                    if (matchedIdx >= cursor) {
-                        cursor = (matchedIdx + 1).coerceAtMost(normMap.size)
+                    // Advance local cursor past half-open [0, e) so stripped punctuation at e-1 never skips next sentence's first char
+                    while (cursor < normMap.size &&
+                        normMap[cursor].paragraphIndex == serverPara &&
+                        normMap[cursor].charIndex < e
+                    ) {
+                        cursor++
                     }
                     continue
                 }
