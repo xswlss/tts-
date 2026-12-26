@@ -66,10 +66,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.cleanup.CustomCleanupRule
 import com.example.audio.cleanup.NovelTextCleanupEngine
+import com.example.audio.cleanup.PreparedSpeechChapter
+import com.example.audio.cleanup.RuleScopeHelper
+import com.example.audio.cleanup.RuleScopeSelection
 import com.example.audio.cleanup.SafeRegexRunner
 import com.example.audio.cleanup.SpeechTextPipeline
 import com.example.audio.cleanup.TextCleanupConfig
 import com.example.audio.cleanup.TextCleanupPreset
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.rememberSecondaryEntranceDriver
 import com.example.ui.components.staggeredMenuEntrance
@@ -133,13 +138,39 @@ fun TextCleanupSettingsScreen(
     val effectivePreviewParas = if (useBuiltinSample) DEFAULT_SAMPLE_PARAGRAPHS else previewParagraphs
     val effectivePreviewBookId = if (useBuiltinSample) null else previewBookId
     val pipeline = remember { SpeechTextPipeline() }
-    val preparedPreview = remember(effectivePreviewTitle, effectivePreviewParas, config, effectivePreviewBookId) {
-        pipeline.prepareChapter(
-            rawTitle = effectivePreviewTitle,
-            rawParagraphs = effectivePreviewParas,
-            config = config,
-            bookId = effectivePreviewBookId
+    var preparedPreview by remember {
+        mutableStateOf(
+            PreparedSpeechChapter(
+                rawTitle = effectivePreviewTitle,
+                spokenTitle = effectivePreviewTitle,
+                titleModified = false,
+                titleHits = emptyList(),
+                rawParagraphs = emptyList(),
+                spokenParagraphsAligned = emptyList(),
+                entries = emptyList(),
+                spokenItems = emptyList(),
+                rawToSpokenIndex = IntArray(0),
+                spokenToRawIndex = IntArray(0),
+                rawContentFingerprint = null,
+                spokenContentFingerprint = null,
+                configSignature = "",
+                filteredParagraphCount = 0,
+                modifiedParagraphCount = 0,
+                removedCharCount = 0,
+                hitsByReason = emptyMap()
+            )
         )
+    }
+    LaunchedEffect(effectivePreviewTitle, effectivePreviewParas, config, effectivePreviewBookId) {
+        val computed = withContext(Dispatchers.Default) {
+            pipeline.prepareChapter(
+                rawTitle = effectivePreviewTitle,
+                rawParagraphs = effectivePreviewParas,
+                config = config,
+                bookId = effectivePreviewBookId
+            )
+        }
+        preparedPreview = computed
     }
 
     val displayedRules = remember(config.customRules, ruleScopeFilter, effectivePreviewBookId) {
@@ -753,7 +784,9 @@ private fun CustomCleanupRuleDialog(
     var replacement by remember { mutableStateOf(initialRule.replacement) }
     var isRegex by remember { mutableStateOf(initialRule.isRegex) }
     var wholeParagraph by remember { mutableStateOf(initialRule.matchWholeParagraph) }
-    var bookScoped by remember { mutableStateOf(initialRule.isBookScoped) }
+    var scopeSelection by remember(initialRule.id, currentBookId) {
+        mutableStateOf(RuleScopeHelper.initialScopeSelection(initialRule.bookId, currentBookId))
+    }
     var sampleText by remember { mutableStateOf("本章由测试站点提供，主角转身离去。") }
 
     val validation = remember(pattern, isRegex) {
@@ -822,13 +855,26 @@ private fun CustomCleanupRuleDialog(
                         onClick = { wholeParagraph = !wholeParagraph },
                         label = { Text("整段替换") }
                     )
-                    if (!currentBookId.isNullOrBlank()) {
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = scopeSelection == RuleScopeSelection.GLOBAL,
+                        onClick = { scopeSelection = RuleScopeSelection.GLOBAL },
+                        label = { Text("全局") }
+                    )
+                    if (!initialRule.bookId.isNullOrBlank() && initialRule.bookId != currentBookId) {
                         FilterChip(
-                            selected = bookScoped,
-                            onClick = { bookScoped = !bookScoped },
-                            label = { Text("仅当前书") }
+                            selected = scopeSelection == RuleScopeSelection.ORIGINAL_BOOK,
+                            onClick = { scopeSelection = RuleScopeSelection.ORIGINAL_BOOK },
+                            label = { Text("保留原书") }
                         )
                     }
+                    FilterChip(
+                        selected = scopeSelection == RuleScopeSelection.CURRENT_BOOK,
+                        enabled = RuleScopeHelper.canUseCurrentBookScope(currentBookId),
+                        onClick = { scopeSelection = RuleScopeSelection.CURRENT_BOOK },
+                        label = { Text("当前书") }
+                    )
                 }
                 HorizontalDivider()
                 OutlinedTextField(
@@ -872,7 +918,11 @@ private fun CustomCleanupRuleDialog(
                             replacement = replacement,
                             isRegex = isRegex,
                             matchWholeParagraph = wholeParagraph,
-                            bookId = if (bookScoped && !currentBookId.isNullOrBlank()) currentBookId else null
+                            bookId = RuleScopeHelper.resolveSavedBookId(
+                                originalBookId = initialRule.bookId,
+                                currentPreviewBookId = currentBookId,
+                                selection = scopeSelection
+                            )
                         )
                     )
                 },

@@ -10,6 +10,41 @@ enum class TextCleanupPreset(val label: String) {
     CUSTOM("自定义")
 }
 
+enum class RuleScopeSelection {
+    GLOBAL,
+    ORIGINAL_BOOK,
+    CURRENT_BOOK
+}
+
+object RuleScopeHelper {
+    fun initialScopeSelection(originalBookId: String?, currentPreviewBookId: String?): RuleScopeSelection {
+        val orig = originalBookId?.takeIf { it.isNotBlank() }
+        val curr = currentPreviewBookId?.takeIf { it.isNotBlank() }
+        return when {
+            orig == null -> RuleScopeSelection.GLOBAL
+            curr != null && orig == curr -> RuleScopeSelection.CURRENT_BOOK
+            else -> RuleScopeSelection.ORIGINAL_BOOK
+        }
+    }
+
+    fun canUseCurrentBookScope(currentPreviewBookId: String?): Boolean =
+        !currentPreviewBookId.isNullOrBlank()
+
+    fun resolveSavedBookId(
+        originalBookId: String?,
+        currentPreviewBookId: String?,
+        selection: RuleScopeSelection
+    ): String? {
+        val orig = originalBookId?.takeIf { it.isNotBlank() }
+        val curr = currentPreviewBookId?.takeIf { it.isNotBlank() }
+        return when (selection) {
+            RuleScopeSelection.GLOBAL -> null
+            RuleScopeSelection.ORIGINAL_BOOK -> orig
+            RuleScopeSelection.CURRENT_BOOK -> curr ?: orig
+        }
+    }
+}
+
 data class CustomCleanupRule(
     val id: String = UUID.randomUUID().toString().take(12),
     val name: String = "",
@@ -177,8 +212,20 @@ data class ParagraphProcessingResult(
     val spokenText: String,
     val filteredOut: Boolean,
     val modified: Boolean,
-    val hits: List<CleanupHit>
-)
+    val hits: List<CleanupHit>,
+    val spokenCharRawStarts: IntArray? = null,
+    val spokenCharRawEnds: IntArray? = null
+) {
+    fun toTrackedText(): TrackedText {
+        val s = spokenCharRawStarts
+        val e = spokenCharRawEnds
+        return if (s != null && e != null && s.size == spokenText.length && e.size == spokenText.length) {
+            TrackedText.fromRawArrays(spokenText, s, e)
+        } else {
+            TrackedText.identity(spokenText)
+        }
+    }
+}
 
 data class SpokenParagraphItem(
     val spokenIndex: Int,
@@ -265,13 +312,23 @@ data class PreparedSpeechChapter(
 
     /**
      * Projects a character highlight span inside the spoken paragraph back onto the original
-     * raw paragraph so highlights never drift or throw IndexOutOfBoundsException.
+     * raw paragraph using exact per-character origin intervals recorded during every edit stage.
+     * Handles repeated phrases, deletions, shortening, and lengthening replacements without drift.
      */
     fun mapSpokenSpanToRawSpan(rawIndex: Int, spokenStart: Int, spokenEnd: Int): Pair<Int, Int> {
         val raw = rawParagraphs.getOrNull(rawIndex) ?: return 0 to 0
         if (raw.isEmpty()) return 0 to 0
+        val entry = entries.getOrNull(rawIndex)
         val spoken = spokenParagraphsAligned.getOrNull(rawIndex).orEmpty()
         if (spoken.isEmpty()) return 0 to 0
+
+        val starts = entry?.spokenCharRawStarts
+        val ends = entry?.spokenCharRawEnds
+        if (starts != null && ends != null && starts.size == spoken.length && ends.size == spoken.length) {
+            return TrackedText.fromRawArrays(spoken, starts, ends)
+                .projectSpanToRaw(spokenStart, spokenEnd, raw.length)
+        }
+
         if (spoken == raw) {
             val s = spokenStart.coerceIn(0, raw.length)
             val e = spokenEnd.coerceIn(s, raw.length)

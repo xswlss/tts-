@@ -57,13 +57,16 @@ class NovelTextCleanupEngine {
         val (spokenTitle, titleModified, titleHits) = cleanTitle(rawTitle, config)
         if (!config.enabled || rawParagraphs.isEmpty()) {
             val passthrough = rawParagraphs.mapIndexed { idx, text ->
+                val tracked = TrackedText.identity(text)
                 ParagraphProcessingResult(
                     rawIndex = idx,
                     rawText = text,
                     spokenText = text,
                     filteredOut = false,
                     modified = false,
-                    hits = emptyList()
+                    hits = emptyList(),
+                    spokenCharRawStarts = tracked.rawStarts,
+                    spokenCharRawEnds = tracked.rawEnds
                 )
             }
             return CleanupBatchResult(
@@ -86,26 +89,26 @@ class NovelTextCleanupEngine {
         for (i in rawParagraphs.indices) {
             val raw = rawParagraphs[i]
             val hits = ArrayList<CleanupHit>()
-            var current = raw.trim()
+            var tracked = TrackedText.identity(raw).trim()
 
-            if (current.isEmpty()) {
+            if (tracked.isEmpty()) {
                 results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = false, hits = emptyList()))
                 continue
             }
 
             // 1. Duplicate chapter title at the very start of chapter body (indices 0..1)
             if (config.filterDuplicateChapterTitle && i <= 1) {
-                val normLine = normalizeForExactMatch(current)
+                val normLine = normalizeForExactMatch(tracked.text)
                 if (normLine.length >= 2 && (normLine == normRawTitle || normLine == normSpokenTitle)) {
-                    hits.add(CleanupHit("dup_title", "重复章节标题", current.length))
+                    hits.add(CleanupHit("dup_title", "重复章节标题", tracked.length))
                     results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                     continue
                 }
             }
 
             // 2. Navigation / page-turn prompts (strict standalone lines only)
-            if (config.filterNavigationText && isNavigationLine(current)) {
-                hits.add(CleanupHit("navigation", "导航翻页提示", current.length))
+            if (config.filterNavigationText && isNavigationLine(tracked.text)) {
+                hits.add(CleanupHit("navigation", "导航翻页提示", tracked.length))
                 results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                 continue
             }
@@ -113,78 +116,79 @@ class NovelTextCleanupEngine {
             // 3. Site ads / watermarks / bare URLs (strip inline bracketed watermarks & URLs FIRST
             //    so normal story sentences containing an inline watermark are preserved!)
             if (config.filterSiteAdsAndUrls) {
-                val afterBracketAd = INLINE_BRACKET_AD_REGEX.replace(current, "").trim()
-                if (afterBracketAd.length < current.length) {
-                    hits.add(CleanupHit("site_ad", "网站广告水印", current.length - afterBracketAd.length))
-                    current = afterBracketAd
+                val hadInlineUrl = INLINE_URL_REGEX.containsMatchIn(tracked.text)
+                val afterBracketAd = tracked.replaceRegex(INLINE_BRACKET_AD_REGEX, "").trim()
+                if (afterBracketAd.length < tracked.length) {
+                    hits.add(CleanupHit("site_ad", "网站广告水印", tracked.length - afterBracketAd.length))
+                    tracked = afterBracketAd
                 }
-                val afterUrl = INLINE_URL_REGEX.replace(current, "").trim()
-                if (afterUrl.length < current.length) {
-                    hits.add(CleanupHit("url", "推广网址链接", current.length - afterUrl.length))
-                    current = afterUrl
+                val afterUrl = tracked.replaceRegex(INLINE_URL_REGEX, "").trim()
+                if (afterUrl.length < tracked.length) {
+                    hits.add(CleanupHit("url", "推广网址链接", tracked.length - afterUrl.length))
+                    tracked = afterUrl
                 }
-                if (current.isEmpty()) {
+                if (tracked.isEmpty()) {
                     results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                     continue
                 }
-                if (isStandaloneSiteAdOrUrl(current)) {
-                    hits.add(CleanupHit("site_ad", "网站广告水印", current.length))
+                if (isStandaloneSiteAdOrUrl(tracked.text, hadStrippedUrl = hadInlineUrl)) {
+                    hits.add(CleanupHit("site_ad", "网站广告水印", tracked.length))
                     results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                     continue
                 }
             }
 
             // 4. Author notes (high-risk, OFF by default in CONSERVATIVE)
-            if (current.isNotEmpty() && config.filterAuthorNotes && isStandaloneAuthorNote(current)) {
-                hits.add(CleanupHit("author_note", "作者感言备注", current.length))
+            if (tracked.isNotEmpty() && config.filterAuthorNotes && isStandaloneAuthorNote(tracked.text)) {
+                hits.add(CleanupHit("author_note", "作者感言备注", tracked.length))
                 results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                 continue
             }
 
             // 5. Ticket/collection/subscribe promos (guarded against plot & dialogue)
-            if (current.isNotEmpty() && config.filterPromoTickets) {
-                if (isStandalonePromoLine(current)) {
-                    hits.add(CleanupHit("promo_ticket", "求票宣传内容", current.length))
+            if (tracked.isNotEmpty() && config.filterPromoTickets) {
+                if (isStandalonePromoLine(tracked.text)) {
+                    hits.add(CleanupHit("promo_ticket", "求票宣传内容", tracked.length))
                     results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                     continue
                 }
-                val afterInlinePromo = INLINE_BRACKET_PROMO_REGEX.replace(current, "").trim()
-                if (afterInlinePromo.length < current.length && afterInlinePromo.isNotEmpty()) {
-                    hits.add(CleanupHit("promo_ticket", "求票宣传内容", current.length - afterInlinePromo.length))
-                    current = afterInlinePromo
+                val afterInlinePromo = tracked.replaceRegex(INLINE_BRACKET_PROMO_REGEX, "").trim()
+                if (afterInlinePromo.length < tracked.length && afterInlinePromo.isNotEmpty()) {
+                    hits.add(CleanupHit("promo_ticket", "求票宣传内容", tracked.length - afterInlinePromo.length))
+                    tracked = afterInlinePromo
                 }
             }
 
             // 6. Decorative junk symbol dividers / excessive symbol runs (preserves …… —— ！？)
-            if (current.isNotEmpty() && config.filterDecorativeSymbols) {
-                if (isPureDecorativeDivider(current)) {
-                    hits.add(CleanupHit("symbols", "无意义装饰符", current.length))
+            if (tracked.isNotEmpty() && config.filterDecorativeSymbols) {
+                if (isPureDecorativeDivider(tracked.text)) {
+                    hits.add(CleanupHit("symbols", "无意义装饰符", tracked.length))
                     results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                     continue
                 }
-                val collapsed = collapseExcessiveDecorativeSymbols(current)
-                if (collapsed != current) {
-                    hits.add(CleanupHit("symbols", "无意义装饰符", (current.length - collapsed.length).coerceAtLeast(0)))
-                    current = collapsed
+                val collapsed = collapseExcessiveDecorativeSymbols(tracked)
+                if (collapsed.text != tracked.text) {
+                    hits.add(CleanupHit("symbols", "无意义装饰符", (tracked.length - collapsed.length).coerceAtLeast(0)))
+                    tracked = collapsed
                 }
             }
 
             // 7. User-defined custom rules (global + book-scoped)
-            if (current.isNotEmpty() && compiledCustomRules.isNotEmpty()) {
-                val (afterCustom, customFiltered) = applyCustomRules(current, compiledCustomRules, hits, warnings)
-                current = afterCustom
-                if (customFiltered || current.isBlank()) {
+            if (tracked.isNotEmpty() && compiledCustomRules.isNotEmpty()) {
+                val (afterCustom, customFiltered) = applyCustomRules(tracked, compiledCustomRules, hits, warnings)
+                tracked = afterCustom
+                if (customFiltered || tracked.text.isBlank()) {
                     results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                     continue
                 }
             }
 
             // 8. High-confidence duplicate paragraph detection (high-risk, OFF by default in CONSERVATIVE)
-            if (current.isNotEmpty() && config.filterDuplicateParagraphs) {
-                val normPara = normalizeForExactMatch(current)
-                if (isHighConfidenceDuplicateCandidate(current, normPara)) {
+            if (tracked.isNotEmpty() && config.filterDuplicateParagraphs) {
+                val normPara = normalizeForExactMatch(tracked.text)
+                if (isHighConfidenceDuplicateCandidate(tracked.text, normPara)) {
                     if (recentNormalizedParagraphs.contains(normPara)) {
-                        hits.add(CleanupHit("dup_para", "高置信重复段", current.length))
+                        hits.add(CleanupHit("dup_para", "高置信重复段", tracked.length))
                         results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                         continue
                     }
@@ -195,17 +199,19 @@ class NovelTextCleanupEngine {
                 }
             }
 
-            val trimmedFinal = current.trim()
+            val trimmedFinal = tracked.trim()
             val filteredOut = trimmedFinal.isEmpty()
-            val modified = trimmedFinal != raw.trim()
+            val modified = trimmedFinal.text != raw.trim()
             results.add(
                 ParagraphProcessingResult(
                     rawIndex = i,
                     rawText = raw,
-                    spokenText = if (filteredOut) "" else trimmedFinal,
+                    spokenText = if (filteredOut) "" else trimmedFinal.text,
                     filteredOut = filteredOut,
                     modified = modified,
-                    hits = hits
+                    hits = hits,
+                    spokenCharRawStarts = if (filteredOut) null else trimmedFinal.rawStarts,
+                    spokenCharRawEnds = if (filteredOut) null else trimmedFinal.rawEnds
                 )
             )
         }
@@ -241,8 +247,8 @@ class NovelTextCleanupEngine {
             )
         }
         val hits = ArrayList<CleanupHit>()
-        val (out, filtered) = applyCustomRules(sampleText, compiled, hits, warnings)
-        val finalOut = if (filtered) "" else out
+        val (out, filtered) = applyCustomRules(TrackedText.identity(sampleText), compiled, hits, warnings)
+        val finalOut = if (filtered) "" else out.text
         return SingleRuleTestResult(
             valid = warnings.isEmpty(),
             outputText = finalOut,
@@ -278,47 +284,47 @@ class NovelTextCleanupEngine {
     }
 
     private fun applyCustomRules(
-        input: String,
+        input: TrackedText,
         rules: List<CompiledCustomRule>,
         hits: MutableList<CleanupHit>,
         warnings: MutableSet<String>
-    ): Pair<String, Boolean> {
+    ): Pair<TrackedText, Boolean> {
         var current = input
         for (entry in rules) {
             val rule = entry.rule
-            if (current.isEmpty()) return "" to true
+            if (current.isEmpty()) return TrackedText.EMPTY to true
             if (rule.matchWholeParagraph) {
                 val matched = if (rule.isRegex) {
-                    val res = SafeRegexRunner.safeContainsMatch(entry.compiledPattern!!, current)
+                    val res = SafeRegexRunner.safeContainsMatch(entry.compiledPattern!!, current.text)
                     if (res.errorMessage != null) {
                         warnings.add("规则「${rule.displayTitle}」已跳过：${res.errorMessage}")
                     }
                     res.value
                 } else {
-                    current.contains(rule.pattern)
+                    current.text.contains(rule.pattern)
                 }
                 if (matched) {
                     val label = "自定义:${rule.displayTitle.take(12)}"
                     if (rule.replacement.isEmpty()) {
                         hits.add(CleanupHit("custom_${rule.id}", label, current.length))
-                        return "" to true
+                        return TrackedText.EMPTY to true
                     } else {
                         val beforeLen = current.length
-                        current = rule.replacement
+                        current = current.replaceWhole(rule.replacement)
                         hits.add(CleanupHit("custom_${rule.id}", label, (beforeLen - current.length).coerceAtLeast(0)))
                     }
                 }
             } else {
                 val replaced = if (rule.isRegex) {
-                    val res = SafeRegexRunner.safeReplace(entry.compiledPattern!!, current, rule.replacement)
-                    if (res.errorMessage != null) {
-                        warnings.add("规则「${rule.displayTitle}」已跳过：${res.errorMessage}")
+                    val (updated, err) = current.replaceSafePattern(entry.compiledPattern!!, rule.replacement)
+                    if (err != null) {
+                        warnings.add("规则「${rule.displayTitle}」已跳过：$err")
                     }
-                    res.value
+                    updated
                 } else {
-                    current.replace(rule.pattern, rule.replacement)
+                    current.replaceLiteral(rule.pattern, rule.replacement)
                 }
-                if (replaced != current) {
+                if (replaced.text != current.text) {
                     val removed = (current.length - replaced.length).coerceAtLeast(0)
                     hits.add(CleanupHit("custom_${rule.id}", "自定义:${rule.displayTitle.take(12)}", removed))
                     current = replaced.trim()
@@ -334,13 +340,18 @@ class NovelTextCleanupEngine {
         return NAVIGATION_LINE_REGEX.matches(text)
     }
 
-    private fun isStandaloneSiteAdOrUrl(text: String): Boolean {
+    private fun isStandaloneSiteAdOrUrl(text: String, hadStrippedUrl: Boolean = false): Boolean {
         if (BARE_URL_LINE_REGEX.matches(text)) return true
         if (hasDialogueQuote(text) && !text.contains("http://") && !text.contains("https://") && !text.contains("www.")) {
             return false
         }
         if (text.length > 160) return false
-        return SITE_AD_LINE_REGEX.containsMatchIn(text)
+        if (EXPLICIT_SITE_AD_LINE_REGEX.containsMatchIn(text)) return true
+        if (AMBIGUOUS_ADDRESS_KEYWORD_REGEX.containsMatchIn(text)) {
+            if (hadStrippedUrl) return true
+            if (ADDRESS_PROMO_CONTEXT_REGEX.containsMatchIn(text)) return true
+        }
+        return false
     }
 
     private fun isStandaloneAuthorNote(text: String): Boolean {
@@ -362,9 +373,9 @@ class NovelTextCleanupEngine {
         return DECORATIVE_DIVIDER_REGEX.matches(text)
     }
 
-    private fun collapseExcessiveDecorativeSymbols(text: String): String {
+    private fun collapseExcessiveDecorativeSymbols(input: TrackedText): TrackedText {
         // Keep normal Chinese ellipsis (……) and em-dash (——), only collapse long junk runs (>= 5 chars)
-        return EXCESSIVE_SYMBOL_RUN_REGEX.replace(text) { m ->
+        return input.replaceRegex(EXCESSIVE_SYMBOL_RUN_REGEX) { m ->
             val ch = m.value[0]
             when (ch) {
                 '—' -> "——"
@@ -372,7 +383,7 @@ class NovelTextCleanupEngine {
                 '.' -> "..."
                 else -> ""
             }
-        }.replace(Regex("\\s{2,}"), " ").trim()
+        }.replaceRegex(Regex("\\s{2,}"), " ").trim()
     }
 
     private fun isHighConfidenceDuplicateCandidate(raw: String, norm: String): Boolean {
@@ -409,7 +420,7 @@ class NovelTextCleanupEngine {
         private const val DUPLICATE_WINDOW_SIZE = 10
 
         private val TITLE_PROMO_BRACKET_REGEX = Regex(
-            """[（(\[【]\s*(?:[^）)\]】]{0,16}(?:求月票|求推荐|求收藏|求订阅|求打赏|求追读|求鲜花|求评价|求票|加更|爆更|三更|二更|四更|五更|两更|补更|万字|上架|新书|感言)[^）)\]】]{0,16})\s*[）)\]】]"""
+            """[（(\[【]\s*(?:[^）)\]】]{0,16}(?:求月票|求推荐|求收藏|求订阅|求打赏|求追读|求鲜花|求评价|求票|加更|爆更|补更|万字更|万字大章|上架感言|新书求|感言|第[零一二三四五六七八九十两0-9]+更|(?:今日|今天|每日|保底|连续|已)[二两三四五六七八九十0-9]+更|[二两三四五]更(?:求|奉上|完毕|送上|到|！|!))[^）)\]】]{0,16}|[二两三四五]更)\s*[）)\]】]"""
         )
 
         private val TITLE_PROMO_TRAILING_REGEX = Regex(
@@ -430,9 +441,17 @@ class NovelTextCleanupEngine {
             RegexOption.IGNORE_CASE
         )
 
-        private val SITE_AD_LINE_REGEX = Regex(
-            """(?:本章由.{0,20}(?:提供|首发|整理|录入)|最新网址|记住本站|一秒记住|请大家收藏|无弹窗|最快更新|正在手打中|请大家搜索|手机用户请访问|首发域名|永久地址|笔趣阁|看书网|顶点小说|飘天文学|新笔趣阁|推荐阅读[:：]|本小说网|阅读网址|免费阅读全文|小说阅读网|txt下载|百度搜索.{0,12}(?:免费阅读|最新章节))""",
+        private val EXPLICIT_SITE_AD_LINE_REGEX = Regex(
+            """(?:本章由.{0,20}(?:提供|首发|整理|录入)|记住本站|一秒记住|请大家收藏|无弹窗|最快更新|正在手打中|请大家搜索|手机用户请访问|笔趣阁|看书网|顶点小说|飘天文学|新笔趣阁|推荐阅读[:：]|本小说网|免费阅读全文|小说阅读网|txt下载|百度搜索.{0,12}(?:免费阅读|最新章节))""",
             RegexOption.IGNORE_CASE
+        )
+
+        private val AMBIGUOUS_ADDRESS_KEYWORD_REGEX = Regex(
+            """(?:最新网址|首发域名|永久地址|阅读网址)"""
+        )
+
+        private val ADDRESS_PROMO_CONTEXT_REGEX = Regex(
+            """(?:[:：]|请记住|请访问|请收藏|收藏本站|本书|本站|防走丢|防失联|域名|手机版|官网|点击|复制|提供)"""
         )
 
         private val INLINE_BRACKET_AD_REGEX = Regex(

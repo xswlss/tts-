@@ -119,6 +119,34 @@ object SafeRegexRunner {
         }
     }
 
+    fun safeFindRanges(
+        pattern: Pattern,
+        input: CharSequence,
+        maxSteps: Int = DEFAULT_MAX_STEPS,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS
+    ): SafeRegexResult<List<Pair<Int, Int>>> {
+        val deadline = System.nanoTime() + timeoutMs.coerceAtLeast(5L) * 1_000_000L
+        return try {
+            val bounded = BoundedCharSequence(input, maxSteps, deadline)
+            val matcher = pattern.matcher(bounded)
+            val ranges = ArrayList<Pair<Int, Int>>()
+            while (matcher.find()) {
+                val s = matcher.start()
+                val e = matcher.end()
+                if (e > s) {
+                    ranges.add(s to e)
+                } else if (e == s && s >= input.length) {
+                    break
+                }
+            }
+            SafeRegexResult(ranges)
+        } catch (e: RegexBudgetExceededException) {
+            SafeRegexResult(emptyList(), timedOut = true, errorMessage = e.message)
+        } catch (t: Throwable) {
+            SafeRegexResult(emptyList(), timedOut = false, errorMessage = t.message ?: "正则匹配异常")
+        }
+    }
+
     fun safeReplace(
         pattern: Pattern,
         input: String,

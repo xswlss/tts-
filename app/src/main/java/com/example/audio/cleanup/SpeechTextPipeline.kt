@@ -71,13 +71,16 @@ class SpeechTextPipeline(
         bookId: String? = null
     ): PreparedSpeechChapter {
         val seedEntries = rawParagraphs.mapIndexed { idx, text ->
+            val tracked = TrackedText.identity(text)
             ParagraphProcessingResult(
                 rawIndex = idx,
                 rawText = text,
                 spokenText = text,
                 filteredOut = false,
                 modified = false,
-                hits = emptyList()
+                hits = emptyList(),
+                spokenCharRawStarts = tracked.rawStarts,
+                spokenCharRawEnds = tracked.rawEnds
             )
         }
         var ctx = SpeechPipelineContext(
@@ -135,7 +138,10 @@ class SpeechTextPipeline(
 
         val rawHash = ChapterContentFingerprint.computeFromParagraphs(rawParagraphs)
         val sig = config.configSignature(bookId)
-        val spokenHash = if (!config.enabled) {
+        val anyStageChangedOutput = ctx.titleModified ||
+            ctx.spokenTitle != rawTitle ||
+            entries.any { it.modified || it.filteredOut || it.spokenText != it.rawText }
+        val spokenHash = if (!anyStageChangedOutput && sig.isBlank()) {
             rawHash
         } else {
             ChapterContentFingerprint.computeSpoken(

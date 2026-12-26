@@ -133,6 +133,12 @@ class PlaybackCleanupIntegrationUnitTest {
 
             // Enable cleanup while positioned on paragraph 1 (which becomes filtered out)
             controller.applyCleanupConfigChangeForTest(TextCleanupConfig(enabled = true), replayNow = false)
+            var waited = 0
+            while (!controller.state.value.cleanupActive && waited < 60) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(20L)
+                waited++
+            }
 
             val st = controller.state.value
             assertTrue(st.cleanupActive)
