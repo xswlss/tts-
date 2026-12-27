@@ -121,6 +121,11 @@ class OfflineAudioManager(
         resetCount
     }
 
+    fun prosodySignatureFor(prefs: AppPreferences): String {
+        val raw = "${prefs.edgeTtsStyle}|${"%.2f".format(prefs.edgeTtsStyleIntensity)}|${prefs.edgeTtsRatePercent}|${prefs.edgeTtsPitchHz}|${prefs.edgeTtsVolumePercent}|${"%.2f".format(prefs.ttsSpeechRate)}"
+        return OfflineAudioStorage.sha256Hex(raw.toByteArray(Charsets.UTF_8)).take(16)
+    }
+
     fun plannerVersionFor(prefs: AppPreferences, bookId: String = ""): String {
         val segSig = prefs.smartSegmentationConfig.configSignature()
         val cleanSig = if (prefs.textCleanupConfig.enabled) prefs.textCleanupConfig.configSignature(bookId) else ""
@@ -303,6 +308,7 @@ class OfflineAudioManager(
             val spokenHash = prepared.spokenContentFingerprint.orEmpty()
             val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
             val plannerVer = plannerVersionFor(prefs, task.bookId)
+            val prosodySig = prosodySignatureFor(prefs)
 
             val mvHook = multiVoicePlanHook
             val customPlan = mvHook?.invoke(task.bookId, task.chapterIndex, chapter.title, rawParagraphs, prefs)
@@ -330,6 +336,7 @@ class OfflineAudioManager(
                 roleMapJson = null
             }
 
+            val mvSig = if (roleMapJson != null) OfflineAudioStorage.sha256Hex(roleMapJson.toByteArray(Charsets.UTF_8)).take(16) else ""
             val pkgKey = OfflineAudioStorage.buildPackageKey(
                 bookId = task.bookId,
                 rawContentHash = rawHash,
@@ -338,7 +345,7 @@ class OfflineAudioManager(
                 voiceId = voiceId + (if (roleMapJson != null) "|mv" else ""),
                 speechRate = prefs.ttsSpeechRate,
                 speechPitch = prefs.edgeTtsPitchHz,
-                plannerVersion = plannerVer
+                plannerVersion = "$plannerVer|$prosodySig|$mvSig"
             )
             val pkgDir = OfflineAudioStorage.packageDir(context, task.bookId, pkgKey)
             val existingVerification = OfflineAudioStorage.verifyPackage(pkgDir, expectedChunkCount = chunks.size)
@@ -472,6 +479,8 @@ class OfflineAudioManager(
                     voiceId = manifest.voiceId,
                     speechRate = prefs.ttsSpeechRate,
                     speechPitch = prefs.edgeTtsPitchHz,
+                    prosodySignature = prosodySig,
+                    multiVoiceSignature = mvSig,
                     plannerVersion = plannerVer,
                     manifestPath = mFile.absolutePath,
                     directoryPath = pkgDir.absolutePath,
@@ -512,17 +521,22 @@ class OfflineAudioManager(
         rawContent: String,
         spokenContentHash: String,
         prefs: AppPreferences,
-        isMultiVoice: Boolean = false
+        isMultiVoice: Boolean = false,
+        multiVoiceSignature: String = ""
     ): ResolvedOfflineChapter? = withContext(Dispatchers.IO) {
         val rawHash = ChapterContentFingerprint.compute(rawContent).orEmpty()
         val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
         val plannerVer = plannerVersionFor(prefs, bookId)
+        val prosodySig = prosodySignatureFor(prefs)
         val entity = database.offlineAudioDao().findReadyPackage(
             bookId = bookId,
             rawHash = rawHash,
             spokenHash = spokenContentHash,
             engineType = prefs.ttsEngineType.name,
             voiceId = voiceId,
+            speechPitch = prefs.edgeTtsPitchHz,
+            prosodySignature = prosodySig,
+            multiVoiceSignature = if (isMultiVoice) multiVoiceSignature else "",
             plannerVersion = plannerVer
         ) ?: return@withContext null
 

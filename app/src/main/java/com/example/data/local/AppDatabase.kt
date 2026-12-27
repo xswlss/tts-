@@ -38,7 +38,7 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "ai_free_audiobook.db"
-        const val DB_VERSION = 9
+        const val DB_VERSION = 10
         private const val MAX_DB_BACKUPS = 3
 
         @Volatile
@@ -218,6 +218,46 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Rebuild book_voice_roles with composite PRIMARY KEY(bookId, roleId) preserving all existing rows
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS book_voice_roles_v10 (
+                        roleId TEXT NOT NULL,
+                        bookId TEXT NOT NULL,
+                        canonicalName TEXT NOT NULL,
+                        aliasesJson TEXT NOT NULL,
+                        voiceId TEXT NOT NULL,
+                        speechRateDelta INTEGER NOT NULL,
+                        pitchDelta INTEGER NOT NULL,
+                        isNarrator INTEGER NOT NULL,
+                        isUnknownDialogue INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL,
+                        PRIMARY KEY(bookId, roleId)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR REPLACE INTO book_voice_roles_v10 (
+                        roleId, bookId, canonicalName, aliasesJson, voiceId,
+                        speechRateDelta, pitchDelta, isNarrator, isUnknownDialogue, updatedAt
+                    )
+                    SELECT roleId, bookId, canonicalName, aliasesJson, voiceId,
+                           speechRateDelta, pitchDelta, isNarrator, isUnknownDialogue, updatedAt
+                    FROM book_voice_roles
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE book_voice_roles")
+                db.execSQL("ALTER TABLE book_voice_roles_v10 RENAME TO book_voice_roles")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_book_voice_roles_bookId ON book_voice_roles(bookId)")
+
+                addColumnIfMissing(db, "offline_audio_packages", "prosodySignature", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "offline_audio_packages", "multiVoiceSignature", "TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         internal fun backupDatabaseIfUpgradeNeeded(
             dbFile: File,
             backupDir: File,
@@ -307,7 +347,7 @@ abstract class AppDatabase : RoomDatabase() {
                         AppDatabase::class.java,
                         DB_NAME
                     )
-                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+                        .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
                         .build()
                         .also { INSTANCE = it }
                 }

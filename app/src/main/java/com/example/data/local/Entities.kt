@@ -529,6 +529,8 @@ data class OfflineAudioPackageEntity(
     val voiceId: String,
     val speechRate: Float,
     val speechPitch: Int,
+    val prosodySignature: String = "",
+    val multiVoiceSignature: String = "",
     val plannerVersion: String,
     val manifestPath: String,
     val directoryPath: String,
@@ -567,10 +569,11 @@ data class OfflineDownloadTaskEntity(
 
 @Entity(
     tableName = "book_voice_roles",
+    primaryKeys = ["bookId", "roleId"],
     indices = [Index(value = ["bookId"])]
 )
 data class BookVoiceRoleEntity(
-    @PrimaryKey val roleId: String,
+    val roleId: String,
     val bookId: String,
     val canonicalName: String,
     val aliasesJson: String = "[]",

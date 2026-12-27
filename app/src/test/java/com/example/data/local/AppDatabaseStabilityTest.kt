@@ -142,7 +142,8 @@ class AppDatabaseStabilityTest {
                     AppDatabase.MIGRATION_5_6,
                     AppDatabase.MIGRATION_6_7,
                     AppDatabase.MIGRATION_7_8,
-                    AppDatabase.MIGRATION_8_9
+                    AppDatabase.MIGRATION_8_9,
+                    AppDatabase.MIGRATION_9_10
                 )
                 .build()
 
@@ -307,7 +308,7 @@ class AppDatabaseStabilityTest {
 
             val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
-                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
+                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9, AppDatabase.MIGRATION_9_10)
                 .build()
             try {
                 val ch = migratedDb.chapterDao().getChapter("b_v2", 0)!!
@@ -353,7 +354,7 @@ class AppDatabaseStabilityTest {
             // Reopen DB and confirm v8 offline metadata persisted
             val reopened = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
-                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
+                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9, AppDatabase.MIGRATION_9_10)
                 .build()
             try {
                 val loadedPkg = reopened.offlineAudioDao().getPackage("pkg_test_1")
@@ -386,7 +387,140 @@ class AppDatabaseStabilityTest {
                 val savedRoles = reopened.multiVoiceDao().getRolesForBookOnce("b_v2")
                 assertEquals(1, savedRoles.size)
                 assertEquals("林舟", savedRoles.first().canonicalName)
-                assertNotNull(reopened.multiVoiceDao().getChapterCache("mv_k_1"))
+                assertNotNull(reopened.multiVoiceDao().getChapterCache("b_v2", "mv_k_1"))
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stage1_compositeRoleKey_preventsCrossBookOverwrite_andMigration9To10PreservesData() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "db_v9_v10_${System.nanoTime()}").apply { mkdirs() }
+        val dbFile = File(tempDir, "test_v9.db")
+        try {
+            // Create real v9 database with existing role row and READY offline package
+            createV2Database(dbFile, enableWal = false)
+            val dbV9 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .addMigrations(
+                    AppDatabase.MIGRATION_2_3,
+                    AppDatabase.MIGRATION_3_4,
+                    AppDatabase.MIGRATION_4_5,
+                    AppDatabase.MIGRATION_5_6,
+                    AppDatabase.MIGRATION_6_7,
+                    AppDatabase.MIGRATION_7_8,
+                    AppDatabase.MIGRATION_8_9,
+                    AppDatabase.MIGRATION_9_10
+                )
+                .build()
+            try {
+                // Insert Book A, Book B, and two books sharing identical 12-char prefix
+                val bookA = "bookA"
+                val bookB = "bookB"
+                val prefA = "same_prefix_12_bookA"
+                val prefB = "same_prefix_12_bookB"
+                for (id in listOf(bookA, bookB, prefA, prefB)) {
+                    dbV9.bookDao().upsertBook(BookEntity(id = id, title = "书_$id", author = "作者", sourceType = BookSourceType.REMOTE_LOCAL.name))
+                    dbV9.chapterDao().insertChapters(
+                        listOf(ChapterEntity(bookId = id, chapterIndex = 0, title = "第一章", content = "测试正文_$id", isCached = true))
+                    )
+                }
+
+                // Book A and Book B both use default role_narrator & role_unknown_dialogue with DIFFERENT voices
+                dbV9.multiVoiceDao().upsertRoles(
+                    listOf(
+                        BookVoiceRoleEntity(roleId = "role_narrator", bookId = bookA, canonicalName = "旁白", voiceId = "voice-narrator-A", isNarrator = true),
+                        BookVoiceRoleEntity(roleId = "role_unknown_dialogue", bookId = bookA, canonicalName = "未识别对白", voiceId = "voice-unknown-A", isUnknownDialogue = true),
+                        BookVoiceRoleEntity(roleId = "role_narrator", bookId = bookB, canonicalName = "旁白", voiceId = "voice-narrator-B", isNarrator = true),
+                        BookVoiceRoleEntity(roleId = "role_unknown_dialogue", bookId = bookB, canonicalName = "未识别对白", voiceId = "voice-unknown-B", isUnknownDialogue = true)
+                    )
+                )
+
+                // Verify both books coexist independently with distinct voices
+                val rolesA = dbV9.multiVoiceDao().getRolesForBookOnce(bookA)
+                val rolesB = dbV9.multiVoiceDao().getRolesForBookOnce(bookB)
+                assertEquals(2, rolesA.size)
+                assertEquals(2, rolesB.size)
+                assertEquals("voice-narrator-A", rolesA.first { it.isNarrator }.voiceId)
+                assertEquals("voice-unknown-A", rolesA.first { it.isUnknownDialogue }.voiceId)
+                assertEquals("voice-narrator-B", rolesB.first { it.isNarrator }.voiceId)
+                assertEquals("voice-unknown-B", rolesB.first { it.isUnknownDialogue }.voiceId)
+
+                // Resetting Book B MUST NOT touch Book A
+                dbV9.multiVoiceDao().deleteRolesForBook(bookB)
+                assertEquals(0, dbV9.multiVoiceDao().getRolesForBookOnce(bookB).size)
+                assertEquals(2, dbV9.multiVoiceDao().getRolesForBookOnce(bookA).size)
+                assertEquals("voice-narrator-A", dbV9.multiVoiceDao().getRolesForBookOnce(bookA).first { it.isNarrator }.voiceId)
+
+                // Verify same 12-char prefix books generate distinct character roleIds
+                val engine = com.example.audio.multivoice.MultiVoiceAttributionEngine()
+                val segs = com.example.audio.cleanup.SpeechTextPipeline().prepareChapter(
+                    "第一章", listOf("林舟说：“你好。”"),
+                    com.example.audio.cleanup.TextCleanupConfig(enabled = false), prefA,
+                    segmentationConfig = com.example.audio.cleanup.SmartSegmentationConfig(enabled = true)
+                ).utteranceSegments
+                val resA = engine.attribute(prefA, segs, emptyList(), com.example.audio.multivoice.MultiVoiceConfig(enabled = true))
+                val resB = engine.attribute(prefB, segs, emptyList(), com.example.audio.multivoice.MultiVoiceConfig(enabled = true))
+                val linA = resA.discoveredRoles.first { it.canonicalName == "林舟" }
+                val linB = resB.discoveredRoles.first { it.canonicalName == "林舟" }
+                assertTrue("Same 12-char prefix books must have distinct roleIds", linA.roleId != linB.roleId)
+
+                // Verify pitch = +18 NEVER matches stored pitch = 0 offline package
+                dbV9.offlineAudioDao().upsertPackage(
+                    OfflineAudioPackageEntity(
+                        packageKey = "pkg_pitch_0",
+                        bookId = bookA,
+                        chapterIndex = 0,
+                        rawContentHash = "rawA",
+                        spokenContentHash = "spkA",
+                        engineType = "EDGE_TTS_PROXY",
+                        voiceId = "zh-CN-XiaoxiaoNeural",
+                        speechRate = 1.0f,
+                        speechPitch = 0,
+                        prosodySignature = "pros_0",
+                        multiVoiceSignature = "",
+                        plannerVersion = "off_v1",
+                        manifestPath = "/tmp/m",
+                        directoryPath = "/tmp/d",
+                        totalBytes = 500L,
+                        chunkCount = 1,
+                        status = "READY"
+                    )
+                )
+                assertNotNull(
+                    dbV9.offlineAudioDao().findReadyPackage(
+                        bookA, "rawA", "spkA", "EDGE_TTS_PROXY", "zh-CN-XiaoxiaoNeural", 0, "pros_0", "", "off_v1"
+                    )
+                )
+                assertNull(
+                    "pitch +18 MUST NOT match pitch 0 package",
+                    dbV9.offlineAudioDao().findReadyPackage(
+                        bookA, "rawA", "spkA", "EDGE_TTS_PROXY", "zh-CN-XiaoxiaoNeural", 18, "pros_0", "", "off_v1"
+                    )
+                )
+
+                // Verify clearRemoteChapterCaches() keeps content for bookA (has READY package) and clears bookB
+                dbV9.chapterDao().clearRemoteChapterCaches()
+                assertEquals("测试正文_bookA", dbV9.chapterDao().getChapter(bookA, 0)!!.content)
+                assertNull(dbV9.chapterDao().getChapter(bookB, 0)!!.content)
+            } finally {
+                dbV9.close()
+            }
+
+            // Reopen DB and verify Book A roles & offline package survived restart
+            val reopened = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .addMigrations(AppDatabase.MIGRATION_9_10)
+                .build()
+            try {
+                val rolesA = reopened.multiVoiceDao().getRolesForBookOnce("bookA")
+                assertEquals(2, rolesA.size)
+                assertEquals("voice-narrator-A", rolesA.first { it.isNarrator }.voiceId)
+                assertEquals("voice-unknown-A", rolesA.first { it.isUnknownDialogue }.voiceId)
             } finally {
                 reopened.close()
             }

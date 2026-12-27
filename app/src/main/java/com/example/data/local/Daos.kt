@@ -221,7 +221,18 @@ interface ChapterDao {
     @Query("SELECT COUNT(*) FROM chapters WHERE bookId = :bookId AND isCached = 1")
     suspend fun getCachedChapterCount(bookId: String): Int
 
-    @Query("UPDATE chapters SET content = NULL, isCached = 0 WHERE bookId IN (SELECT id FROM books WHERE sourceType IN ('REMOTE_LOCAL', 'AI_URL', 'AI_TEXT'))")
+    @Query(
+        """
+        UPDATE chapters SET content = NULL, isCached = 0
+        WHERE bookId IN (SELECT id FROM books WHERE sourceType IN ('REMOTE_LOCAL', 'AI_URL', 'AI_TEXT'))
+          AND NOT EXISTS (
+              SELECT 1 FROM offline_audio_packages p
+              WHERE p.bookId = chapters.bookId
+                AND p.chapterIndex = chapters.chapterIndex
+                AND p.status = 'READY'
+          )
+        """
+    )
     suspend fun clearRemoteChapterCaches()
 
     @Query("SELECT COALESCE(SUM(LENGTH(content)), 0) FROM chapters WHERE bookId IN (SELECT id FROM books WHERE sourceType IN ('REMOTE_LOCAL', 'AI_URL', 'AI_TEXT')) AND isCached = 1")
@@ -309,6 +320,9 @@ interface OfflineAudioDao {
           AND spokenContentHash = :spokenHash
           AND engineType = :engineType
           AND voiceId = :voiceId
+          AND speechPitch = :speechPitch
+          AND prosodySignature = :prosodySignature
+          AND multiVoiceSignature = :multiVoiceSignature
           AND plannerVersion = :plannerVersion
           AND status = 'READY'
         ORDER BY updatedAt DESC LIMIT 1
@@ -320,6 +334,35 @@ interface OfflineAudioDao {
         spokenHash: String,
         engineType: String,
         voiceId: String,
+        speechPitch: Int,
+        prosodySignature: String,
+        multiVoiceSignature: String,
+        plannerVersion: String
+    ): OfflineAudioPackageEntity?
+
+    @Query(
+        """
+        SELECT * FROM offline_audio_packages
+        WHERE bookId = :bookId
+          AND chapterIndex = :chapterIndex
+          AND engineType = :engineType
+          AND voiceId = :voiceId
+          AND speechPitch = :speechPitch
+          AND prosodySignature = :prosodySignature
+          AND multiVoiceSignature = :multiVoiceSignature
+          AND plannerVersion = :plannerVersion
+          AND status = 'READY'
+        ORDER BY updatedAt DESC LIMIT 1
+        """
+    )
+    suspend fun findReadyPackageByChapter(
+        bookId: String,
+        chapterIndex: Int,
+        engineType: String,
+        voiceId: String,
+        speechPitch: Int,
+        prosodySignature: String,
+        multiVoiceSignature: String,
         plannerVersion: String
     ): OfflineAudioPackageEntity?
 
@@ -384,20 +427,26 @@ interface MultiVoiceDao {
     @Query("SELECT * FROM book_voice_roles WHERE bookId = :bookId ORDER BY isNarrator DESC, isUnknownDialogue DESC, canonicalName ASC")
     suspend fun getRolesForBookOnce(bookId: String): List<BookVoiceRoleEntity>
 
+    @Query("SELECT * FROM book_voice_roles WHERE bookId = :bookId AND roleId = :roleId LIMIT 1")
+    suspend fun getRole(bookId: String, roleId: String): BookVoiceRoleEntity?
+
     @Upsert
     suspend fun upsertRole(role: BookVoiceRoleEntity)
 
     @Upsert
     suspend fun upsertRoles(roles: List<BookVoiceRoleEntity>)
 
-    @Query("DELETE FROM book_voice_roles WHERE roleId = :roleId")
-    suspend fun deleteRole(roleId: String)
+    @Query("DELETE FROM book_voice_roles WHERE bookId = :bookId AND roleId = :roleId")
+    suspend fun deleteRole(bookId: String, roleId: String)
 
     @Query("DELETE FROM book_voice_roles WHERE bookId = :bookId")
     suspend fun deleteRolesForBook(bookId: String)
 
-    @Query("SELECT * FROM chapter_multi_voice_cache WHERE cacheKey = :cacheKey LIMIT 1")
-    suspend fun getChapterCache(cacheKey: String): ChapterMultiVoiceCacheEntity?
+    @Query("SELECT * FROM chapter_multi_voice_cache WHERE bookId = :bookId AND cacheKey = :cacheKey LIMIT 1")
+    suspend fun getChapterCache(bookId: String, cacheKey: String): ChapterMultiVoiceCacheEntity?
+
+    @Query("SELECT * FROM chapter_multi_voice_cache WHERE bookId = :bookId AND chapterHash = :chapterHash ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun getLatestChapterCacheByHash(bookId: String, chapterHash: String): ChapterMultiVoiceCacheEntity?
 
     @Upsert
     suspend fun upsertChapterCache(cache: ChapterMultiVoiceCacheEntity)

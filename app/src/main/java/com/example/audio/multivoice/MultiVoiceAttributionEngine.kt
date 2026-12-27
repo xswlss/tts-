@@ -79,7 +79,7 @@ class MultiVoiceAttributionEngine {
             val clean = candidateName.trim()
             val matched = roleMap.values.firstOrNull { it.matchesName(clean) }
             if (matched != null) return matched
-            val roleId = "role_${bookId.take(12)}_${sha256(clean).take(8)}"
+            val roleId = "role_${sha256("$bookId|$clean").take(16)}"
             val voice = defaultVoicePool[voicePoolCursor % defaultVoicePool.size]
             voicePoolCursor++
             val created = VoiceRoleProfile(

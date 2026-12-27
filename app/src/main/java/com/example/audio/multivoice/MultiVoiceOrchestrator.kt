@@ -80,7 +80,7 @@ class MultiVoiceOrchestrator(
         val existingRoles = getRolesForBook(bookId, mvConfig)
 
         val cacheKey = sha256("mv_cache|$bookId|$chapterHash|${mvConfig.configSignature(bookId)}").take(24)
-        val cachedEntry = multiVoiceDao.getChapterCache(cacheKey)
+        val cachedEntry = multiVoiceDao.getChapterCache(bookId, cacheKey)
         val manualOverrides = parseOverrides(cachedEntry?.manualOverridesJson)
 
         var aiAssignments: Map<Int, Pair<String, Float>>? = parseAiAssignments(cachedEntry?.assignmentsJson)
@@ -167,7 +167,7 @@ class MultiVoiceOrchestrator(
         // Remove duplicate separate role if alias had been auto-created under that name
         val dup = roles.firstOrNull { !it.isNarrator && !it.isUnknownDialogue && it.roleId != targetRoleId && it.canonicalName == clean }
         if (dup != null) {
-            multiVoiceDao.deleteRole(dup.roleId)
+            multiVoiceDao.deleteRole(bookId, dup.roleId)
         }
     }
 
@@ -179,7 +179,7 @@ class MultiVoiceOrchestrator(
         roleId: String
     ) = withContext(Dispatchers.IO) {
         val cacheKey = sha256("mv_cache|$bookId|$chapterHash|${config.configSignature(bookId)}").take(24)
-        val existing = multiVoiceDao.getChapterCache(cacheKey)
+        val existing = multiVoiceDao.getChapterCache(bookId, cacheKey)
         val overrides = parseOverrides(existing?.manualOverridesJson).toMutableMap()
         overrides[segmentId] = roleId
         multiVoiceDao.upsertChapterCache(
