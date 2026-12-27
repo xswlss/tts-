@@ -101,7 +101,14 @@ class LocalNeuralTtsUnitTest {
         assertEquals(LocalNeuralModelCatalog.VITS_AISHELL3_ID, capturedModel)
         assertEquals(LocalNeuralModelCatalog.VITS_AISHELL3_ID, res.effectiveModelId)
         assertEquals(2.5f, capturedSpeed, 0.001f)
+        // The male protagonist preset uses the auditioned AISHELL-3 speaker 40.
+        // An explicit numeric choice must not be remapped by the role preset.
+        assertEquals(40, capturedSid)
+        assertEquals(40, res.speakerId)
+        val explicit = engine.synthesizeToWav("夜风拂过青石板路。", "local_sid_22", 1f,
+            LocalNeuralModelCatalog.VITS_AISHELL3_ID)
         assertEquals(22, capturedSid)
+        assertEquals(22, explicit.speakerId)
         assertTrue(res.wavBytes.size > 44)
         assertEquals(100L, res.durationMs)
     }

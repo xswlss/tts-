@@ -64,6 +64,12 @@ class AiAudioBookApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // The speech service must not start another Room, DataStore, player or download queue.
+        val process = if (android.os.Build.VERSION.SDK_INT >= 28) Application.getProcessName()
+        else runCatching {
+            java.io.File("/proc/self/cmdline").readText().substringBefore(0.toChar())
+        }.getOrNull()
+        if (process == "$packageName:neural") return
         database = AppDatabase.getInstance(this)
         preferences = UserPreferencesRepository(this)
         mcpApiClient = McpApiClient()

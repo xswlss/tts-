@@ -38,6 +38,7 @@ data class AudioPlaybackState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val engineType: TtsEngineType = TtsEngineType.LOCAL_NEURAL_TTS,
+    val localNeuralModelId: String = "vits-icefall-zh-aishell3",
     val voiceId: String = "local_sid_10",
     val voiceDisplayName: String = "内置神经语音 · 旁白男声",
     val speechRate: Float = 1.0f,

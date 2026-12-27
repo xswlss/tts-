@@ -56,7 +56,7 @@ enum class ReaderBackgroundTexture(val label: String) {
 }
 
 enum class TtsEngineType(val displayName: String, val subtitle: String) {
-    LOCAL_NEURAL_TTS("内置神经语音（极速离线·多角色）", "内置 174 音色中文模型零延迟离线朗读，支持一键升级 Kokoro 高清音色"),
+    LOCAL_NEURAL_TTS("内置神经语音（离线）", "174 个中文音色，可选下载 Kokoro 高清模型"),
     EDGE_TTS_PROXY("微软 Edge 语音（内置直连）", "免配置直连微软官方神经音色 · 晓晓/云希等开箱即用"),
     SYSTEM_TTS("Android 系统语音", "离线兜底 · 兼容系统与本机第三方语音插件"),
     AZURE_SPEECH("微软 Azure Speech API", "官方高拟真 Neural 语音合成（需密钥）"),

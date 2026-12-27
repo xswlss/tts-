@@ -1616,6 +1616,32 @@ private fun VoiceAndEnginePickerSheet(
                 onOpenCraftSynth = onOpenCraftSynth
             )
             Spacer(Modifier.height(14.dp))
+        } else if (displayedEngine == TtsEngineType.LOCAL_NEURAL_TTS) {
+            val catalog = com.example.audio.localneural.LocalNeuralModelCatalog
+            val model = catalog.modelById(state.localNeuralModelId)
+            val selected = catalog.resolveSpeakerId(state.voiceId, model.id)
+            Text("${model.displayName} · ${model.numSpeakers} 个音色",
+                style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(if (state.multiVoiceActive) "多角色朗读使用书内角色表。切回单音色后使用下方选择。"
+                else "选择后从当前段落朗读。可在听书设置中试听或切换模型。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val names = remember(model.id) {
+                catalog.PRESETS.associate { catalog.resolveSpeakerId(it.id, model.id) to it.label.substringBefore(" ·") }
+            }
+            val listState = androidx.compose.foundation.lazy.rememberLazyListState(
+                initialFirstVisibleItemIndex = selected.coerceAtLeast(0))
+            LazyColumn(modifier = Modifier.height(260.dp), state = listState) {
+                items(model.numSpeakers) { sid ->
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectNeuralVoice("local_sid_$sid") }
+                        .padding(horizontal = 12.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("${names[sid] ?: "音色"}  #$sid", modifier = Modifier.weight(1f),
+                            color = if (sid == selected) TomatoRed else MaterialTheme.colorScheme.onSurface)
+                        if (sid == selected) Icon(Icons.Filled.Check, "当前音色", tint = TomatoRed)
+                    }
+                }
+            }
         } else if (displayedEngine == TtsEngineType.SYSTEM_TTS) {
             Text(
                 text = "已检测本机系统中文语音（若安装了第三方离线语音插件也会自动显示）：",

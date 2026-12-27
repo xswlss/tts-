@@ -23,6 +23,9 @@ import com.example.data.local.TtsEngineType
 import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
+import com.example.audio.localneural.LocalSpeechText
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -100,6 +103,8 @@ class TtsEngineManager(private val context: Context) {
     @Volatile
     private var isAuditionActive = false
     private var activeAuditionJob: Job? = null
+    private var previewCompletion: CompletableDeferred<Unit>? = null
+    private var segmentPreviewJob: Job? = null
 
     private data class EdgeChunkMetaJson(
         val durationMs: Long = 0L,
@@ -188,7 +193,10 @@ class TtsEngineManager(private val context: Context) {
                     .build().apply {
                         addListener(object : Player.Listener {
                             override fun onPlaybackStateChanged(playbackState: Int) {
-                                if (isAuditionActive) return
+                                if (isAuditionActive) {
+                                    if (playbackState == Player.STATE_ENDED) previewCompletion?.complete(Unit)
+                                    return
+                                }
                                 val edgeSession = activeEdgeSession
                                 if (edgeSession != null) {
                                     if (playbackState == Player.STATE_READY) {
@@ -211,7 +219,11 @@ class TtsEngineManager(private val context: Context) {
                             }
 
                             override fun onPlayerError(error: PlaybackException) {
-                                if (isAuditionActive) return
+                                if (isAuditionActive) {
+                                    previewCompletion?.completeExceptionally(IllegalStateException(
+                                        "试听解码失败 (${error.errorCodeName})，请重试"))
+                                    return
+                                }
                                 stopPositionTicker()
                                 val edgeSession = activeEdgeSession
                                 if (edgeSession != null) {
@@ -330,7 +342,9 @@ class TtsEngineManager(private val context: Context) {
             return
         }
 
+        val token = playbackToken.get()
         mainHandler.post {
+            if (token != playbackToken.get() || !isChapterAudioActive) return@post
             val player = exoPlayer
             if (player == null) {
                 isChapterAudioActive = false
@@ -373,7 +387,9 @@ class TtsEngineManager(private val context: Context) {
 
     fun pauseChapterAudio() {
         stopPositionTicker()
+        val token = playbackToken.get()
         mainHandler.post {
+            if (token != playbackToken.get() || !isChapterAudioActive) return@post
             runCatching { exoPlayer?.pause() }
         }
     }
@@ -770,7 +786,8 @@ class TtsEngineManager(private val context: Context) {
         positionTickerJob = mainScope.launch {
             while (isActive && isChapterAudioActive) {
                 val player = exoPlayer
-                if (player != null) {
+                // An unprepared player reports zero. Do not overwrite the last confirmed offset.
+                if (player != null && player.currentMediaItem != null && player.playbackState != Player.STATE_IDLE) {
                     val edgeSession = activeEdgeSession
                     if (edgeSession != null) {
                         if (!edgeSession.awaitingNextChunk && edgeSession.queuedEndChunkIdx >= edgeSession.queuedStartChunkIdx) {
@@ -816,6 +833,7 @@ class TtsEngineManager(private val context: Context) {
         onDone: () -> Unit,
         onError: (String) -> Unit
     ) {
+        stopAudition()
         stopCurrent()
         isChapterAudioActive = false
         onParagraphDoneCallback = onDone
@@ -830,7 +848,7 @@ class TtsEngineManager(private val context: Context) {
         val effectiveEngine = forceEngineOverride ?: prefs.ttsEngineType
         val effectivePrefs = prefs.copy(
             ttsEngineType = effectiveEngine,
-            neuralVoiceId = if (!voiceIdOverride.isNullOrBlank()) voiceIdOverride else prefs.neuralVoiceId
+            neuralVoiceId = voiceIdOverride?.takeIf { it.isNotBlank() } ?: prefs.speechVoiceId
         )
 
         val driver = paragraphSpeechDriverForTest
@@ -843,7 +861,8 @@ class TtsEngineManager(private val context: Context) {
                 onBufferingChanged(false)
                 speakWithSystemTts(cleanText, effectivePrefs)
             }
-            TtsEngineType.LOCAL_NEURAL_TTS,
+            TtsEngineType.LOCAL_NEURAL_TTS -> speakLocal(
+                cleanText, effectivePrefs, onBufferingChanged, onDone, onError)
             TtsEngineType.AZURE_SPEECH, TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.CUSTOM_HTTP -> {
                 speakWithOnlineTts(cleanText, lookaheadParagraphs, effectivePrefs, onBufferingChanged, onError)
             }
@@ -872,11 +891,85 @@ class TtsEngineManager(private val context: Context) {
                 }
             }
         }
+        val token = playbackToken.get()
         mainHandler.post {
+            if (token != playbackToken.get()) return@post
             if (systemTtsReady) {
                 execute()
             } else {
                 pendingSystemSpeech = execute
+                mainHandler.postDelayed({
+                    if (token == playbackToken.get() && pendingSystemSpeech === execute) {
+                        pendingSystemSpeech = null
+                        onPlaybackErrorCallback?.invoke("系统语音未就绪，请检查中文语音包或更换引擎")
+                    }
+                }, 8000L)
+            }
+        }
+    }
+
+    // Keep only the current and next small piece in flight. A cancelled paragraph owns neither
+    // the player nor its callbacks. Play at the selected rate only once, in Media3.
+    private fun speakLocal(
+        text: String, prefs: AppPreferences, buffering: (Boolean) -> Unit,
+        done: () -> Unit, failed: (String) -> Unit
+    ) {
+        val token = playbackToken.get()
+        currentPlaybackJob = mainScope.launch {
+            var playedPieces = 0
+            try {
+                val pieces = withContext(Dispatchers.Default) { LocalSpeechText.split(text) }
+                if (pieces.isEmpty()) {
+                    if (token == playbackToken.get()) done()
+                    return@launch
+                }
+                fun prepare(index: Int) = async(Dispatchers.IO) {
+                    runCatching { fetchOrGetCachedAudioFile(pieces[index], prefs) }
+                }
+                var next = prepare(0)
+                for (i in pieces.indices) {
+                    if (!next.isCompleted) buffering(true)
+                    val file = next.await().getOrThrow()
+                    if (!isActive || token != playbackToken.get()) return@launch
+                    val player = checkNotNull(exoPlayer) { "音频播放器未就绪，请重试" }
+                    val end = CompletableDeferred<Unit>()
+                    onParagraphDoneCallback = { end.complete(Unit) }
+                    onPlaybackErrorCallback = { end.completeExceptionally(IllegalStateException(it)) }
+                    player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+                    player.playbackParameters = PlaybackParameters(prefs.ttsSpeechRate.coerceIn(0.5f, 3f))
+                    player.prepare()
+                    player.play()
+                    buffering(false)
+                    if (i < pieces.lastIndex) next = prepare(i + 1)
+                    try {
+                        // A missing decode callback must not leave the player permanently stuck.
+                        val maxWait = 15000L + file.length() / 8L
+                        check(withTimeoutOrNull(maxWait) { end.await() } != null) { "本地音频播放超时" }
+                        playedPieces++
+                    } catch (err: Throwable) {
+                        if (err !is CancellationException) {
+                            withContext(Dispatchers.IO) { file.delete() }
+                        }
+                        throw err
+                    }
+                }
+                if (isActive && token == playbackToken.get()) done()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                if (token == playbackToken.get()) {
+                    buffering(false)
+                    exoPlayer?.stop()
+                    if (playedPieces == 0 && prefs.autoFallbackToSystemTts && systemTtsReady) {
+                        onParagraphDoneCallback = done
+                        onPlaybackErrorCallback = failed
+                        android.widget.Toast.makeText(context, "本地语音不可用，改用系统语音朗读本段",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                        speakWithSystemTts(text, prefs)
+                    } else {
+                        failed(err.message ?: "本地语音播放失败，请尝试系统语音")
+                    }
+                }
             }
         }
     }
@@ -965,6 +1058,10 @@ class TtsEngineManager(private val context: Context) {
         }
 
     fun stopAudition() {
+        segmentPreviewJob?.cancel()
+        segmentPreviewJob = null
+        previewCompletion?.cancel()
+        previewCompletion = null
         auditionVersion.incrementAndGet()
         activeAuditionJob?.cancel()
         activeAuditionJob = null
@@ -986,11 +1083,6 @@ class TtsEngineManager(private val context: Context) {
     }
 
     /**
-     * Auditions a short sample sentence completely isolated from main book playback callbacks.
-     * Rapid clicks cancel previous requests; late responses never override newer state;
-     * engine failure returns Result.failure without triggering main-book fallback or chapter skip.
-     */
-    /**
      * Auditions a sequence of segmented utterances with real inter-segment pause scheduling
      * for non-Edge engines, isolated from main book playback.
      */
@@ -1002,22 +1094,20 @@ class TtsEngineManager(private val context: Context) {
         if (speakable.isEmpty()) {
             return Result.failure(IllegalArgumentException("没有可试听的分段文本"))
         }
-        val myAudVer = auditionVersion.incrementAndGet()
-        activeAuditionJob?.cancel()
-        activeAuditionJob = null
+        stopAudition()
         val job = scope.launch {
-            for (idx in speakable.indices) {
-                if (myAudVer != auditionVersion.get() || !isActive) break
-                val seg = speakable[idx]
-                auditionText(seg.text, prefs, seg.pauseAfterMs)
+            for ((idx, seg) in speakable.withIndex()) {
+                if (!isActive) break
+                val result = withContext(Dispatchers.Main) { auditionText(seg.text, prefs, seg.pauseAfterMs) }
+                if (result.isFailure) break
                 if (idx < speakable.lastIndex) {
-                    val estMs = EdgeChapterPlanner.estimateDurationMs(seg.text, prefs.edgeTtsRatePercent)
-                    val waitPause = seg.pauseAfterMs.coerceIn(0, 1200).toLong()
-                    delay(estMs.coerceAtMost(4500L) + waitPause)
+                    val estimate = if (prefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS) 0L
+                        else EdgeChapterPlanner.estimateDurationMs(seg.text, prefs.edgeTtsRatePercent).coerceAtMost(4500L)
+                    delay(estimate + seg.pauseAfterMs.coerceIn(0, 1200))
                 }
             }
         }
-        activeAuditionJob = job
+        segmentPreviewJob = job
         return Result.success("已开始分段试听（${speakable.size} 段）")
     }
 
@@ -1031,11 +1121,8 @@ class TtsEngineManager(private val context: Context) {
         if (sample.isEmpty()) {
             return Result.failure(IllegalArgumentException("试听文本为空"))
         }
-        val effectivePrefs = if (!voiceIdOverride.isNullOrBlank()) {
-            prefs.copy(neuralVoiceId = voiceIdOverride)
-        } else {
-            prefs
-        }
+        val effectivePrefs = prefs.copy(
+            neuralVoiceId = voiceIdOverride?.takeIf { it.isNotBlank() } ?: prefs.speechVoiceId)
         val myAudVer = auditionVersion.incrementAndGet()
         activeAuditionJob?.cancel()
         activeAuditionJob = null
@@ -1074,6 +1161,9 @@ class TtsEngineManager(private val context: Context) {
             }
             TtsEngineType.LOCAL_NEURAL_TTS,
             TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.CUSTOM_HTTP, TtsEngineType.AZURE_SPEECH -> {
+                val local = effectivePrefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS
+                val finished = if (local) CompletableDeferred<Unit>() else null
+                previewCompletion = finished
                 val deferred = scope.async(Dispatchers.IO) {
                     val started = System.currentTimeMillis()
                     val (label, bytes, previewName) = when (effectivePrefs.ttsEngineType) {
@@ -1081,9 +1171,10 @@ class TtsEngineManager(private val context: Context) {
                             val res = localNeuralEngine.synthesizeToWav(
                                 text = sample,
                                 voiceId = effectivePrefs.neuralVoiceId,
-                                speed = effectivePrefs.ttsSpeechRate,
+                                speed = 1.0f,
                                 preferredModelId = effectivePrefs.localNeuralModelId,
-                                defaultSpeakerId = effectivePrefs.localNeuralSpeakerId
+                                defaultSpeakerId = effectivePrefs.localNeuralSpeakerId,
+                                allowModelFallback = false
                             )
                             Triple("内置神经语音试听", res.wavBytes, "local_neural_preview.wav")
                         }
@@ -1105,25 +1196,32 @@ class TtsEngineManager(private val context: Context) {
                     }
                     require(bytes.size > 128) { "$label 返回音频数据为空" }
                     val latency = System.currentTimeMillis() - started
-                    val previewFile = File(audioCacheDir, previewName)
-                    previewFile.writeBytes(bytes)
-                    withContext(Dispatchers.Main) {
-                        if (myAudVer != auditionVersion.get() || myToken != playbackToken.get()) {
-                            throw CancellationException("试听已被取消")
-                        }
-                        val player = exoPlayer
-                            ?: run {
-                                isAuditionActive = false
-                                error("音频播放器未就绪")
+                    val previewFile = File(audioCacheDir, if (local) "sample-$myAudVer.wav" else previewName)
+                    try {
+                        previewFile.writeBytes(bytes)
+                        withContext(Dispatchers.Main) {
+                            if (myAudVer != auditionVersion.get() || myToken != playbackToken.get()) {
+                                throw CancellationException("试听已被取消")
                             }
-                        player.stop()
-                        player.clearMediaItems()
-                        player.setMediaItem(MediaItem.fromUri(Uri.fromFile(previewFile)))
-                        player.playbackParameters = PlaybackParameters(effectivePrefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
-                        player.prepare()
-                        player.play()
+                            val player = exoPlayer
+                                ?: run {
+                                    isAuditionActive = false
+                                    error("音频播放器未就绪")
+                                }
+                            player.stop()
+                            player.clearMediaItems()
+                            player.setMediaItem(MediaItem.fromUri(Uri.fromFile(previewFile)))
+                            player.playbackParameters = PlaybackParameters(effectivePrefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+                            player.prepare()
+                            player.play()
+                        }
+                        if (finished != null) {
+                            check(withTimeoutOrNull(90_000L) { finished.await() } != null) { "试听超时，请更换音色后再试" }
+                        }
+                        "$label（${latency}ms）"
+                    } finally {
+                        if (local) previewFile.delete()
                     }
-                    "$label（${latency}ms）"
                 }
                 activeAuditionJob = deferred
                 try {
@@ -1136,6 +1234,13 @@ class TtsEngineManager(private val context: Context) {
                     }
                     Result.failure(t)
                 } finally {
+                    if (finished != null && myAudVer == auditionVersion.get() && myToken == playbackToken.get()) {
+                        isAuditionActive = false
+                        previewCompletion = null
+                        if (!finished.isCompleted) mainHandler.post {
+                            if (myToken == playbackToken.get()) exoPlayer?.stop()
+                        }
+                    }
                     if (activeAuditionJob === deferred) {
                         activeAuditionJob = null
                     }
@@ -1212,9 +1317,10 @@ class TtsEngineManager(private val context: Context) {
             TtsEngineType.LOCAL_NEURAL_TTS -> localNeuralEngine.synthesizeToWav(
                 text = text,
                 voiceId = prefs.neuralVoiceId,
-                speed = prefs.ttsSpeechRate,
+                speed = 1.0f,
                 preferredModelId = prefs.localNeuralModelId,
-                defaultSpeakerId = prefs.localNeuralSpeakerId
+                defaultSpeakerId = prefs.localNeuralSpeakerId,
+                allowModelFallback = false
             ).wavBytes
             TtsEngineType.AZURE_SPEECH -> requestAzureSpeech(text, prefs)
             TtsEngineType.EDGE_TTS_PROXY -> requestEdgeTtsProxy(text, prefs)
@@ -1223,11 +1329,11 @@ class TtsEngineManager(private val context: Context) {
         }
 
         require(audioBytes.size > 128) { "TTS 服务返回的音频数据为空" }
-        val tmpFile = File(audioCacheDir, "$key.tmp")
-        tmpFile.writeBytes(audioBytes)
-        if (outFile.exists()) outFile.delete()
-        if (!tmpFile.renameTo(outFile)) {
-            tmpFile.copyTo(outFile, overwrite = true)
+        val tmpFile = File.createTempFile(key, ".tmp", audioCacheDir)
+        try {
+            tmpFile.writeBytes(audioBytes)
+            check(tmpFile.renameTo(outFile)) { "写入语音缓存失败，请检查可用空间" }
+        } finally {
             tmpFile.delete()
         }
         trimCacheIfNeeded()
@@ -1610,6 +1716,7 @@ class TtsEngineManager(private val context: Context) {
         activeAuditionJob?.cancel()
         activeAuditionJob = null
         activeUtteranceId = null
+        pendingSystemSpeech = null
         onParagraphDoneCallback = null
         onPlaybackErrorCallback = null
         onChapterDurationReadyCallback = null
@@ -1634,6 +1741,7 @@ class TtsEngineManager(private val context: Context) {
     }
 
     fun release() {
+        stopAudition()
         stopCurrent()
         prefetchJobs.values.forEach { it.cancel() }
         prefetchJobs.clear()
@@ -1685,7 +1793,7 @@ class TtsEngineManager(private val context: Context) {
     }
 
     private fun trimCacheIfNeeded() {
-        val files = audioCacheDir.listFiles()?.filter { it.isFile } ?: return
+        val files = audioCacheDir.listFiles()?.filter { it.isFile && it.extension != "tmp" && !it.name.startsWith("sample-") } ?: return
         val total = files.sumOf { it.length() }
         val maxBytes = 60L * 1024L * 1024L
         if (total > maxBytes) {
@@ -1706,7 +1814,7 @@ class TtsEngineManager(private val context: Context) {
                     modelId = prefs.localNeuralModelId,
                     defaultSid = prefs.localNeuralSpeakerId
                 )
-                "${prefs.localNeuralModelId}|sid=$sid|spd=${"%.2f".format(prefs.ttsSpeechRate)}"
+                "pcm1|${prefs.localNeuralModelId}|sid=$sid"
             }
             TtsEngineType.CUSTOM_HTTP -> "${prefs.customTtsUrl}|${prefs.customTtsVoice}|${prefs.customTtsBodyTemplate}"
             TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.AZURE_SPEECH -> {
@@ -1729,16 +1837,17 @@ class TtsEngineManager(private val context: Context) {
         voiceId: String,
         prefs: AppPreferences
     ): com.example.audio.offline.SynthesizedChunkResult = withContext(Dispatchers.IO) {
-        val effectivePrefs = prefs.copy(neuralVoiceId = voiceId.ifBlank { prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } })
+        val effectivePrefs = prefs.copy(neuralVoiceId = voiceId.ifBlank { prefs.speechVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } })
         val pauseMs = chunk.segments.lastOrNull()?.pauseAfterMs ?: 0
         when (effectivePrefs.ttsEngineType) {
             TtsEngineType.LOCAL_NEURAL_TTS -> {
                 val res = localNeuralEngine.synthesizeToWav(
                     text = chunk.text,
                     voiceId = effectivePrefs.neuralVoiceId,
-                    speed = effectivePrefs.ttsSpeechRate,
+                    speed = 1.0f,
                     preferredModelId = effectivePrefs.localNeuralModelId,
-                    defaultSpeakerId = effectivePrefs.localNeuralSpeakerId
+                    defaultSpeakerId = effectivePrefs.localNeuralSpeakerId,
+                    allowModelFallback = false
                 )
                 com.example.audio.offline.SynthesizedChunkResult(
                     audioBytes = res.wavBytes,

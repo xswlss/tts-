@@ -14,6 +14,7 @@ android {
 
   defaultConfig {
     applicationId = "com.aistudio.aifreeaudio.kqmrtx"
+    manifestPlaceholders["appLabel"] = "@string/app_name"
     minSdk = 24
     targetSdk = 36
     versionCode = 20124
@@ -54,6 +55,11 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      if (providers.gradleProperty("neuralPreview").orNull == "true") {
+        applicationIdSuffix = ".neuraltest"
+        versionNameSuffix = "-neural-preview"
+        manifestPlaceholders["appLabel"] = "听书 · 语音测试"
+      }
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
@@ -63,6 +69,8 @@ android {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
   }
+  // The bundled mobile normalizers replace the 181 MB full rule archive.
+  androidResources { ignoreAssetsPatterns.add("rule.far") }
   buildFeatures {
     compose = true
     buildConfig = true

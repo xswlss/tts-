@@ -260,12 +260,10 @@ class OfflineAudioManager(
     }
 
     fun prosodySignatureFor(prefs: AppPreferences): String {
-        val localExtra = if (prefs.ttsEngineType == com.example.data.local.TtsEngineType.LOCAL_NEURAL_TTS) {
-            "|${prefs.localNeuralModelId}|${prefs.localNeuralSpeakerId}"
-        } else {
-            ""
+        if (prefs.ttsEngineType == com.example.data.local.TtsEngineType.LOCAL_NEURAL_TTS) {
+            return OfflineAudioStorage.sha256Hex("pcm1|${prefs.localNeuralModelId}|${prefs.speechVoiceId}".toByteArray()).take(16)
         }
-        val raw = "${prefs.edgeTtsStyle}|${"%.2f".format(prefs.edgeTtsStyleIntensity)}|${prefs.edgeTtsRatePercent}|${prefs.edgeTtsPitchHz}|${prefs.edgeTtsVolumePercent}|${"%.2f".format(prefs.ttsSpeechRate)}$localExtra"
+        val raw = "${prefs.edgeTtsStyle}|${"%.2f".format(prefs.edgeTtsStyleIntensity)}|${prefs.edgeTtsRatePercent}|${prefs.edgeTtsPitchHz}|${prefs.edgeTtsVolumePercent}|${"%.2f".format(prefs.ttsSpeechRate)}"
         return OfflineAudioStorage.sha256Hex(raw.toByteArray(Charsets.UTF_8)).take(16)
     }
 
@@ -274,7 +272,7 @@ class OfflineAudioManager(
         val cleanSig = if (prefs.textCleanupConfig.enabled) prefs.textCleanupConfig.configSignature(bookId) else ""
         val pronSig = if (prefs.pronunciationConfig.enabled) prefs.pronunciationConfig.configSignature(bookId) else ""
         val localTag = if (prefs.ttsEngineType == com.example.data.local.TtsEngineType.LOCAL_NEURAL_TTS) {
-            "|ln:${prefs.localNeuralModelId}"
+            "|ln:${prefs.localNeuralModelId}|pcm1"
         } else {
             ""
         }
@@ -289,7 +287,7 @@ class OfflineAudioManager(
         autoStart: Boolean = true
     ): List<OfflineDownloadTaskEntity> = withContext(Dispatchers.IO) {
         val prefs = preferences.preferencesFlow.first()
-        val configSig = "${prefs.ttsEngineType.name}|${prefs.neuralVoiceId}|${"%.2f".format(prefs.ttsSpeechRate)}|${prefs.edgeTtsPitchHz}|${plannerVersionFor(prefs, bookId)}"
+        val configSig = "${prefs.ttsEngineType.name}|${prefs.speechVoiceId}|${prosodySignatureFor(prefs)}|${plannerVersionFor(prefs, bookId)}"
         val created = ArrayList<OfflineDownloadTaskEntity>()
         queueMutex.withLock {
             for (chIdx in chapterIndices.distinct().sorted()) {
@@ -461,7 +459,7 @@ class OfflineAudioManager(
             )
             val rawHash = ChapterContentFingerprint.compute(body).orEmpty()
             val spokenHash = prepared.spokenContentFingerprint.orEmpty()
-            val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
+            val voiceId = prefs.speechVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" }
             val plannerVer = plannerVersionFor(prefs, task.bookId)
             val prosodySig = prosodySignatureFor(prefs)
 
@@ -560,7 +558,8 @@ class OfflineAudioManager(
                     }
                     existingEntry.copy(cues = shiftedCues)
                 } else {
-                    val fileName = "chunk_${chunk.chunkIndex}.mp3"
+                    val ext = if (prefs.ttsEngineType == com.example.data.local.TtsEngineType.LOCAL_NEURAL_TTS) "wav" else "mp3"
+                    val fileName = "chunk_${chunk.chunkIndex}.$ext"
                     val isCorruptRepair = existingEntry != null && chunk.chunkIndex !in validIndices
                     val poolKey = chunkPoolKey(chunkVoice, prefs.ttsEngineType.name, prefs.edgeTtsPitchHz, prosodySig, chunk.text)
                     val pooled = if (isCorruptRepair) null else tryReuseFromPool(
@@ -680,7 +679,8 @@ class OfflineAudioManager(
 
             // Mark older packages for the same chapter as STALE (never delete silently)
             val oldPkgs = database.offlineAudioDao().getPackagesForBook(task.bookId)
-                .filter { it.chapterIndex == task.chapterIndex && it.packageKey != pkgKey && it.status == OfflinePackageStatus.READY.name }
+                .filter { it.chapterIndex == task.chapterIndex && it.packageKey != pkgKey &&
+                    it.engineType != "CRAFT_AUDIO" && it.status == OfflinePackageStatus.READY.name }
             for (old in oldPkgs) {
                 database.offlineAudioDao().updatePackageStatus(old.packageKey, OfflinePackageStatus.STALE.name)
             }
@@ -738,6 +738,35 @@ class OfflineAudioManager(
      * Resolves a verified READY offline package matching exact raw + spoken fingerprints,
      * engine, voice, prosody, multi-voice signature, and planner version (never chapter index alone).
      */
+    private fun matches(entity: OfflineAudioPackageEntity, manifest: OfflineAudioManifest): Boolean =
+        manifest.bookId == entity.bookId && manifest.packageKey == entity.packageKey &&
+            manifest.rawContentHash == entity.rawContentHash &&
+            manifest.spokenContentHash == entity.spokenContentHash &&
+            manifest.engineType == entity.engineType && manifest.voiceId == entity.voiceId &&
+            manifest.plannerVersion == entity.plannerVersion &&
+            manifest.speechPitch == entity.speechPitch &&
+            manifest.rawParagraphs.isNotEmpty() &&
+            ChapterContentFingerprint.computeFromParagraphs(manifest.rawParagraphs) == entity.rawContentHash
+
+    private suspend fun savedCraft(bookId: String, chapterIndex: Int, chapterId: Long,
+                                   liveHash: String?): ResolvedOfflineChapter? {
+        val candidates = database.offlineAudioDao().getPackagesForBook(bookId)
+            .filter { it.engineType == "CRAFT_AUDIO" && it.chapterIndex == chapterIndex &&
+                it.status == OfflinePackageStatus.READY.name }
+            .sortedByDescending { it.updatedAt }
+        for (entry in candidates) {
+            if (liveHash != null && liveHash != entry.rawContentHash) continue
+            if (liveHash == null && (entry.chapterId <= 0 || entry.chapterId != chapterId)) continue
+            val dir = File(entry.directoryPath)
+            val verification = OfflineAudioStorage.verifyPackage(dir, entry.chunkCount)
+            val manifest = verification.manifest
+            if (verification.isComplete && manifest != null && matches(entry, manifest)) {
+                return ResolvedOfflineChapter(entry, manifest, dir)
+            }
+        }
+        return null
+    }
+
     suspend fun resolveReadyPackage(
         bookId: String,
         rawContent: String,
@@ -749,7 +778,7 @@ class OfflineAudioManager(
         chapterIndex: Int = -1
     ): ResolvedOfflineChapter? = withContext(Dispatchers.IO) {
         val rawHash = ChapterContentFingerprint.compute(rawContent).orEmpty()
-        val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
+        val voiceId = prefs.speechVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
         val plannerVer = plannerVersionFor(prefs, bookId)
         val prosodySig = prosodySignatureFor(prefs)
         val effectiveMvSig = if (!isMultiVoice) {
@@ -775,7 +804,7 @@ class OfflineAudioManager(
         val dir = File(entity.directoryPath)
         val verification = OfflineAudioStorage.verifyPackage(dir, entity.chunkCount)
         val manifest = verification.manifest
-        if (!verification.isComplete || manifest == null || manifest.bookId != bookId || manifest.rawContentHash != rawHash) {
+        if (!verification.isComplete || manifest == null || !matches(entity, manifest) || entity.rawContentHash != rawHash) {
             database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.PARTIAL.name)
             return@withContext null
         }
@@ -796,9 +825,12 @@ class OfflineAudioManager(
     ): ResolvedOfflineChapter? = withContext(Dispatchers.IO) {
         val liveChapter = database.chapterDao().getChapter(bookId, chapterIndex) ?: return@withContext null
         val liveBody = liveChapter.content
-        val liveRawHash = if (liveBody != null) ChapterContentFingerprint.compute(liveBody).orEmpty() else null
+        val liveRawHash = ChapterContentFingerprint.compute(liveBody)
+        if (!isMultiVoice && prefs.preferCloudChapterAudio) {
+            savedCraft(bookId, chapterIndex, liveChapter.id, liveRawHash)?.let { return@withContext it }
+        }
 
-        val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
+        val voiceId = prefs.speechVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
         val plannerVer = plannerVersionFor(prefs, bookId)
         val prosodySig = prosodySignatureFor(prefs)
         val effectiveMvSig = if (!isMultiVoice) {
@@ -824,6 +856,8 @@ class OfflineAudioManager(
         ) ?: return@withContext null
 
         // Verify live local chapter content hash matches offline package (prevents playing stale audio after re-import/edit)
+        if (liveRawHash == null && (entity.chapterId <= 0 || entity.chapterId != liveChapter.id ||
+            entity.chapterTitle != liveChapter.title)) return@withContext null
         if (liveRawHash != null && entity.rawContentHash != liveRawHash) {
             database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.STALE.name)
             return@withContext null
@@ -836,11 +870,11 @@ class OfflineAudioManager(
             database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.PARTIAL.name)
             return@withContext null
         }
-        if (manifest.bookId != bookId || manifest.rawContentHash != entity.rawContentHash) {
+        if (!matches(entity, manifest)) {
             database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.STALE.name)
             return@withContext null
         }
-        ResolvedOfflineChapter(entity, manifest, dir)
+        ResolvedOfflineChapter(entity, manifest.copy(chapterTitle = liveChapter.title, chapterIndex = chapterIndex), dir)
     }
 
     private fun isPathProtected(path: String, extraProtected: Set<String>): Boolean {
@@ -903,6 +937,7 @@ class OfflineAudioManager(
                 error("本地成品音频文件不存在或为空")
             }
             val body = chapter.content.orEmpty()
+            require(body.isNotBlank()) { "请先加载正文再保存精制音频" }
             val rawParagraphs = body.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
             val rawHash = ChapterContentFingerprint.compute(body).orEmpty()
             val prepared = pipeline.prepareChapter(

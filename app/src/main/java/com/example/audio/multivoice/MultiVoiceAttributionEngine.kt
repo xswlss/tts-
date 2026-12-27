@@ -215,7 +215,6 @@ class MultiVoiceAttributionEngine {
 
             // 1. Manual override always wins (survives re-identification)
             val manualRoleId = manualOverrides[seg.segmentIndex]
-                ?: if (isDialogueSeg) manualOverrides[seg.originSegmentIndex] else null
             if (manualRoleId != null) {
                 val role = roleMap[manualRoleId] ?: unknown
                 out.add(
@@ -259,7 +258,6 @@ class MultiVoiceAttributionEngine {
 
             // 3. Optional validated AI assignment (matched by pre-split originSegmentIndex first)
             val aiPair = aiAssignments?.get(seg.originSegmentIndex)
-                ?: aiAssignments?.get(seg.segmentIndex)
             if (aiPair != null) {
                 val (aiNameOrId, aiConf) = aiPair
                 val role = roleMap[aiNameOrId]

@@ -128,7 +128,7 @@ class TtsPlaybackController(
         }
         return when (prefs.ttsEngineType) {
             TtsEngineType.LOCAL_NEURAL_TTS -> {
-                "LOCAL|${spokenHash.orEmpty()}|${prefs.localNeuralModelId}|${prefs.localNeuralSpeakerId}|${prefs.neuralVoiceId}|${"%.2f".format(prefs.ttsSpeechRate)}|$outputSignature"
+                "LOCAL|${spokenHash.orEmpty()}|${prefs.localNeuralModelId}|${prefs.speechVoiceId}|pcm1|$outputSignature"
             }
             TtsEngineType.EDGE_TTS_PROXY -> {
                 val prosody = com.example.data.local.ResolvedEdgeProsody.resolve(
@@ -229,7 +229,7 @@ class TtsPlaybackController(
         )
     }
 
-    suspend fun auditionSampleText(text: String, voiceIdOverride: String? = null): Result<String> {
+    suspend fun auditionSampleText(text: String, voiceIdOverride: String? = null, localModel: String? = null): Result<String> {
         val sample = text.trim()
         if (sample.isEmpty()) {
             return Result.failure(IllegalArgumentException("试听文本为空"))
@@ -242,7 +242,9 @@ class TtsPlaybackController(
                 persistCurrentChapterAudioProgress()
             }
         }
-        val prefs = repository.preferences.preferencesFlow.first()
+        val saved = repository.preferences.preferencesFlow.first()
+        val prefs = if (localModel != null) saved.copy(ttsEngineType = TtsEngineType.LOCAL_NEURAL_TTS,
+            localNeuralModelId = localModel) else saved
         val voiceExec = auditionVoiceExecutorForTest
         if (voiceExec != null) {
             return voiceExec(sample, voiceIdOverride, prefs)
@@ -671,7 +673,8 @@ class TtsPlaybackController(
                 _state.update { current ->
                     current.copy(
                         engineType = prefs.ttsEngineType,
-                        voiceId = if (prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP) prefs.customTtsVoice else prefs.neuralVoiceId,
+                        localNeuralModelId = prefs.localNeuralModelId,
+                        voiceId = if (prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP) prefs.customTtsVoice else prefs.speechVoiceId,
                         speechRate = prefs.ttsSpeechRate,
                         edgeTtsStyle = prefs.edgeTtsStyle,
                         edgeTtsStyleIntensity = prefs.edgeTtsStyleIntensity,
@@ -723,7 +726,7 @@ class TtsPlaybackController(
         return when (prefs.ttsEngineType) {
             TtsEngineType.LOCAL_NEURAL_TTS -> {
                 com.example.audio.localneural.LocalNeuralModelCatalog.labelForVoiceId(
-                    voiceId = prefs.neuralVoiceId,
+                    voiceId = prefs.speechVoiceId,
                     modelId = prefs.localNeuralModelId,
                     defaultSid = prefs.localNeuralSpeakerId
                 )
@@ -842,6 +845,7 @@ class TtsPlaybackController(
         activeMultiVoiceChapter = null
         currentTimeline = null
         activeResolvedAudio = null
+        activeOfflineChapter = null
         lastSavedParagraph = -1
         lastSavedChapterSecond = -1L
 
@@ -852,7 +856,8 @@ class TtsPlaybackController(
         val earlyOfflinePkg = offlineAudioManager?.resolveReadyPackageByChapter(
             bookId = bookId,
             chapterIndex = chapterIndex,
-            prefs = earlyPrefs,
+            prefs = if (preferRealtimeOverrideBookChapter == (bookId to chapterIndex))
+                earlyPrefs.copy(preferCloudChapterAudio = false) else earlyPrefs,
             isMultiVoice = earlyIsMv
         )
         if (earlyOfflinePkg != null && myVersion == playbackLoadVersion.get()) {
@@ -923,6 +928,7 @@ class TtsPlaybackController(
                 val initPara = startSeg?.paragraphIndex?.coerceIn(0, maxParaIdx) ?: initialPara
                 val durations = earlyOfflinePkg.manifest.chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
                 val (startChunkIdx, offsetInChunkMs) = EdgeChapterPlanner.locatePosition(durations, startMs)
+                val savedCraft = earlyOfflinePkg.entity.engineType == "CRAFT_AUDIO"
                 val initialSpeaker = if (earlyIsMv) resolveOfflineSpeakerName(earlyOfflinePkg.manifest, startChunkIdx) else null
                 activeTimelineIdentity = expectedIdentity
                 val book = repository.getBookById(bookId)
@@ -935,8 +941,8 @@ class TtsPlaybackController(
                         totalChapters = book?.totalChapters ?: it.totalChapters,
                         paragraphs = manifestParas,
                         playbackMode = AudioPlaybackMode.CHAPTER_AUDIO,
-                        isCraftChapterAudio = false,
-                        isExactTimelineAligned = allCues.isNotEmpty(),
+                        isCraftChapterAudio = savedCraft,
+                        isExactTimelineAligned = !savedCraft && allCues.isNotEmpty(),
                         currentParagraphIndex = initPara,
                         activeHighlightStart = startSeg?.charStartInParagraph ?: 0,
                         activeHighlightEnd = startSeg?.charEndInParagraph ?: (manifestParas.getOrNull(initPara)?.length ?: 0),
@@ -944,7 +950,7 @@ class TtsPlaybackController(
                         audioDurationMs = totalDur,
                         isPlaying = autoStart,
                         isBuffering = false,
-                        activeSourceBadge = if (earlyIsMv) "离线多角色听书（免流量）" else "离线听书（免流量）",
+                        activeSourceBadge = if (savedCraft) "离线精制音频" else if (earlyIsMv) "离线多角色听书（免流量）" else "离线听书（免流量）",
                         multiVoiceActive = earlyIsMv,
                         activeSpeakerName = initialSpeaker,
                         errorMessage = null
@@ -958,7 +964,10 @@ class TtsPlaybackController(
                     offsetInChunkMs
                 ) == true
                 if (intercepted) return
-                playOfflineChunk(earlyOfflinePkg, startChunkIdx, offsetInChunkMs, earlyPrefs.ttsSpeechRate, totalDur, myVersion)
+                if (autoStart) {
+                    ensurePlaybackServiceStarted()
+                    playOfflineChunk(earlyOfflinePkg, startChunkIdx, offsetInChunkMs, earlyPrefs.ttsSpeechRate, totalDur, myVersion)
+                }
                 return
             }
         }
@@ -1048,7 +1057,9 @@ class TtsPlaybackController(
                 rawContent = chapter.content.orEmpty(),
                 spokenContentHash = prepared.spokenContentFingerprint.orEmpty(),
                 prefs = prefs,
-                isMultiVoice = isMvEnabled
+                isMultiVoice = isMvEnabled,
+                chapterTitle = chapter.title,
+                chapterIndex = chapterIndex
             )
             if (offlinePkg != null && myVersion == playbackLoadVersion.get()) {
                 activeOfflineChapter = offlinePkg
@@ -1098,7 +1109,10 @@ class TtsPlaybackController(
                     offsetInChunkMs
                 ) == true
                 if (intercepted) return@onSuccess
-                playOfflineChunk(offlinePkg, startChunkIdx, offsetInChunkMs, prefs.ttsSpeechRate, totalDur, myVersion)
+                if (autoStart) {
+                    ensurePlaybackServiceStarted()
+                    playOfflineChunk(offlinePkg, startChunkIdx, offsetInChunkMs, prefs.ttsSpeechRate, totalDur, myVersion)
+                }
                 return@onSuccess
             } else {
                 activeOfflineChapter = null
@@ -1548,6 +1562,13 @@ class TtsPlaybackController(
             startListeningTracker()
             engineManager.resumeChapterAudio(s.speechRate)
             _state.update { it.copy(isPlaying = true, errorMessage = null) }
+        } else if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO &&
+            activeOfflineChapter != null && currentTimeline != null
+        ) {
+            // An audition used the same player. Reopen the saved chunk at its actual offset.
+            ensurePlaybackServiceStarted()
+            _state.update { it.copy(isPlaying = true, isBuffering = false, errorMessage = null) }
+            seekAudioPosition(s.audioPositionMs)
         } else if (s.engineType == TtsEngineType.EDGE_TTS_PROXY && s.paragraphs.isNotEmpty()) {
             val myVersion = playbackLoadVersion.incrementAndGet()
             activeRuleReloadJob?.cancel()
@@ -1613,7 +1634,10 @@ class TtsPlaybackController(
     }
 
     fun pause() {
-        playbackLoadVersion.incrementAndGet()
+        // Resuming an active audio file reuses its callbacks; invalidate only replaced sessions.
+        if (!(_state.value.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && engineManager.isChapterAudioActive)) {
+            playbackLoadVersion.incrementAndGet()
+        }
         activeChapterLoadJob?.cancel()
         activeRuleReloadJob?.cancel()
         segmentPauseJob?.cancel()
@@ -1640,6 +1664,7 @@ class TtsPlaybackController(
         engineManager.stopCurrent()
         stopListeningTracker(exitedBook = true)
         cancelSleepTimer()
+        activeOfflineChapter = null
         currentTimeline = null
         activeResolvedAudio = null
         _state.update {
@@ -1674,6 +1699,14 @@ class TtsPlaybackController(
             val timeline = currentTimeline
             if (timeline != null) {
                 val targetMs = timeline.startMsForParagraph(safe)
+                if (activeOfflineChapter != null) {
+                    if (!s.isPlaying) {
+                        ensurePlaybackServiceStarted()
+                        _state.update { it.copy(isPlaying = true) }
+                    }
+                    seekAudioPosition(targetMs)
+                    return
+                }
                 val seg = timeline.findSegmentAt(targetMs)
                 val (hs, he) = if (seg != null) {
                     mapHighlightToRaw(safe, seg.charStartInParagraph, seg.charEndInParagraph)
@@ -1732,6 +1765,12 @@ class TtsPlaybackController(
         lastSavedChapterSecond = clamped / 1000L
         val offlinePkg = activeOfflineChapter
         if (offlinePkg != null) {
+            if (!s.isPlaying) {
+                // Seeking a paused book must never start a new chunk until Resume.
+                engineManager.stopCurrent()
+                persistCurrentChapterAudioProgress()
+                return
+            }
             val myVersion = playbackLoadVersion.incrementAndGet()
             val durations = offlinePkg.manifest.chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
             val (targetChunkIdx, offsetInChunk) = EdgeChapterPlanner.locatePosition(durations, clamped)
@@ -1807,7 +1846,7 @@ class TtsPlaybackController(
             speechRate = speechRate,
             onDurationReady = { },
             onPositionTick = { posMs, _ ->
-                if (expectedVersion != playbackLoadVersion.get()) return@playChapterAudio
+                if (expectedVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@playChapterAudio
                 val globalPos = EdgeChapterPlanner.chunkStartMs(durations, chunkIdx) + posMs
                 handleChapterAudioTick(globalPos, totalDurMs)
             },
@@ -2012,7 +2051,14 @@ class TtsPlaybackController(
         sleepTimerJob = null
     }
 
-    fun switchEngineAndReplay(engineType: TtsEngineType, neuralVoiceId: String? = null, systemVoice: String? = null) {
+    fun switchEngineAndReplay(
+        engineType: TtsEngineType,
+        neuralVoiceId: String? = null,
+        systemVoice: String? = null,
+        localModel: String? = null,
+        localSpeaker: Int? = null
+    ) {
+        engineManager.stopAudition()
         onlineCircuitBreaker.reset()
         val myVersion = playbackLoadVersion.incrementAndGet()
         activeRuleReloadJob?.cancel()
@@ -2026,6 +2072,8 @@ class TtsPlaybackController(
             repository.preferences.updateTtsSettings(
                 engineType = engineType,
                 neuralVoiceId = neuralVoiceId,
+                localNeuralModelId = localModel,
+                localNeuralSpeakerId = localSpeaker,
                 systemVoiceName = systemVoice
             )
             val s = _state.value
@@ -2037,11 +2085,12 @@ class TtsPlaybackController(
             ) return@launch
             val wasPlaying = s.isPlaying
 
-            if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO) {
-                engineManager.stopCurrent()
-                currentTimeline = null
-                activeResolvedAudio = null
-            }
+            segmentPauseJob?.cancel()
+            engineManager.stopCurrent()
+            invalidateMultiVoicePlanCache()
+            activeOfflineChapter = null
+            currentTimeline = null
+            activeResolvedAudio = null
 
             if (wasPlaying && s.isActive && s.paragraphs.isNotEmpty()) {
                 val prepared = activePreparedChapter ?: withContext(Dispatchers.Default) {
@@ -2585,6 +2634,7 @@ class TtsPlaybackController(
             )
         }
         startListeningTracker()
+        val requestVersion = playbackLoadVersion.get()
 
         scope.launch {
             repository.saveProgress(s.bookId, s.chapterIndex, idx, 0)
@@ -2596,6 +2646,7 @@ class TtsPlaybackController(
             chapterProgressCache[key] = CachedChapterProgress(keepPosMs, idx, activeChapterContentHash, activeSpokenContentHash)
             repository.saveChapterAudioProgress(s.bookId, s.chapterIndex, keepPosMs, idx)
             val prefs = repository.preferences.preferencesFlow.first()
+            if (requestVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@launch
             val isOfflineEngine = prefs.ttsEngineType == TtsEngineType.SYSTEM_TTS ||
                 prefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS
             val circuitOpen = !forceSystemFallback &&
@@ -2609,7 +2660,7 @@ class TtsPlaybackController(
                 forceSystemFallback -> "在线接口异常 · 已切系统语音兜底$cleanupTag"
                 prefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS -> {
                     val mTag = if (prefs.localNeuralModelId == com.example.audio.localneural.LocalNeuralModelCatalog.KOKORO_V1_1_ID) "Kokoro 高清" else "内置 VITS"
-                    "$mTag · 离线极速$cleanupTag"
+                    "$mTag · 本地朗读$cleanupTag"
                 }
                 prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP -> "${prefs.customTtsName.ifBlank { "自定义 HTTP TTS" }}$cleanupTag"
                 prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge 官方语音$cleanupTag"
@@ -2621,7 +2672,7 @@ class TtsPlaybackController(
             val mvEnabled = prefs.multiVoiceConfig.isEnabledForBook(s.bookId)
             val mvOrch = multiVoiceOrchestrator
             if (mvEnabled && mvOrch != null && !useSystemFallback) {
-                val myVersion = playbackLoadVersion.get()
+                val myVersion = requestVersion
                 val mvHash = activeChapterContentHash.orEmpty()
                 val mvPlan = activeMultiVoiceChapter?.takeIf {
                     it.bookId == s.bookId && it.chapterHash == mvHash
@@ -2631,8 +2682,9 @@ class TtsPlaybackController(
                     rawParagraphs = s.paragraphs,
                     chapterHash = mvHash,
                     prefs = prefs
-                ).also { activeMultiVoiceChapter = it }
-                if (myVersion != playbackLoadVersion.get()) return@launch
+                )
+                if (myVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@launch
+                activeMultiVoiceChapter = mvPlan
                 if (mvPlan.utterances.isNotEmpty()) {
                     val uIdx = when {
                         explicitUtteranceIndex != null && explicitUtteranceIndex in mvPlan.utterances.indices -> explicitUtteranceIndex
@@ -2669,7 +2721,8 @@ class TtsPlaybackController(
                         hlE
                     ) == true
                     if (intercepted) return@launch
-                    val nextLookahead = mvPlan.utterances.drop(uIdx + 1).take(2).map { it.segment.text }
+                    val nextLookahead = mvPlan.utterances.asSequence().drop(uIdx + 1).take(2)
+                        .takeWhile { it.voiceId == utt.voiceId }.map { it.segment.text }.toList()
                     engineManager.speakParagraph(
                         text = utt.segment.text,
                         lookaheadParagraphs = nextLookahead,
@@ -2730,12 +2783,14 @@ class TtsPlaybackController(
                     _state.update { it.copy(isBuffering = buffering) }
                 },
                 onDone = {
+                    if (requestVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@speakParagraph
                     if (!useSystemFallback && !isOfflineEngine) {
                         onlineCircuitBreaker.recordOnlineSuccess()
                     }
                     handleParagraphCompleted()
                 },
                 onError = { msg ->
+                    if (requestVersion != playbackLoadVersion.get()) return@speakParagraph
                     // Tier 3 Seamless Auto-Fallback to System TTS with circuit breaker cooldown
                     val shouldFallback = !useSystemFallback &&
                         prefs.autoFallbackToSystemTts &&

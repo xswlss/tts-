@@ -91,6 +91,13 @@ data class AppPreferences(
     val lastMcpSyncTime: Long = 0L,
     val hasSeededGuideBook: Boolean = false
 ) {
+    /** Local speaker selection never overwrites the Edge/Azure voice name. */
+    val speechVoiceId: String
+        get() = if (ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS) {
+            val count = com.example.audio.localneural.LocalNeuralModelCatalog.modelById(localNeuralModelId).numSpeakers
+            "local_sid_${localNeuralSpeakerId.coerceIn(0, count - 1)}"
+        } else neuralVoiceId
+
     val isCloudApproved: Boolean
         get() = mcpServerUrl.isNotBlank() &&
             deviceApprovalStatus == "approved" &&
@@ -207,7 +214,7 @@ class UserPreferencesRepository(private val context: Context) {
                 ?: "vits-icefall-zh-aishell3",
             localNeuralSpeakerId = (prefs[Keys.LOCAL_NEURAL_SPEAKER_ID] ?: 10).coerceIn(0, 200),
             ttsSpeechRate = (prefs[Keys.TTS_RATE] ?: 1.0f).coerceIn(0.5f, 3.0f),
-            neuralVoiceId = prefs[Keys.NEURAL_VOICE_ID] ?: "zh-CN-XiaoxiaoNeural",
+            neuralVoiceId = prefs[Keys.NEURAL_VOICE_ID]?.takeUnless { it.startsWith("local_") || it.isBlank() } ?: "zh-CN-XiaoxiaoNeural",
             edgeTtsStyle = prefs[Keys.EDGE_TTS_STYLE] ?: EdgeTtsStylePreset.DEFAULT.name,
             edgeTtsStyleIntensity = (prefs[Keys.EDGE_TTS_STYLE_INTENSITY] ?: 1.0f).coerceIn(0.5f, 2.0f),
             edgeTtsRatePercent = (prefs[Keys.EDGE_TTS_RATE_PERCENT] ?: 0).coerceIn(-50, 100),
@@ -444,7 +451,13 @@ class UserPreferencesRepository(private val context: Context) {
             localNeuralModelId?.let { prefs[Keys.LOCAL_NEURAL_MODEL_ID] = it.trim().ifBlank { "vits-icefall-zh-aishell3" } }
             localNeuralSpeakerId?.let { prefs[Keys.LOCAL_NEURAL_SPEAKER_ID] = it.coerceIn(0, 200) }
             speechRate?.let { prefs[Keys.TTS_RATE] = it.coerceIn(0.5f, 3.0f) }
-            neuralVoiceId?.let { prefs[Keys.NEURAL_VOICE_ID] = it }
+            neuralVoiceId?.let { voice ->
+                if (voice.startsWith("local_")) {
+                    val model = prefs[Keys.LOCAL_NEURAL_MODEL_ID].orEmpty()
+                    prefs[Keys.LOCAL_NEURAL_SPEAKER_ID] =
+                        com.example.audio.localneural.LocalNeuralModelCatalog.resolveSpeakerId(voice, model)
+                } else if (voice.isNotBlank()) prefs[Keys.NEURAL_VOICE_ID] = voice
+            }
             edgeTtsStyle?.let { prefs[Keys.EDGE_TTS_STYLE] = EdgeTtsStylePreset.fromName(it).name }
             edgeTtsStyleIntensity?.let { prefs[Keys.EDGE_TTS_STYLE_INTENSITY] = it.coerceIn(0.5f, 2.0f) }
             edgeTtsRatePercent?.let { prefs[Keys.EDGE_TTS_RATE_PERCENT] = it.coerceIn(-50, 100) }
