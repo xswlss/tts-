@@ -20,6 +20,7 @@ import com.example.data.local.BookEntity
 import com.example.data.local.BookSourceType
 import com.example.data.local.ChapterContentFingerprint
 import com.example.data.local.ChapterEntity
+import com.example.data.local.SleepTimerMode
 import com.example.data.local.TtsEngineType
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.network.McpApiClient
@@ -147,8 +148,8 @@ class Round2FullLifecycleAcceptanceTest {
 
         val mcpClient = buildCountingClient(contentRequests, prefetchRequests, audioMetaRequests, audioStreamRequests)
         // Exercise real McpApiClient paths (active content, prefetch batch, audio meta, audio stream)
-        mcpClient.fetchChaptersBatch("http://mock.local", "dev", "tok", "b_pos", from = 0, limit = 1)
-        mcpClient.fetchChaptersBatch("http://mock.local", "dev", "tok", "b_pos", from = 1, limit = 1)
+        mcpClient.fetchRemoteChaptersBatch("http://mock.local", "dev", "tok", "b_pos", from = 0, limit = 1)
+        mcpClient.fetchRemoteChaptersBatch("http://mock.local", "dev", "tok", "b_pos", from = 1, limit = 1)
         mcpClient.fetchChapterAudioMeta("http://mock.local", "dev", "tok", "b_pos", 0)
         val tmpAudio = File(context.cacheDir, "pos_ctrl_${System.nanoTime()}.mp3")
         try {
@@ -156,8 +157,6 @@ class Round2FullLifecycleAcceptanceTest {
                 "http://mock.local",
                 "dev",
                 "tok",
-                "b_pos",
-                0,
                 "http://mock.local/api/books/b_pos/chapter/0/audio/stream",
                 tmpAudio
             )
