@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -58,6 +59,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.graphicsLayer
@@ -91,6 +93,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Search
 import com.example.ui.screens.AppSettingsScreen
 import com.example.ui.screens.BookSearchScreen
+import com.example.ui.screens.BookshelfManageBottomBar
 import com.example.ui.screens.BookshelfScreen
 import com.example.ui.screens.McpConnectScreen
 import com.example.ui.screens.MeScreen
@@ -168,6 +171,9 @@ private fun AiFreeAudioBookRoot(
     val allActivitySessions by mainViewModel.allActivitySessions.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var bookshelfManageMode by rememberSaveable { mutableStateOf(false) }
+    var bookshelfSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var bookshelfVisibleIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var pendingListenAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showAnalyticsOverlay by remember { mutableStateOf(false) }
     var analyticsOriginBounds by remember { mutableStateOf<Rect?>(null) }
@@ -297,6 +303,25 @@ private fun AiFreeAudioBookRoot(
         }
     ) {
         composable(ROUTE_HOME) {
+            val isBookshelfPureSelect = selectedTab == 0 && bookshelfManageMode
+            val navBarAlpha by animateFloatAsState(
+                targetValue = if (isBookshelfPureSelect) 0f else 1f,
+                animationSpec = tween(durationMillis = if (isBookshelfPureSelect) 150 else 220),
+                label = "home_nav_bar_alpha"
+            )
+
+            LaunchedEffect(selectedTab) {
+                if (selectedTab != 0 && bookshelfManageMode) {
+                    bookshelfManageMode = false
+                    bookshelfSelectedIds = emptySet()
+                }
+            }
+
+            BackHandler(enabled = isBookshelfPureSelect) {
+                bookshelfManageMode = false
+                bookshelfSelectedIds = emptySet()
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -310,7 +335,8 @@ private fun AiFreeAudioBookRoot(
                     bottomBar = {
                         NavigationBar(
                             containerColor = MaterialTheme.colorScheme.surface,
-                            tonalElevation = 4.dp
+                            tonalElevation = 4.dp,
+                            modifier = Modifier.graphicsLayer { alpha = navBarAlpha }
                         ) {
                             tabs.forEachIndexed { index, item ->
                                 val selected = selectedTab == index
@@ -321,7 +347,7 @@ private fun AiFreeAudioBookRoot(
                                 )
                                 NavigationBarItem(
                                     selected = selected,
-                                    onClick = { selectedTab = index },
+                                    onClick = { if (!isBookshelfPureSelect) selectedTab = index },
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
@@ -350,7 +376,7 @@ private fun AiFreeAudioBookRoot(
                             .fillMaxSize()
                             .padding(bottom = bottomBarHeight)
                     ) {
-                        val extraBottom = if (audioState.isActive) 72.dp else 0.dp
+                        val extraBottom = if (audioState.isActive && !isBookshelfPureSelect) 72.dp else 0.dp
                         AnimatedContent(
                             targetState = selectedTab,
                             transitionSpec = {
@@ -396,7 +422,15 @@ private fun AiFreeAudioBookRoot(
                                             coverBoundsRegistry.remove(id)
                                         }
                                     },
-                                    bottomContentPadding = extraBottom
+                                    bottomContentPadding = extraBottom,
+                                    manageMode = bookshelfManageMode,
+                                    selectedIds = bookshelfSelectedIds,
+                                    onManageModeChange = { enabled ->
+                                        bookshelfManageMode = enabled
+                                        if (!enabled) bookshelfSelectedIds = emptySet()
+                                    },
+                                    onSelectedIdsChange = { ids -> bookshelfSelectedIds = ids },
+                                    onVisibleBookIdsChange = { ids -> bookshelfVisibleIds = ids }
                                 )
                                 1 -> BookSearchScreen(
                                     viewModel = mainViewModel,
@@ -450,16 +484,48 @@ private fun AiFreeAudioBookRoot(
                     }
 
                     // Tomato-style draggable & expandable floating audiobook orb with marquee full title
-                    FloatingAudioOrbOverlay(
-                        state = audioState,
-                        bottomReservedHeight = bottomBarHeight + 8.dp,
-                        onOpenPlayer = {
-                            navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
-                        },
-                        onTogglePlayPause = { mainViewModel.playbackController.togglePlayPause() },
-                        onClose = { mainViewModel.playbackController.stopAndDismiss() }
-                    )
+                    if (!isBookshelfPureSelect) {
+                        FloatingAudioOrbOverlay(
+                            state = audioState,
+                            bottomReservedHeight = bottomBarHeight + 8.dp,
+                            onOpenPlayer = {
+                                navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
+                            },
+                            onTogglePlayPause = { mainViewModel.playbackController.togglePlayPause() },
+                            onClose = { mainViewModel.playbackController.stopAndDismiss() }
+                        )
+                    }
                 }
+
+                // Pure-mode bottom multi-select bar that rises from bottom to cover the home NavigationBar
+                BookshelfManageBottomBar(
+                    visible = isBookshelfPureSelect,
+                    selectedCount = bookshelfSelectedIds.size,
+                    allSelected = bookshelfVisibleIds.isNotEmpty() &&
+                        bookshelfSelectedIds.size == bookshelfVisibleIds.size,
+                    onExit = {
+                        bookshelfManageMode = false
+                        bookshelfSelectedIds = emptySet()
+                    },
+                    onToggleSelectAll = {
+                        bookshelfSelectedIds = if (
+                            bookshelfVisibleIds.isNotEmpty() &&
+                            bookshelfSelectedIds.size == bookshelfVisibleIds.size
+                        ) {
+                            emptySet()
+                        } else {
+                            bookshelfVisibleIds.toSet()
+                        }
+                    },
+                    onDeleteSelected = {
+                        if (bookshelfSelectedIds.isNotEmpty()) {
+                            mainViewModel.deleteBooks(bookshelfSelectedIds.toList())
+                            bookshelfSelectedIds = emptySet()
+                            bookshelfManageMode = false
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
 
                 // Expandable Reading & Listening Analytics Card Overlay (wraps the whole main UI with mask animation)
                 ExpandableReadingAnalyticsOverlay(

@@ -6,20 +6,27 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +36,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -50,13 +59,14 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -69,11 +79,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -97,6 +109,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.local.BookEntity
 import com.example.data.network.parseAiTags
+import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.BookCoverCard
 import com.example.ui.components.BookDetailAiSheet
 import com.example.ui.components.PushDownRefreshLayout
@@ -121,7 +134,12 @@ fun BookshelfScreen(
     isTransitionBusy: Boolean = false,
     onReportCoverBounds: (bookId: String, boundsInRoot: Rect) -> Unit = { _, _ -> },
     onClearCoverBounds: (bookId: String, lastBounds: Rect?) -> Unit = { _, _ -> },
-    bottomContentPadding: androidx.compose.ui.unit.Dp = 0.dp
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
+    manageMode: Boolean = false,
+    selectedIds: Set<String> = emptySet(),
+    onManageModeChange: (Boolean) -> Unit = {},
+    onSelectedIdsChange: (Set<String>) -> Unit = {},
+    onVisibleBookIdsChange: (List<String>) -> Unit = {}
 ) {
     val books by viewModel.displayedBooks.collectAsStateWithLifecycle()
     val sortLockState by viewModel.sortLockState.collectAsStateWithLifecycle()
@@ -130,8 +148,6 @@ fun BookshelfScreen(
     val backgroundStatus by viewModel.backgroundStatus.collectAsStateWithLifecycle()
 
     var searchQuery by remember { mutableStateOf("") }
-    var manageMode by remember { mutableStateOf(false) }
-    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var detailBook by remember { mutableStateOf<BookEntity?>(null) }
 
     val refreshState = rememberPushDownRefreshState()
@@ -158,23 +174,66 @@ fun BookshelfScreen(
         }
     }
 
+    LaunchedEffect(filteredBooks) {
+        val visibleIds = filteredBooks.map { it.id }
+        onVisibleBookIdsChange(visibleIds)
+        if (selectedIds.isNotEmpty()) {
+            val validSet = visibleIds.toSet()
+            val pruned = selectedIds.filterTo(mutableSetOf()) { it in validSet }
+            if (pruned.size != selectedIds.size) {
+                onSelectedIdsChange(pruned)
+            }
+        }
+    }
+
+    val exitManageMode = {
+        if (manageMode) {
+            onSelectedIdsChange(emptySet())
+            onManageModeChange(false)
+        }
+    }
+    val blankAreaInteraction = remember { MutableInteractionSource() }
+    val contentTopPadding by animateDpAsState(
+        targetValue = if (manageMode) 14.dp else 6.dp,
+        animationSpec = tween(220),
+        label = "bookshelf_pure_top_padding"
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
+            .clickable(
+                enabled = manageMode,
+                interactionSource = blankAreaInteraction,
+                indication = null,
+                onClick = exitManageMode
+            )
     ) {
-        // Balanced Top Toolbar: Left = Import Local, Right = Sync / List-Grid / Select
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+        // Pure multi-select mode: smoothly collapse top toolbar & search bar to maximize book view
+        AnimatedVisibility(
+            visible = !manageMode,
+            enter = expandVertically(
+                animationSpec = tween(240, easing = AppMotionSpec.EMPHASIZED_DECEL),
+                expandFrom = Alignment.Top
+            ) + fadeIn(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)),
+            exit = shrinkVertically(
+                animationSpec = tween(210, easing = AppMotionSpec.EMPHASIZED_ACCEL),
+                shrinkTowards = Alignment.Top
+            ) + fadeOut(tween(130))
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            // Balanced Top Toolbar: Left = Import Local, Right = AI / List-Grid / Batch Select
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                 Surface(
                     onClick = {
                         safLauncher.launch(
@@ -263,17 +322,17 @@ fun BookshelfScreen(
 
                     IconButton(
                         onClick = {
-                            manageMode = !manageMode
-                            if (!manageMode) selectedIds = emptySet()
+                            onSelectedIdsChange(emptySet())
+                            onManageModeChange(true)
                         },
                         modifier = Modifier
                             .pressScaleFeedback(pressedScale = 0.88f)
                             .testTag("batch_manage_button")
                     ) {
                         Icon(
-                            imageVector = if (manageMode) Icons.Filled.Close else Icons.Filled.SelectAll,
-                            contentDescription = if (manageMode) "退出批量管理" else "批量管理书架",
-                            tint = if (manageMode) TomatoRed else MaterialTheme.colorScheme.onBackground,
+                            imageVector = Icons.Filled.SelectAll,
+                            contentDescription = "批量管理书架",
+                            tint = MaterialTheme.colorScheme.onBackground,
                             modifier = Modifier.size(24.dp)
                         )
                     }
@@ -323,10 +382,11 @@ fun BookshelfScreen(
                     .fillMaxWidth()
                     .testTag("bookshelf_search_input")
             )
+            }
         }
 
         // Background offline cache / AI client-fallback download banner
-        AnimatedVisibility(visible = backgroundStatus != null) {
+        AnimatedVisibility(visible = backgroundStatus != null && !manageMode) {
             backgroundStatus?.let { msg ->
                 Card(
                     modifier = Modifier
@@ -352,7 +412,7 @@ fun BookshelfScreen(
         }
 
         // Streaming import progress banner
-        AnimatedVisibility(visible = importProgress != null) {
+        AnimatedVisibility(visible = importProgress != null && !manageMode) {
             importProgress?.let { prog ->
                 Card(
                     modifier = Modifier
@@ -379,54 +439,6 @@ fun BookshelfScreen(
                             modifier = Modifier.fillMaxWidth(),
                             color = TomatoRed
                         )
-                    }
-                }
-            }
-        }
-
-        // Batch Manage Action Bar
-        AnimatedVisibility(visible = manageMode) {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 2.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clip(RoundedCornerShape(12.dp))
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "已选择 ${selectedIds.size} 本",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                selectedIds = if (selectedIds.size == filteredBooks.size) emptySet()
-                                else filteredBooks.map { it.id }.toSet()
-                            }
-                        ) {
-                            Text(if (selectedIds.size == filteredBooks.size) "取消全选" else "全选")
-                        }
-                        Button(
-                            onClick = {
-                                viewModel.deleteBooks(selectedIds.toList())
-                                selectedIds = emptySet()
-                                manageMode = false
-                            },
-                            enabled = selectedIds.isNotEmpty(),
-                            colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
-                        ) {
-                            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("移出书架")
-                        }
                     }
                 }
             }
@@ -526,12 +538,19 @@ fun BookshelfScreen(
                             contentPadding = PaddingValues(
                                 start = 16.dp,
                                 end = 16.dp,
-                                top = 6.dp,
+                                top = contentTopPadding,
                                 bottom = 16.dp + bottomContentPadding
                             ),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable(
+                                    enabled = manageMode,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = exitManageMode
+                                )
                         ) {
                             items(filteredBooks, key = { it.id }) { book ->
                                 val isSelected = selectedIds.contains(book.id)
@@ -556,7 +575,9 @@ fun BookshelfScreen(
                                     },
                                     onClick = {
                                         if (manageMode) {
-                                            selectedIds = if (isSelected) selectedIds - book.id else selectedIds + book.id
+                                            onSelectedIdsChange(
+                                                if (isSelected) selectedIds - book.id else selectedIds + book.id
+                                            )
                                         } else if (!interactionBlocked) {
                                             viewModel.recordBookSwitch(book.id)
                                             onOpenReader(book, itemCoverBounds, true)
@@ -564,8 +585,8 @@ fun BookshelfScreen(
                                     },
                                     onLongClick = {
                                         if (!manageMode && !interactionBlocked) {
-                                            manageMode = true
-                                            selectedIds = setOf(book.id)
+                                            onManageModeChange(true)
+                                            onSelectedIdsChange(setOf(book.id))
                                         }
                                     },
                                     onQuickListen = {
@@ -586,11 +607,18 @@ fun BookshelfScreen(
                             contentPadding = PaddingValues(
                                 start = 16.dp,
                                 end = 16.dp,
-                                top = 6.dp,
+                                top = contentTopPadding,
                                 bottom = 16.dp + bottomContentPadding
                             ),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable(
+                                    enabled = manageMode,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = exitManageMode
+                                )
                         ) {
                             items(filteredBooks, key = { it.id }) { book ->
                                 val isSelected = selectedIds.contains(book.id)
@@ -615,7 +643,9 @@ fun BookshelfScreen(
                                     },
                                     onClick = {
                                         if (manageMode) {
-                                            selectedIds = if (isSelected) selectedIds - book.id else selectedIds + book.id
+                                            onSelectedIdsChange(
+                                                if (isSelected) selectedIds - book.id else selectedIds + book.id
+                                            )
                                         } else if (!interactionBlocked) {
                                             viewModel.recordBookSwitch(book.id)
                                             onOpenReader(book, itemCoverBounds, false)
@@ -623,8 +653,8 @@ fun BookshelfScreen(
                                     },
                                     onLongClick = {
                                         if (!manageMode && !interactionBlocked) {
-                                            manageMode = true
-                                            selectedIds = setOf(book.id)
+                                            onManageModeChange(true)
+                                            onSelectedIdsChange(setOf(book.id))
                                         }
                                     },
                                     onQuickListen = {
@@ -743,17 +773,25 @@ private fun BookshelfGridItem(
                     )
             )
             if (manageMode) {
-                Icon(
-                    imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
-                    contentDescription = if (isSelected) "已选中" else "未选中",
-                    tint = if (isSelected) TomatoRed else Color.White,
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(6.dp)
-                        .size(22.dp)
+                        .size(24.dp)
                         .graphicsLayer { alpha = overlayBadgeAlpha }
-                        .background(Color.Black.copy(alpha = 0.35f), CircleShape)
-                )
+                        .background(
+                            color = if (isSelected) Color.White else Color.Black.copy(alpha = 0.42f),
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "已选中" else "未选中",
+                        tint = if (isSelected) TomatoRed else Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             } else if (hasAi) {
                 Surface(
                     shape = RoundedCornerShape(4.dp),
@@ -1032,6 +1070,144 @@ private fun EmptyBookshelfView(
                     modifier = Modifier.height(48.dp)
                 ) {
                     Text("连接 MewCP 书阁")
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Pure-mode bottom multi-select bar that slides up from the bottom to cover the home NavigationBar.
+ * Shows only the exit button, selection count, select-all toggle, and batch remove action.
+ */
+@Composable
+fun BookshelfManageBottomBar(
+    visible: Boolean,
+    selectedCount: Int,
+    allSelected: Boolean,
+    onExit: () -> Unit,
+    onToggleSelectAll: () -> Unit,
+    onDeleteSelected: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(
+            animationSpec = tween(250, easing = AppMotionSpec.EMPHASIZED_DECEL),
+            initialOffsetY = { it }
+        ) + fadeIn(tween(180, easing = AppMotionSpec.EMPHASIZED_DECEL)),
+        exit = slideOutVertically(
+            animationSpec = tween(200, easing = AppMotionSpec.EMPHASIZED_ACCEL),
+            targetOffsetY = { it }
+        ) + fadeOut(tween(140)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            shadowElevation = 14.dp,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            border = BorderStroke(
+                width = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .testTag("bookshelf_manage_bottom_bar")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .heightIn(min = 80.dp)
+                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onExit,
+                    modifier = Modifier
+                        .pressScaleFeedback(pressedScale = 0.88f)
+                        .testTag("batch_exit_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "退出多选",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                Spacer(Modifier.width(2.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (selectedCount > 0) "已选 $selectedCount 本" else "点选书籍",
+                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "点击空白处退出",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+
+                TextButton(
+                    onClick = onToggleSelectAll,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .pressScaleFeedback(pressedScale = 0.94f)
+                        .testTag("batch_select_all_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DoneAll,
+                        contentDescription = null,
+                        tint = if (allSelected) TomatoRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (allSelected) "取消全选" else "全选",
+                        color = if (allSelected) TomatoRed else MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Spacer(Modifier.width(6.dp))
+
+                Button(
+                    onClick = onDeleteSelected,
+                    enabled = selectedCount > 0,
+                    shape = RoundedCornerShape(22.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TomatoRed,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .pressScaleFeedback(enabled = selectedCount > 0, pressedScale = 0.94f)
+                        .testTag("batch_delete_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "移出书架",
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }

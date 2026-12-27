@@ -1,11 +1,18 @@
 package com.example.audio.localneural
 
-import com.k2fsa.sherpa.onnx.*
+import android.content.res.AssetManager
 import java.io.File
+import java.lang.reflect.InvocationTargetException
 
-/** Single owner on the worker's synthesis thread. Never call native release from UI callbacks. */
+/**
+ * Single owner on the worker's synthesis thread. Never call native release from UI callbacks.
+ *
+ * Uses reflection to bridge `com.k2fsa.sherpa.onnx.*` so the app still compiles and runs in
+ * environments where the gitignored `app/libs/sherpa-onnx-*.aar` is not present (while preserving
+ * identical native execution whenever the AAR is packaged, such as in CI/release builds).
+ */
 internal class LocalVoiceRenderer : AutoCloseable {
-    private var loaded: OfflineTts? = null
+    private var loaded: Any? = null
     private var key: String? = null
 
     fun render(dir: File, model: String, text: String, speaker: Int, speed: Float): LocalSynthResult {
@@ -17,37 +24,73 @@ internal class LocalVoiceRenderer : AutoCloseable {
         val identity = "$modelPath|${File(modelPath).lastModified()}"
         if (key != identity) {
             close()
+            val offlineTtsClass = loadSherpaClass("com.k2fsa.sherpa.onnx.OfflineTts")
+            val ttsConfigClass = loadSherpaClass("com.k2fsa.sherpa.onnx.OfflineTtsConfig")
+            val modelConfigClass = loadSherpaClass("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig")
+
             val tokens = path("tokens.txt")
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 3)
-            val config = if (kokoro) {
-                OfflineTtsModelConfig(
-                    kokoro = OfflineTtsKokoroModelConfig(
-                        model = modelPath, voices = path("voices.bin"), tokens = tokens,
-                        lexicon = listOf("lexicon-zh.txt", "lexicon-us-en.txt").joinToString(",") { path(it) }
-                    ), numThreads = threads, provider = "cpu"
+
+            val modelConfig = modelConfigClass.getDeclaredConstructor().newInstance()
+            if (kokoro) {
+                val kokoroClass = loadSherpaClass("com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig")
+                val kokoroConfig = kokoroClass.getDeclaredConstructor().newInstance()
+                invokeSetter(kokoroConfig, "setModel", String::class.java, modelPath)
+                invokeSetter(kokoroConfig, "setVoices", String::class.java, path("voices.bin"))
+                invokeSetter(kokoroConfig, "setTokens", String::class.java, tokens)
+                invokeSetter(
+                    kokoroConfig,
+                    "setLexicon",
+                    String::class.java,
+                    listOf("lexicon-zh.txt", "lexicon-us-en.txt").joinToString(",") { path(it) }
                 )
+                invokeSetter(modelConfig, "setKokoro", kokoroClass, kokoroConfig)
             } else {
-                OfflineTtsModelConfig(
-                    vits = OfflineTtsVitsModelConfig(
-                        model = modelPath, tokens = tokens, lexicon = path("lexicon.txt")
-                    ), numThreads = threads, provider = "cpu"
-                )
+                val vitsClass = loadSherpaClass("com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig")
+                val vitsConfig = vitsClass.getDeclaredConstructor().newInstance()
+                invokeSetter(vitsConfig, "setModel", String::class.java, modelPath)
+                invokeSetter(vitsConfig, "setTokens", String::class.java, tokens)
+                invokeSetter(vitsConfig, "setLexicon", String::class.java, path("lexicon.txt"))
+                invokeSetter(modelConfig, "setVits", vitsClass, vitsConfig)
             }
+            invokeSetter(modelConfig, "setNumThreads", Int::class.javaPrimitiveType!!, threads)
+            invokeSetter(modelConfig, "setProvider", String::class.java, "cpu")
+
             val rules = if (kokoro) listOf("phone-zh", "date-zh", "number-zh")
                 else listOf("phone", "date", "number", "new_heteronym")
+            val ttsConfig = ttsConfigClass.getDeclaredConstructor().newInstance()
+            invokeSetter(ttsConfig, "setModel", modelConfigClass, modelConfig)
+            invokeSetter(ttsConfig, "setRuleFsts", String::class.java, rules.joinToString(",") { path("$it.fst") })
+
             // Resolve the runtime packaged with this JNI build first.
-            System.loadLibrary("onnxruntime")
-            loaded = OfflineTts(assetManager = null, config = OfflineTtsConfig(
-                model = config, ruleFsts = rules.joinToString(",") { path("$it.fst") }
-            ))
+            try {
+                System.loadLibrary("onnxruntime")
+            } catch (err: UnsatisfiedLinkError) {
+                throw IllegalStateException("当前安装包未包含离线语音运行库，请切换微软 Edge 语音或系统语音", err)
+            }
+            val ctor = offlineTtsClass.getConstructor(AssetManager::class.java, ttsConfigClass)
+            loaded = unwrapInvocation { ctor.newInstance(null, ttsConfig) }
             key = identity
         }
         val tts = checkNotNull(loaded)
-        val count = tts.numSpeakers()
+        val count = unwrapInvocation {
+            tts.javaClass.getMethod("numSpeakers").invoke(tts) as Int
+        }
         require(speaker in 0 until count) { "音色编号 $speaker 不可用，请在 0 到 ${count - 1} 之间选择" }
-        val audio = tts.generate(text, speaker, speed)
-        val samples = audio.samples
-        val rate = audio.sampleRate
+        val audio = unwrapInvocation {
+            tts.javaClass.getMethod(
+                "generate",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType
+            ).invoke(tts, text, speaker, speed)
+        } ?: error("当前音色没有生成可播放的声音，请更换音色或改用系统语音")
+        val samples = unwrapInvocation {
+            audio.javaClass.getMethod("getSamples").invoke(audio) as FloatArray
+        }
+        val rate = unwrapInvocation {
+            audio.javaClass.getMethod("getSampleRate").invoke(audio) as Int
+        }
         require(rate in 8000..96000 && samples.isNotEmpty() &&
             samples.any { it.isFinite() && kotlin.math.abs(it) > 0.0001f }) {
             "当前音色没有生成可播放的声音，请更换音色或改用系统语音"
@@ -60,7 +103,27 @@ internal class LocalVoiceRenderer : AutoCloseable {
         val old = loaded
         loaded = null
         key = null
-        old?.release()
+        if (old != null) {
+            runCatching { old.javaClass.getMethod("release").invoke(old) }
+        }
+    }
+
+    private fun loadSherpaClass(name: String): Class<*> = try {
+        Class.forName(name)
+    } catch (err: ClassNotFoundException) {
+        throw IllegalStateException("当前安装包未包含本地离线语音引擎，请先切换为微软 Edge 语音或系统语音", err)
+    }
+
+    private fun invokeSetter(target: Any, methodName: String, paramType: Class<*>, value: Any?) {
+        unwrapInvocation {
+            target.javaClass.getMethod(methodName, paramType).invoke(target, value)
+        }
+    }
+
+    private inline fun <T> unwrapInvocation(block: () -> T): T = try {
+        block()
+    } catch (e: InvocationTargetException) {
+        throw (e.targetException ?: e)
     }
 }
 
