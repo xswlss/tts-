@@ -228,6 +228,10 @@ class MasterRegressionIntegrationTest {
             assertTrue("Expected offline playback hit after cold restart", played)
             assertEquals(0, zeroNetCalls)
         } finally {
+            prefs.resetTextCleanupConfig()
+            prefs.resetPronunciationConfig()
+            prefs.resetSmartSegmentationConfig()
+            prefs.resetMultiVoiceConfig()
             db2.close()
             dbFile.delete()
             com.example.audio.offline.OfflineAudioStorage.rootDir(context).deleteRecursively()
