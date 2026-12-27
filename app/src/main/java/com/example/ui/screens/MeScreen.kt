@@ -100,6 +100,9 @@ fun MeScreen(
     }
 
     val engineLabel = when (prefs.ttsEngineType) {
+        TtsEngineType.LOCAL_NEURAL_TTS -> {
+            if (prefs.localNeuralModelId == com.example.audio.localneural.LocalNeuralModelCatalog.KOKORO_V1_1_ID) "Kokoro 离线" else "内置 VITS"
+        }
         TtsEngineType.SYSTEM_TTS -> "系统语音"
         TtsEngineType.EDGE_TTS_PROXY -> {
             val voice = TtsVoicePresets.neuralVoices.firstOrNull { it.id == prefs.neuralVoiceId }?.name ?: "晓晓"

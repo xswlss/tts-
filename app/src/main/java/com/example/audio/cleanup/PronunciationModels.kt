@@ -170,6 +170,7 @@ object BuiltinPronunciationPresets {
 
 object PronunciationEngineCompatibility {
     fun formatBadge(engineType: TtsEngineType): String = when (engineType) {
+        TtsEngineType.LOCAL_NEURAL_TTS -> "内置神经语音：通用替读文本（极速离线多角色）"
         TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge：通用替读文本（不读拼音标记）"
         TtsEngineType.SYSTEM_TTS -> "系统 TTS：通用替读文本（兼容性最佳）"
         TtsEngineType.CUSTOM_HTTP -> "自定义 HTTP：通用替读文本（兼容各模型）"

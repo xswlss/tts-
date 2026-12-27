@@ -1583,6 +1583,7 @@ private fun VoiceAndEnginePickerSheet(
                     label = {
                         Text(
                             when (engine) {
+                                TtsEngineType.LOCAL_NEURAL_TTS -> "内置神经"
                                 TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge"
                                 TtsEngineType.SYSTEM_TTS -> "系统 TTS"
                                 TtsEngineType.AZURE_SPEECH -> "Azure 官方"
