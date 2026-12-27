@@ -207,7 +207,7 @@ class OfflineAudioUnitTest {
                     status = OfflineTaskStatus.RUNNING.name
                 )
             )
-            assertEquals(1, mgr.recoverAfterRestart())
+            assertEquals(1, mgr.recoverAfterRestart(autoResume = false))
             assertEquals(OfflineTaskStatus.QUEUED.name, db.offlineAudioDao().getTask("stuck_run")!!.status)
 
             // Turn Wi-Fi on -> fails first time -> retryFailedTasks succeeds
