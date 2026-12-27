@@ -160,6 +160,13 @@ class TtsPlaybackController(
     var activeOfflineChapter: com.example.audio.offline.ResolvedOfflineChapter? = null
         private set
 
+    fun getActiveProtectedPaths(): Set<String> {
+        val out = HashSet<String>()
+        activeResolvedAudio?.audioFile?.absolutePath?.let { out.add(it) }
+        activeOfflineChapter?.directory?.absolutePath?.let { out.add(it) }
+        return out
+    }
+
     internal var offlinePlaybackInterceptorForTest: ((chapterIndex: Int, packageKey: String, chunks: List<com.example.audio.offline.OfflineChunkManifest>, startChunkIndex: Int, offsetMs: Long) -> Boolean)? = null
 
     internal var auditionExecutorForTest: (suspend (String, AppPreferences) -> Result<String>)? = null
@@ -804,6 +811,106 @@ class TtsPlaybackController(
         activeResolvedAudio = null
         lastSavedParagraph = -1
         lastSavedChapterSecond = -1L
+
+        // Tier 0 (PRE-NETWORK): Check verified persistent offline package BEFORE calling repository.loadChapterContent()
+        // so zero remote content / silent prefetch / metadata / audio calls occur on cold-start offline playback.
+        val earlyPrefs = repository.preferences.preferencesFlow.first()
+        val earlyIsMv = earlyPrefs.multiVoiceConfig.isEnabledForBook(bookId)
+        val earlyOfflinePkg = offlineAudioManager?.resolveReadyPackageByChapter(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            prefs = earlyPrefs,
+            isMultiVoice = earlyIsMv
+        )
+        if (earlyOfflinePkg != null && myVersion == playbackLoadVersion.get()) {
+            val manifestParas = earlyOfflinePkg.manifest.rawParagraphs.ifEmpty {
+                val localRaw = earlyOfflinePkg.manifest.rawContentText.ifBlank {
+                    repository.getBookById(bookId)?.let {
+                        null
+                    }.orEmpty()
+                }
+                TextSegmenter.splitParagraphs(localRaw)
+            }
+            if (manifestParas.isNotEmpty()) {
+                val preparedOffline = withContext(Dispatchers.Default) {
+                    speechTextPipeline.prepareChapter(
+                        rawTitle = earlyOfflinePkg.manifest.chapterTitle,
+                        rawParagraphs = manifestParas,
+                        config = earlyPrefs.textCleanupConfig,
+                        bookId = bookId,
+                        pronunciationConfig = earlyPrefs.pronunciationConfig,
+                        segmentationConfig = earlyPrefs.smartSegmentationConfig
+                    )
+                }
+                if (myVersion != playbackLoadVersion.get()) return
+                activeOfflineChapter = earlyOfflinePkg
+                activeRawTitle = earlyOfflinePkg.manifest.chapterTitle
+                activePreparedChapter = preparedOffline
+                activeChapterContentHash = earlyOfflinePkg.entity.rawContentHash
+                activeSpokenContentHash = earlyOfflinePkg.entity.spokenContentHash
+                val maxParaIdx = (manifestParas.size - 1).coerceAtLeast(0)
+                val expectedIdentity = "offline|${earlyOfflinePkg.entity.packageKey}"
+                val progKey = chapterProgressKey(bookId, chapterIndex)
+                val cached = chapterProgressCache[progKey]?.takeIf {
+                    it.contentHash == activeChapterContentHash && it.playbackSource == expectedIdentity
+                }
+                val initialPara = (explicitStartParagraph ?: cached?.paragraphIndex ?: fallbackParagraph).coerceIn(0, maxParaIdx)
+                val allCues = earlyOfflinePkg.allCues()
+                val totalDur = earlyOfflinePkg.manifest.chunks.sumOf { it.estimatedDurationMs.coerceAtLeast(100L) }
+                val timeline = ChapterTimelineAligner.buildTimeline(
+                    chapterTitle = earlyOfflinePkg.manifest.chapterTitle,
+                    paragraphs = manifestParas,
+                    cues = allCues,
+                    durationMs = totalDur
+                )
+                currentTimeline = timeline
+                val startMs = when {
+                    explicitStartParagraph != null -> timeline.segments.firstOrNull { it.paragraphIndex >= initialPara }?.startMs ?: 0L
+                    cached != null -> cached.positionMs.coerceIn(0L, totalDur)
+                    else -> 0L
+                }
+                val startSeg = timeline.segments.lastOrNull { it.startMs <= startMs } ?: timeline.segments.firstOrNull()
+                val initPara = startSeg?.paragraphIndex?.coerceIn(0, maxParaIdx) ?: initialPara
+                val durations = earlyOfflinePkg.manifest.chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
+                val (startChunkIdx, offsetInChunkMs) = EdgeChapterPlanner.locatePosition(durations, startMs)
+                activeTimelineIdentity = expectedIdentity
+                val book = repository.getBookById(bookId)
+                _state.update {
+                    it.copy(
+                        isActive = true,
+                        bookId = bookId,
+                        chapterIndex = chapterIndex,
+                        chapterTitle = earlyOfflinePkg.manifest.chapterTitle,
+                        totalChapters = book?.totalChapters ?: it.totalChapters,
+                        paragraphs = manifestParas,
+                        playbackMode = AudioPlaybackMode.CHAPTER_AUDIO,
+                        isCraftChapterAudio = false,
+                        isExactTimelineAligned = allCues.isNotEmpty(),
+                        currentParagraphIndex = initPara,
+                        activeHighlightStart = startSeg?.charStartInParagraph ?: 0,
+                        activeHighlightEnd = startSeg?.charEndInParagraph ?: (manifestParas.getOrNull(initPara)?.length ?: 0),
+                        audioPositionMs = startMs,
+                        audioDurationMs = totalDur,
+                        isPlaying = autoStart,
+                        isBuffering = false,
+                        activeSourceBadge = if (earlyIsMv) "离线多角色听书（免流量）" else "离线听书（免流量）",
+                        multiVoiceActive = earlyIsMv,
+                        activeSpeakerName = if (earlyIsMv) "多角色" else null,
+                        errorMessage = null
+                    )
+                }
+                val intercepted = offlinePlaybackInterceptorForTest?.invoke(
+                    chapterIndex,
+                    earlyOfflinePkg.entity.packageKey,
+                    earlyOfflinePkg.manifest.chunks,
+                    startChunkIdx,
+                    offsetInChunkMs
+                ) == true
+                if (intercepted) return
+                playOfflineChunk(earlyOfflinePkg, startChunkIdx, offsetInChunkMs, earlyPrefs.ttsSpeechRate, totalDur)
+                return
+            }
+        }
 
         val result = repository.loadChapterContent(bookId, chapterIndex)
         if (myVersion != playbackLoadVersion.get()) return

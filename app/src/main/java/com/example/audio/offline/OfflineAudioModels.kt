@@ -57,6 +57,8 @@ data class OfflineAudioManifest(
     val speechPitch: Int,
     val plannerVersion: String,
     val chunks: List<OfflineChunkManifest>,
+    val rawParagraphs: List<String> = emptyList(),
+    val rawContentText: String = "",
     val multiVoiceRoleMapJson: String? = null,
     val createdAt: Long = System.currentTimeMillis()
 )

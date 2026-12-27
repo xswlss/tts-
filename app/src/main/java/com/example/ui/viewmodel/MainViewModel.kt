@@ -159,31 +159,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _cacheBreakdown = MutableStateFlow(com.example.audio.offline.CacheBreakdown())
     val cacheBreakdown: StateFlow<com.example.audio.offline.CacheBreakdown> = _cacheBreakdown.asStateFlow()
 
-    val offlineAudioManager: com.example.audio.offline.OfflineAudioManager by lazy {
-        com.example.audio.offline.OfflineAudioManager(
-            context = app.applicationContext,
-            database = app.database,
-            preferences = repository.preferences,
-            chunkSynthesizer = { chunk, voiceId, prefs ->
-                playbackController.engineManager.synthesizeChunkForOffline(chunk, voiceId, prefs)
-            }
-        ).also { mgr ->
-            playbackController.offlineAudioManager = mgr
-            viewModelScope.launch { mgr.recoverAfterRestart() }
-        }
-    }
+    val offlineAudioManager: com.example.audio.offline.OfflineAudioManager = app.offlineAudioManager
 
-    val offlineTasks: StateFlow<List<com.example.data.local.OfflineDownloadTaskEntity>> by lazy {
+    val offlineTasks: StateFlow<List<com.example.data.local.OfflineDownloadTaskEntity>> =
         offlineAudioManager.tasksFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    }
 
-    val offlinePackages: StateFlow<List<com.example.data.local.OfflineAudioPackageEntity>> by lazy {
+    val offlinePackages: StateFlow<List<com.example.data.local.OfflineAudioPackageEntity>> =
         offlineAudioManager.packagesFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    }
 
-    val isOfflineQueuePaused: StateFlow<Boolean> by lazy {
-        offlineAudioManager.isPaused
-    }
+    val isOfflineQueuePaused: StateFlow<Boolean> = offlineAudioManager.isPaused
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
@@ -1006,11 +990,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearLocalCaches() {
         viewModelScope.launch {
-            repository.clearTemporaryCaches()
+            val protectedPaths = playbackController.getActiveProtectedPaths() + offlineAudioManager.getActiveProtectedPaths()
+            repository.clearTemporaryCaches(protectedPaths)
             val bd = repository.calculateCacheBreakdown()
             _cacheBreakdown.value = bd
             _cacheSizeBytes.value = bd.temporaryTotalBytes
-            _snackbarMessage.value = "临时缓存已清理（离线听书文件已保留）"
+            _snackbarMessage.value = "临时缓存已清理（离线听书与在播文件已保留）"
         }
     }
 
@@ -1395,34 +1380,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    val multiVoiceOrchestrator: com.example.audio.multivoice.MultiVoiceOrchestrator by lazy {
-        com.example.audio.multivoice.MultiVoiceOrchestrator(
-            multiVoiceDao = app.database.multiVoiceDao(),
-            aiClient = com.example.audio.multivoice.AiSpeakerAttributionClient(
-                authProvider = {
-                    val cfg = runCatching { app.agentConfigStore.config.value }.getOrNull() ?: return@AiSpeakerAttributionClient null
-                    val key = cfg.apiKey.trim()
-                    if (key.isEmpty()) null
-                    else com.example.audio.multivoice.AiProviderAuth(
-                        baseUrl = cfg.baseUrl.trim(),
-                        apiKey = key,
-                        model = cfg.model.trim()
-                    )
-                }
-            )
-        ).also { orch ->
-            offlineAudioManager.multiVoicePlanHook = { bookId, chIdx, rawTitle, rawParas, prefs ->
-                if (!prefs.multiVoiceConfig.isEnabledForBook(bookId)) {
-                    Triple(emptyList(), emptyMap(), null)
-                } else {
-                    val hash = com.example.data.local.ChapterContentFingerprint.compute(rawParas.joinToString("\n")).orEmpty()
-                    val mv = orch.prepareChapterPlan(bookId, rawTitle, rawParas, hash, prefs)
-                    val payload = com.example.audio.multivoice.MultiVoiceChapterPlanner.toOfflineHookPayload(mv.chunks, prefs.edgeTtsRatePercent)
-                    Triple(payload.first, payload.second, payload.third)
-                }
-            }
-        }
-    }
+    val multiVoiceOrchestrator: com.example.audio.multivoice.MultiVoiceOrchestrator = app.multiVoiceOrchestrator
 
     fun updateMultiVoiceConfig(config: com.example.audio.multivoice.MultiVoiceConfig) {
         viewModelScope.launch {
