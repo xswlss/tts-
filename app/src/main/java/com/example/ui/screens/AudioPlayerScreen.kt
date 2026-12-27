@@ -301,6 +301,38 @@ fun AudioPlayerScreen(
             }
         }
 
+        // Current speaker indicator & one-tap single-voice switch when multi-voice is active
+        if (state.multiVoiceActive && !state.activeSpeakerName.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color.White.copy(alpha = 0.14f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .testTag("player_multivoice_speaker_badge")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "当前角色：${state.activeSpeakerName}",
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            controller.switchToRealtimeCleanupPlayback(replayNow = true)
+                        }
+                    ) {
+                        Text("切实时单声", color = MewcpBellGold, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         // Notice banner when cloud craft audio cannot be cleaned directly
         state.cloudAudioCleanupNotice?.let { notice ->
             Surface(

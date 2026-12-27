@@ -1020,6 +1020,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun enqueueOfflineRange(bookId: String, startInclusive: Int, endInclusive: Int, wifiOnly: Boolean) {
+        viewModelScope.launch {
+            offlineAudioManager.enqueueRange(bookId, startInclusive, endInclusive, wifiOnly)
+            _snackbarMessage.value = "已将第 ${startInclusive + 1}–${endInclusive + 1} 章加入离线队列"
+        }
+    }
+
+    fun cancelOfflineTask(taskId: String) {
+        viewModelScope.launch {
+            offlineAudioManager.cancelTask(taskId)
+            _snackbarMessage.value = "已取消离线任务"
+        }
+    }
+
+    fun setMultiVoiceBookEnabled(bookId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val next = prefs.value.multiVoiceConfig.withBookEnabled(bookId, enabled)
+            repository.preferences.updateMultiVoiceConfig(next)
+            _snackbarMessage.value = if (enabled) "已在本书启用多角色朗读" else "已切回单音色朗读"
+        }
+    }
+
     fun toggleOfflineQueuePause() {
         viewModelScope.launch {
             if (offlineAudioManager.isPaused.value) {

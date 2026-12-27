@@ -228,6 +228,14 @@ fun OfflineAudioScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (task.status == OfflineTaskStatus.FAILED.name) MaterialTheme.colorScheme.error else TomatoRed
                             )
+                            if (task.status == OfflineTaskStatus.QUEUED.name ||
+                                task.status == OfflineTaskStatus.RUNNING.name ||
+                                task.status == OfflineTaskStatus.PAUSED.name
+                            ) {
+                                TextButton(onClick = { viewModel.cancelOfflineTask(task.taskId) }) {
+                                    Text("取消", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
                         }
                         if (task.progressTotal > 0) {
                             LinearProgressIndicator(
