@@ -1120,15 +1120,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteOfflinePackage(packageKey: String) {
         viewModelScope.launch {
-            offlineAudioManager.deleteOfflinePackage(packageKey)
+            val protectedPaths = playbackController.getActiveProtectedPaths() + offlineAudioManager.getActiveProtectedPaths()
+            offlineAudioManager.deleteOfflinePackage(packageKey, protectedPaths = protectedPaths)
             refreshCacheSize()
         }
     }
 
     fun deleteOfflineAudioForBook(bookId: String) {
         viewModelScope.launch {
-            offlineAudioManager.deleteOfflineAudioForBook(bookId)
+            val protectedPaths = playbackController.getActiveProtectedPaths() + offlineAudioManager.getActiveProtectedPaths()
+            offlineAudioManager.deleteOfflineAudioForBook(bookId, protectedPaths = protectedPaths)
             refreshCacheSize()
+        }
+    }
+
+    fun saveAuthorizedCraftAudioOffline(bookId: String, chapterIndex: Int) {
+        viewModelScope.launch {
+            val res = offlineAudioManager.saveAuthorizedCraftAudioOffline(bookId, chapterIndex, prefs.value)
+            if (res.isSuccess) {
+                refreshCacheSize()
+            }
         }
     }
 
@@ -1522,7 +1533,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetMultiVoiceRoles(bookId: String) {
         viewModelScope.launch {
             multiVoiceOrchestrator.resetBookRoles(bookId, prefs.value.multiVoiceConfig)
+            playbackController.invalidateMultiVoicePlanCache()
             _snackbarMessage.value = "已重置本书角色表"
+        }
+    }
+
+    suspend fun loadCurrentChapterMultiVoiceUtterances(
+        bookId: String,
+        chapterIndex: Int
+    ): Pair<String, List<com.example.audio.multivoice.MultiVoiceUtterance>> {
+        val ch = repository.getLocalChapterOnly(bookId, chapterIndex) ?: return "" to emptyList()
+        val body = ch.content.orEmpty()
+        if (body.isBlank()) return "" to emptyList()
+        val paras = com.example.data.parser.TextSegmenter.splitParagraphs(body)
+        val hash = com.example.data.local.ChapterContentFingerprint.compute(body).orEmpty()
+        val plan = multiVoiceOrchestrator.prepareChapterPlan(
+            bookId = bookId,
+            rawTitle = ch.title,
+            rawParagraphs = paras,
+            chapterHash = hash,
+            prefs = prefs.value
+        )
+        return hash to plan.utterances
+    }
+
+    fun setManualSpeakerOverride(
+        bookId: String,
+        chapterHash: String,
+        segmentId: Int,
+        roleId: String
+    ) {
+        if (chapterHash.isBlank()) return
+        viewModelScope.launch {
+            multiVoiceOrchestrator.setManualOverride(
+                bookId = bookId,
+                chapterHash = chapterHash,
+                config = prefs.value.multiVoiceConfig,
+                segmentId = segmentId,
+                roleId = roleId
+            )
+            playbackController.invalidateMultiVoicePlanCache()
+            _snackbarMessage.value = "已更新单句说话人"
         }
     }
 

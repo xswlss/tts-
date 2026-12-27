@@ -71,6 +71,9 @@ fun OfflineAudioScreen(
 
     var wifiOnly by remember { mutableStateOf(true) }
     var showEnqueueConfirm by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var showRangeDialog by remember { mutableStateOf(false) }
+    var rangeStartText by remember { mutableStateOf("1") }
+    var rangeEndText by remember { mutableStateOf("10") }
 
     LaunchedEffect(Unit) {
         viewModel.refreshCacheSize()
@@ -154,11 +157,25 @@ fun OfflineAudioScreen(
                                     onClick = { showEnqueueConfirm = "next" to 5 },
                                     modifier = Modifier.weight(1f)
                                 ) { Text("后 5 章") }
+                                OutlinedButton(
+                                    onClick = {
+                                        rangeStartText = (audioState.chapterIndex + 1).toString()
+                                        rangeEndText = (audioState.chapterIndex + 10).coerceAtMost(audioState.totalChapters.coerceAtLeast(1)).toString()
+                                        showRangeDialog = true
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("范围") }
                                 Button(
                                     onClick = { showEnqueueConfirm = "book" to audioState.totalChapters.coerceAtLeast(1) },
                                     colors = ButtonDefaults.buttonColors(containerColor = TomatoRed),
                                     modifier = Modifier.weight(1f)
-                                ) { Text("整本书") }
+                                ) { Text("整本") }
+                            }
+                            if (audioState.isCraftChapterAudio) {
+                                OutlinedButton(
+                                    onClick = { viewModel.saveAuthorizedCraftAudioOffline(audioState.bookId, audioState.chapterIndex) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("保存当前精制音频到离线") }
                             }
                         }
                     }
@@ -333,6 +350,45 @@ fun OfflineAudioScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showEnqueueConfirm = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showRangeDialog) {
+        val maxCh = audioState.totalChapters.coerceAtLeast(1)
+        AlertDialog(
+            onDismissRequest = { showRangeDialog = false },
+            title = { Text("指定章节范围离线") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = rangeStartText,
+                        onValueChange = { rangeStartText = it.filter(Char::isDigit) },
+                        label = { Text("起始章 (1-$maxCh)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    androidx.compose.material3.OutlinedTextField(
+                        value = rangeEndText,
+                        onValueChange = { rangeEndText = it.filter(Char::isDigit) },
+                        label = { Text("结束章 (1-$maxCh)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val sIdx = ((rangeStartText.toIntOrNull() ?: 1).coerceIn(1, maxCh)) - 1
+                        val eIdx = ((rangeEndText.toIntOrNull() ?: (sIdx + 1)).coerceIn(sIdx + 1, maxCh)) - 1
+                        viewModel.enqueueOfflineRange(audioState.bookId, sIdx, eIdx, wifiOnly)
+                        showRangeDialog = false
+                    }
+                ) { Text("加入队列", color = TomatoRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRangeDialog = false }) { Text("取消") }
             }
         )
     }

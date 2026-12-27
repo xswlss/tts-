@@ -74,9 +74,25 @@ fun MultiVoiceSettingsScreen(
     var roles by remember { mutableStateOf<List<VoiceRoleProfile>>(emptyList()) }
     var editingRole by remember { mutableStateOf<VoiceRoleProfile?>(null) }
     var showResetConfirm by remember { mutableStateOf(false) }
+    var showAddRoleDialog by remember { mutableStateOf(false) }
+    var newRoleName by remember { mutableStateOf("") }
+    var newRoleVoiceId by remember { mutableStateOf(ROLE_VOICE_OPTIONS.first().first) }
+    var renameText by remember { mutableStateOf("") }
+    var aliasText by remember { mutableStateOf("") }
+    var currentChapterHash by remember { mutableStateOf("") }
+    var dialogueUtterances by remember { mutableStateOf<List<com.example.audio.multivoice.MultiVoiceUtterance>>(emptyList()) }
+    var overridingUtterance by remember { mutableStateOf<com.example.audio.multivoice.MultiVoiceUtterance?>(null) }
 
-    LaunchedEffect(activeBookId, config) {
+    LaunchedEffect(activeBookId, audioState.chapterIndex, config) {
         roles = viewModel.loadMultiVoiceRoles(activeBookId)
+        if (audioState.bookId.isNotBlank()) {
+            val (hash, utts) = viewModel.loadCurrentChapterMultiVoiceUtterances(activeBookId, audioState.chapterIndex)
+            currentChapterHash = hash
+            dialogueUtterances = utts.filter { it.isDialogue }.take(30)
+        } else {
+            currentChapterHash = ""
+            dialogueUtterances = emptyList()
+        }
     }
 
     Scaffold(
@@ -182,7 +198,23 @@ fun MultiVoiceSettingsScreen(
 
             // 3. Roles & Voices
             item {
-                Text("本书角色音色表 (${roles.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "本书角色音色表 (${roles.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = {
+                        newRoleName = ""
+                        showAddRoleDialog = true
+                    }) {
+                        Text("添加角色", color = TomatoRed, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
 
             items(roles, key = { it.roleId }) { role ->
@@ -210,8 +242,54 @@ fun MultiVoiceSettingsScreen(
                             Icon(Icons.Filled.PlayArrow, contentDescription = "试听", tint = TomatoRed)
                         }
                         Spacer(Modifier.width(4.dp))
-                        OutlinedButton(onClick = { editingRole = role }) {
-                            Text("音色")
+                        OutlinedButton(onClick = {
+                            renameText = role.canonicalName
+                            aliasText = ""
+                            editingRole = role
+                        }) {
+                            Text("管理")
+                        }
+                    }
+                }
+            }
+
+            if (dialogueUtterances.isNotEmpty() && currentChapterHash.isNotBlank()) {
+                item {
+                    Text(
+                        "当前章节对白角色纠错 (${dialogueUtterances.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+                items(dialogueUtterances, key = { it.segment.segmentIndex }) { utt ->
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = utt.segment.text.take(40),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2
+                                )
+                                Text(
+                                    text = "当前：${utt.speakerName}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TomatoRed
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(onClick = { overridingUtterance = utt }) {
+                                Text("改角色")
+                            }
                         }
                     }
                 }
@@ -223,9 +301,51 @@ fun MultiVoiceSettingsScreen(
     if (target != null) {
         AlertDialog(
             onDismissRequest = { editingRole = null },
-            title = { Text("选择「${target.canonicalName}」音色") },
+            title = { Text("管理「${target.canonicalName}」") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!target.isNarrator && !target.isUnknownDialogue) {
+                        androidx.compose.material3.OutlinedTextField(
+                            value = renameText,
+                            onValueChange = { renameText = it },
+                            label = { Text("重命名角色") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        TextButton(
+                            onClick = {
+                                val clean = renameText.trim()
+                                if (clean.isNotEmpty() && clean != target.canonicalName) {
+                                    viewModel.renameMultiVoiceRole(activeBookId, target.roleId, clean)
+                                    roles = roles.map { if (it.roleId == target.roleId) it.copy(canonicalName = clean) else it }
+                                    editingRole = target.copy(canonicalName = clean)
+                                }
+                            },
+                            modifier = Modifier.align(Alignment.End)
+                        ) { Text("保存新名称", color = TomatoRed) }
+                    }
+                    androidx.compose.material3.OutlinedTextField(
+                        value = aliasText,
+                        onValueChange = { aliasText = it },
+                        label = { Text("合并别名（如：小舟）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    TextButton(
+                        onClick = {
+                            val clean = aliasText.trim()
+                            if (clean.isNotEmpty()) {
+                                viewModel.mergeMultiVoiceAlias(activeBookId, target.roleId, clean)
+                                roles = roles.map {
+                                    if (it.roleId == target.roleId && clean !in it.aliases) {
+                                        it.copy(aliases = it.aliases + clean)
+                                    } else it
+                                }
+                                aliasText = ""
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.End)
+                    ) { Text("添加别名", color = TomatoRed) }
                     ROLE_VOICE_OPTIONS.forEach { (voiceId, label) ->
                         TextButton(
                             onClick = {
@@ -249,6 +369,49 @@ fun MultiVoiceSettingsScreen(
         )
     }
 
+    if (showAddRoleDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddRoleDialog = false },
+            title = { Text("添加角色") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = newRoleName,
+                        onValueChange = { newRoleName = it },
+                        label = { Text("角色名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    ROLE_VOICE_OPTIONS.forEach { (voiceId, label) ->
+                        TextButton(
+                            onClick = { newRoleVoiceId = voiceId },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (newRoleVoiceId == voiceId) "✓ $label" else label,
+                                color = if (newRoleVoiceId == voiceId) TomatoRed else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val clean = newRoleName.trim()
+                        if (clean.isNotEmpty()) {
+                            viewModel.addMultiVoiceRole(activeBookId, clean, newRoleVoiceId)
+                            showAddRoleDialog = false
+                        }
+                    }
+                ) { Text("添加", color = TomatoRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddRoleDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
     if (showResetConfirm) {
         AlertDialog(
             onDismissRequest = { showResetConfirm = false },
@@ -264,6 +427,50 @@ fun MultiVoiceSettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showResetConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
+    val targetUtt = overridingUtterance
+    if (targetUtt != null && currentChapterHash.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = { overridingUtterance = null },
+            title = { Text("指定本句说话人") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = targetUtt.segment.text.take(60),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    roles.forEach { role ->
+                        TextButton(
+                            onClick = {
+                                viewModel.setManualSpeakerOverride(
+                                    bookId = activeBookId,
+                                    chapterHash = currentChapterHash,
+                                    segmentId = targetUtt.segment.segmentIndex,
+                                    roleId = role.roleId
+                                )
+                                dialogueUtterances = dialogueUtterances.map {
+                                    if (it.segment.segmentIndex == targetUtt.segment.segmentIndex) {
+                                        it.copy(roleId = role.roleId, speakerName = role.canonicalName, voiceId = role.voiceId)
+                                    } else it
+                                }
+                                overridingUtterance = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (targetUtt.roleId == role.roleId) "✓ ${role.canonicalName}" else role.canonicalName,
+                                color = if (targetUtt.roleId == role.roleId) TomatoRed else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { overridingUtterance = null }) { Text("关闭") }
             }
         )
     }

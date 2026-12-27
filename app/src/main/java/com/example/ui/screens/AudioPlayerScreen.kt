@@ -324,10 +324,10 @@ fun AudioPlayerScreen(
                     )
                     TextButton(
                         onClick = {
-                            controller.switchToRealtimeCleanupPlayback(replayNow = true)
+                            controller.switchToSingleVoice()
                         }
                     ) {
-                        Text("切实时单声", color = MewcpBellGold, fontWeight = FontWeight.Bold)
+                        Text("切回单音色", color = MewcpBellGold, fontWeight = FontWeight.Bold)
                     }
                 }
             }
