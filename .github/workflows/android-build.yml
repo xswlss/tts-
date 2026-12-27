@@ -69,7 +69,10 @@ jobs:
           test -f app/src/main/assets/vits-icefall-zh-aishell3/model.onnx
           test -f app/src/main/assets/vits-icefall-zh-aishell3/lexicon.txt
           test -f app/src/main/assets/vits-icefall-zh-aishell3/tokens.txt
-          test -f app/src/main/assets/vits-icefall-zh-aishell3/rule.far
+          test -f app/src/main/assets/vits-icefall-zh-aishell3/date.fst
+          test -f app/src/main/assets/vits-icefall-zh-aishell3/number.fst
+          test -f app/src/main/assets/vits-icefall-zh-aishell3/phone.fst
+          test -f app/src/main/assets/vits-icefall-zh-aishell3/new_heteronym.fst
           ls -lh app/libs/sherpa-onnx-2.0.4.aar app/src/main/assets/vits-icefall-zh-aishell3/
 
       - name: Setup Gradle
