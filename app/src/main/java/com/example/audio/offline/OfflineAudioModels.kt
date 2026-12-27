@@ -180,22 +180,60 @@ object OfflineAudioStorage {
         }
     }
 
+    @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS")
     fun readManifest(manifestFile: File): OfflineAudioManifest? {
         if (!manifestFile.exists() || manifestFile.length() == 0L) return null
         return runCatching {
-            gson.fromJson(manifestFile.readText(Charsets.UTF_8), OfflineAudioManifest::class.java)
+            val raw = gson.fromJson(manifestFile.readText(Charsets.UTF_8), OfflineAudioManifest::class.java)
+                ?: return null
+            val rawChunks = (raw.chunks ?: emptyList()).map { ch ->
+                ch.copy(
+                    fileName = ch.fileName ?: "",
+                    sha256 = ch.sha256 ?: "",
+                    text = ch.text ?: "",
+                    voiceId = ch.voiceId ?: "",
+                    paragraphIndices = ch.paragraphIndices ?: emptyList(),
+                    cues = ch.cues ?: emptyList()
+                )
+            }
+            val sortedChunks = rawChunks.sortedBy { it.chunkIndex }
+            val normalizedParagraphs = when {
+                raw.rawParagraphs != null && raw.rawParagraphs.isNotEmpty() -> raw.rawParagraphs
+                sortedChunks.isNotEmpty() -> sortedChunks.map { it.text }
+                else -> emptyList()
+            }
+            val normalizedContentText = when {
+                !raw.rawContentText.isNullOrEmpty() -> raw.rawContentText
+                normalizedParagraphs.isNotEmpty() -> normalizedParagraphs.joinToString("\n")
+                else -> ""
+            }
+            raw.copy(
+                packageKey = raw.packageKey ?: "",
+                bookId = raw.bookId ?: "",
+                chapterTitle = raw.chapterTitle ?: "",
+                rawContentHash = raw.rawContentHash ?: "",
+                spokenContentHash = raw.spokenContentHash ?: "",
+                engineType = raw.engineType ?: "",
+                voiceId = raw.voiceId ?: "",
+                plannerVersion = raw.plannerVersion ?: "",
+                chunks = sortedChunks,
+                rawParagraphs = normalizedParagraphs,
+                rawContentText = normalizedContentText
+            )
         }.getOrNull()
     }
 
     fun verifyPackage(dir: File, expectedChunkCount: Int? = null): OfflineVerificationResult {
-        val manifest = readManifest(manifestFile(dir))
+        val rawManifest = readManifest(manifestFile(dir))
             ?: return OfflineVerificationResult(
                 isComplete = false,
                 validChunks = emptyList(),
                 missingOrCorruptChunks = if (expectedChunkCount != null) (0 until expectedChunkCount).toList() else listOf(0),
                 manifest = null
             )
-        if (manifest.chunks.isEmpty()) {
+        val sortedChunks = rawManifest.chunks.sortedBy { it.chunkIndex }
+        val manifest = rawManifest.copy(chunks = sortedChunks)
+        if (sortedChunks.isEmpty()) {
             return OfflineVerificationResult(
                 isComplete = false,
                 validChunks = emptyList(),
@@ -203,18 +241,27 @@ object OfflineAudioStorage {
                 manifest = manifest
             )
         }
-        val targetCount = expectedChunkCount ?: manifest.chunks.size
+        val targetCount = expectedChunkCount ?: sortedChunks.size
         val seenIndices = HashSet<Int>()
         val duplicateIndices = HashSet<Int>()
-        val valid = ArrayList<Int>(manifest.chunks.size)
+        val valid = ArrayList<Int>(sortedChunks.size)
         val bad = linkedSetOf<Int>()
-        for (chunk in manifest.chunks) {
+        var prevCueStartMs = 0L
+        for (chunk in sortedChunks) {
             if (!seenIndices.add(chunk.chunkIndex)) {
                 duplicateIndices.add(chunk.chunkIndex)
                 bad.add(chunk.chunkIndex)
                 continue
             }
-            val cuesMonotonic = chunk.cues.all { it.endMs >= it.startMs }
+            var cuesMonotonic = true
+            var chunkLastStartMs = prevCueStartMs
+            for (cue in chunk.cues) {
+                if (cue.startMs < 0L || cue.endMs < cue.startMs || cue.startMs < chunkLastStartMs) {
+                    cuesMonotonic = false
+                    break
+                }
+                chunkLastStartMs = cue.startMs
+            }
             val f = File(dir, chunk.fileName)
             val ok = f.exists() &&
                 f.length() == chunk.byteLength &&
@@ -223,6 +270,7 @@ object OfflineAudioStorage {
                 runCatching { sha256Hex(f) == chunk.sha256 }.getOrDefault(false)
             if (ok) {
                 valid.add(chunk.chunkIndex)
+                prevCueStartMs = chunkLastStartMs
             } else {
                 bad.add(chunk.chunkIndex)
             }
@@ -233,7 +281,7 @@ object OfflineAudioStorage {
                 bad.add(expectedIdx)
             }
         }
-        val countMismatch = manifest.chunks.size != targetCount
+        val countMismatch = sortedChunks.size != targetCount
         return OfflineVerificationResult(
             isComplete = bad.isEmpty() && duplicateIndices.isEmpty() && !countMismatch,
             validChunks = valid,

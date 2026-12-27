@@ -40,9 +40,16 @@ class SmartSegmentationEngine {
                     segText.contains('『') || segText.contains('』')
                 val prosodyHint = resolveProsodyHint(segText, isDialogue, isParaEnd, config.prosodyStyle)
                 val pauseMs = resolvePauseMs(segText, isDialogue, isParaEnd, config.pauseStrength, config.prosodyStyle)
+                val subStarts = if (s >= 0 && e <= tracked.rawStarts.size && e > s) {
+                    tracked.rawStarts.copyOfRange(s, e)
+                } else null
+                val subEnds = if (s >= 0 && e <= tracked.rawEnds.size && e > s) {
+                    tracked.rawEnds.copyOfRange(s, e)
+                } else null
+                val idx = out.size
                 out.add(
                     SpokenUtteranceSegment(
-                        segmentIndex = out.size,
+                        segmentIndex = idx,
                         rawParagraphIndex = entry.rawIndex,
                         spokenStartInParagraph = s,
                         spokenEndInParagraph = e,
@@ -52,7 +59,10 @@ class SmartSegmentationEngine {
                         isParagraphEnd = isParaEnd,
                         isDialogue = isDialogue,
                         pauseAfterMs = pauseMs,
-                        prosodyHint = prosodyHint
+                        prosodyHint = prosodyHint,
+                        originSegmentIndex = idx,
+                        charRawStarts = subStarts,
+                        charRawEnds = subEnds
                     )
                 )
             }

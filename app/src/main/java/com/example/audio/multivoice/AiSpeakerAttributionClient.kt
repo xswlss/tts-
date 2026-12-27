@@ -136,7 +136,7 @@ class AiSpeakerAttributionClient(
             return@withContext AiAttributionResponse(false, fallbackReason = "AI 请求失败：${err.message ?: "网络异常"}，已回退本地规则")
         }
 
-        validateAndParseResponse(responseJson, segments)
+        validateAndParseResponse(responseJson, scopedSegments)
     }
 
     internal fun validateAndParseResponse(

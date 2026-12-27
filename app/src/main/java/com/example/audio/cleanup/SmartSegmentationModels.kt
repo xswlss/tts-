@@ -89,8 +89,48 @@ data class SpokenUtteranceSegment(
     val isParagraphEnd: Boolean,
     val isDialogue: Boolean,
     val pauseAfterMs: Int,
-    val prosodyHint: String = "normal" // "normal" | "dialogue" | "narrative_break" | "exclaim" | "question"
-)
+    val prosodyHint: String = "normal", // "normal" | "dialogue" | "narrative_break" | "exclaim" | "question"
+    val originSegmentIndex: Int = segmentIndex,
+    val charRawStarts: IntArray? = null,
+    val charRawEnds: IntArray? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SpokenUtteranceSegment) return false
+        return segmentIndex == other.segmentIndex &&
+            rawParagraphIndex == other.rawParagraphIndex &&
+            spokenStartInParagraph == other.spokenStartInParagraph &&
+            spokenEndInParagraph == other.spokenEndInParagraph &&
+            rawStartInParagraph == other.rawStartInParagraph &&
+            rawEndInParagraph == other.rawEndInParagraph &&
+            text == other.text &&
+            isParagraphEnd == other.isParagraphEnd &&
+            isDialogue == other.isDialogue &&
+            pauseAfterMs == other.pauseAfterMs &&
+            prosodyHint == other.prosodyHint &&
+            originSegmentIndex == other.originSegmentIndex &&
+            (charRawStarts contentEquals other.charRawStarts) &&
+            (charRawEnds contentEquals other.charRawEnds)
+    }
+
+    override fun hashCode(): Int {
+        var result = segmentIndex
+        result = 31 * result + rawParagraphIndex
+        result = 31 * result + spokenStartInParagraph
+        result = 31 * result + spokenEndInParagraph
+        result = 31 * result + rawStartInParagraph
+        result = 31 * result + rawEndInParagraph
+        result = 31 * result + text.hashCode()
+        result = 31 * result + isParagraphEnd.hashCode()
+        result = 31 * result + isDialogue.hashCode()
+        result = 31 * result + pauseAfterMs
+        result = 31 * result + prosodyHint.hashCode()
+        result = 31 * result + originSegmentIndex
+        result = 31 * result + (charRawStarts?.contentHashCode() ?: 0)
+        result = 31 * result + (charRawEnds?.contentHashCode() ?: 0)
+        return result
+    }
+}
 
 object SegmentationEngineCompatibility {
     fun supportsCustomPause(engineType: TtsEngineType): Boolean = when (engineType) {

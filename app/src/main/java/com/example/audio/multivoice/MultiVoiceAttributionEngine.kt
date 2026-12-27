@@ -38,12 +38,12 @@ class MultiVoiceAttributionEngine {
         val discoveredRoles: List<VoiceRoleProfile>
     )
 
-    private fun expandMixedNarrationAndDialogue(segments: List<SpokenUtteranceSegment>): List<SpokenUtteranceSegment> {
+    internal fun expandMixedNarrationAndDialogue(segments: List<SpokenUtteranceSegment>): List<SpokenUtteranceSegment> {
         val expanded = ArrayList<SpokenUtteranceSegment>(segments.size * 2)
         for (seg in segments) {
             val text = seg.text
             if (text.isEmpty() || !containsQuoteSpan(text)) {
-                expanded.add(seg.copy(segmentIndex = expanded.size))
+                expanded.add(seg.copy(segmentIndex = expanded.size, originSegmentIndex = seg.originSegmentIndex))
                 continue
             }
             // Split contiguous spans into strictly outside-quote narration vs inside-quote dialogue
@@ -75,32 +75,54 @@ class MultiVoiceAttributionEngine {
                 parts.add(Triple(spanStart, text.length, depth > 0 || spanIsDialogue))
             }
             if (parts.size <= 1) {
-                expanded.add(seg.copy(segmentIndex = expanded.size))
+                expanded.add(seg.copy(segmentIndex = expanded.size, originSegmentIndex = seg.originSegmentIndex))
                 continue
             }
             val rawLen = (seg.rawEndInParagraph - seg.rawStartInParagraph).coerceAtLeast(0)
+            val fullRawStarts = seg.charRawStarts
+            val fullRawEnds = seg.charRawEnds
+            val hasExactMap = fullRawStarts != null && fullRawEnds != null &&
+                fullRawStarts.size == text.length && fullRawEnds.size == text.length
             for ((ps, pe, isDiag) in parts) {
                 if (pe <= ps) continue
                 val subText = text.substring(ps, pe)
-                val relRawStart = if (text.isNotEmpty() && rawLen == text.length) {
-                    ps
-                } else if (text.isNotEmpty()) {
-                    ((ps.toDouble() / text.length) * rawLen).toInt().coerceIn(0, rawLen)
-                } else 0
-                val relRawEnd = if (text.isNotEmpty() && rawLen == text.length) {
-                    pe
-                } else if (text.isNotEmpty()) {
-                    ((pe.toDouble() / text.length) * rawLen).toInt().coerceIn(relRawStart, rawLen)
-                } else 0
+                val absRawStart: Int
+                val absRawEnd: Int
+                val subStarts: IntArray?
+                val subEnds: IntArray?
+                if (hasExactMap) {
+                    subStarts = fullRawStarts!!.copyOfRange(ps, pe)
+                    subEnds = fullRawEnds!!.copyOfRange(ps, pe)
+                    absRawStart = subStarts.first()
+                    absRawEnd = subEnds.last().coerceAtLeast(absRawStart)
+                } else {
+                    subStarts = null
+                    subEnds = null
+                    val relRawStart = if (text.isNotEmpty() && rawLen == text.length) {
+                        ps
+                    } else if (text.isNotEmpty()) {
+                        ((ps.toDouble() / text.length) * rawLen).toInt().coerceIn(0, rawLen)
+                    } else 0
+                    val relRawEnd = if (text.isNotEmpty() && rawLen == text.length) {
+                        pe
+                    } else if (text.isNotEmpty()) {
+                        ((pe.toDouble() / text.length) * rawLen).toInt().coerceIn(relRawStart, rawLen)
+                    } else 0
+                    absRawStart = seg.rawStartInParagraph + relRawStart
+                    absRawEnd = seg.rawStartInParagraph + relRawEnd
+                }
                 expanded.add(
                     seg.copy(
                         segmentIndex = expanded.size,
                         spokenStartInParagraph = seg.spokenStartInParagraph + ps,
                         spokenEndInParagraph = seg.spokenStartInParagraph + pe,
-                        rawStartInParagraph = seg.rawStartInParagraph + relRawStart,
-                        rawEndInParagraph = seg.rawStartInParagraph + relRawEnd,
+                        rawStartInParagraph = absRawStart,
+                        rawEndInParagraph = absRawEnd,
                         text = subText,
-                        isDialogue = isDiag
+                        isDialogue = isDiag,
+                        originSegmentIndex = seg.originSegmentIndex,
+                        charRawStarts = subStarts,
+                        charRawEnds = subEnds
                     )
                 )
             }
@@ -193,6 +215,7 @@ class MultiVoiceAttributionEngine {
 
             // 1. Manual override always wins (survives re-identification)
             val manualRoleId = manualOverrides[seg.segmentIndex]
+                ?: if (isDialogueSeg) manualOverrides[seg.originSegmentIndex] else null
             if (manualRoleId != null) {
                 val role = roleMap[manualRoleId] ?: unknown
                 out.add(
@@ -234,8 +257,9 @@ class MultiVoiceAttributionEngine {
                 continue
             }
 
-            // 3. Optional validated AI assignment
-            val aiPair = aiAssignments?.get(seg.segmentIndex)
+            // 3. Optional validated AI assignment (matched by pre-split originSegmentIndex first)
+            val aiPair = aiAssignments?.get(seg.originSegmentIndex)
+                ?: aiAssignments?.get(seg.segmentIndex)
             if (aiPair != null) {
                 val (aiNameOrId, aiConf) = aiPair
                 val role = roleMap[aiNameOrId]
