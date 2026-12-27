@@ -528,17 +528,32 @@ class OfflineAudioManager(
         val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
         val plannerVer = plannerVersionFor(prefs, bookId)
         val prosodySig = prosodySignatureFor(prefs)
-        val entity = database.offlineAudioDao().findReadyPackage(
-            bookId = bookId,
-            rawHash = rawHash,
-            spokenHash = spokenContentHash,
-            engineType = prefs.ttsEngineType.name,
-            voiceId = voiceId,
-            speechPitch = prefs.edgeTtsPitchHz,
-            prosodySignature = prosodySig,
-            multiVoiceSignature = if (isMultiVoice) multiVoiceSignature else "",
-            plannerVersion = plannerVer
-        ) ?: return@withContext null
+        val entity = if (isMultiVoice && multiVoiceSignature.isEmpty()) {
+            database.offlineAudioDao().getPackagesForBook(bookId)
+                .filter {
+                    it.rawContentHash == rawHash &&
+                        it.spokenContentHash == spokenContentHash &&
+                        it.engineType == prefs.ttsEngineType.name &&
+                        it.voiceId == voiceId &&
+                        it.speechPitch == prefs.edgeTtsPitchHz &&
+                        it.prosodySignature == prosodySig &&
+                        it.plannerVersion == plannerVer &&
+                        it.status == OfflinePackageStatus.READY.name
+                }
+                .maxByOrNull { it.updatedAt }
+        } else {
+            database.offlineAudioDao().findReadyPackage(
+                bookId = bookId,
+                rawHash = rawHash,
+                spokenHash = spokenContentHash,
+                engineType = prefs.ttsEngineType.name,
+                voiceId = voiceId,
+                speechPitch = prefs.edgeTtsPitchHz,
+                prosodySignature = prosodySig,
+                multiVoiceSignature = if (isMultiVoice) multiVoiceSignature else "",
+                plannerVersion = plannerVer
+            )
+        } ?: return@withContext null
 
         val dir = File(entity.directoryPath)
         val verification = OfflineAudioStorage.verifyPackage(dir, entity.chunkCount)
