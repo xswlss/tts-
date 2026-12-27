@@ -143,7 +143,8 @@ class AppDatabaseStabilityTest {
                     AppDatabase.MIGRATION_6_7,
                     AppDatabase.MIGRATION_7_8,
                     AppDatabase.MIGRATION_8_9,
-                    AppDatabase.MIGRATION_9_10
+                    AppDatabase.MIGRATION_9_10,
+                    AppDatabase.MIGRATION_10_11
                 )
                 .build()
 
@@ -308,7 +309,7 @@ class AppDatabaseStabilityTest {
 
             val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
-                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9, AppDatabase.MIGRATION_9_10)
+                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9, AppDatabase.MIGRATION_9_10, AppDatabase.MIGRATION_10_11)
                 .build()
             try {
                 val ch = migratedDb.chapterDao().getChapter("b_v2", 0)!!
@@ -354,7 +355,7 @@ class AppDatabaseStabilityTest {
             // Reopen DB and confirm v8 offline metadata persisted
             val reopened = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
-                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9, AppDatabase.MIGRATION_9_10)
+                .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9, AppDatabase.MIGRATION_9_10, AppDatabase.MIGRATION_10_11)
                 .build()
             try {
                 val loadedPkg = reopened.offlineAudioDao().getPackage("pkg_test_1")
@@ -414,7 +415,8 @@ class AppDatabaseStabilityTest {
                     AppDatabase.MIGRATION_6_7,
                     AppDatabase.MIGRATION_7_8,
                     AppDatabase.MIGRATION_8_9,
-                    AppDatabase.MIGRATION_9_10
+                    AppDatabase.MIGRATION_9_10,
+                    AppDatabase.MIGRATION_10_11
                 )
                 .build()
             try {
@@ -514,7 +516,7 @@ class AppDatabaseStabilityTest {
             // Reopen DB and verify Book A roles & offline package survived restart
             val reopened = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
-                .addMigrations(AppDatabase.MIGRATION_9_10)
+                .addMigrations(AppDatabase.MIGRATION_9_10, AppDatabase.MIGRATION_10_11)
                 .build()
             try {
                 val rolesA = reopened.multiVoiceDao().getRolesForBookOnce("bookA")

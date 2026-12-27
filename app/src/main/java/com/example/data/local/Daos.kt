@@ -80,8 +80,38 @@ interface BookDao {
     @Query("UPDATE books SET sourceType = :sourceType WHERE id = :bookId")
     suspend fun updateSourceType(bookId: String, sourceType: String)
 
+    @Query("UPDATE books SET groupId = :groupId WHERE id IN (:bookIds)")
+    suspend fun updateBooksGroup(bookIds: List<String>, groupId: String?)
+
+    @Query("UPDATE books SET groupId = NULL WHERE groupId = :groupId")
+    suspend fun clearGroupForBooks(groupId: String)
+
     @Query("SELECT COUNT(*) FROM books")
     fun observeBookCount(): Flow<Int>
+}
+
+@Dao
+interface BookGroupDao {
+    @Query("SELECT * FROM book_groups ORDER BY sortOrder ASC, updatedAt DESC, createdAt DESC")
+    fun observeAllGroups(): Flow<List<BookGroupEntity>>
+
+    @Query("SELECT * FROM book_groups ORDER BY sortOrder ASC, updatedAt DESC, createdAt DESC")
+    suspend fun getAllGroupsOnce(): List<BookGroupEntity>
+
+    @Query("SELECT * FROM book_groups WHERE id = :groupId LIMIT 1")
+    suspend fun getGroupById(groupId: String): BookGroupEntity?
+
+    @Upsert
+    suspend fun upsertGroup(group: BookGroupEntity)
+
+    @Query("UPDATE book_groups SET name = :name, updatedAt = :updatedAt WHERE id = :groupId")
+    suspend fun renameGroup(groupId: String, name: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE book_groups SET updatedAt = :updatedAt WHERE id = :groupId")
+    suspend fun touchGroup(groupId: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM book_groups WHERE id = :groupId")
+    suspend fun deleteGroupById(groupId: String)
 }
 
 data class ChapterSearchRow(

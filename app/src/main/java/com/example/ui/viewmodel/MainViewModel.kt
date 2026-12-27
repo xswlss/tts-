@@ -9,6 +9,7 @@ import com.example.BuildConfig
 import com.example.audio.AudioPlaybackState
 import com.example.data.local.AppPreferences
 import com.example.data.local.BookEntity
+import com.example.data.local.BookGroupEntity
 import com.example.data.local.ReadingActivitySessionEntity
 import com.example.data.local.TotalStatsSummary
 import com.example.data.local.TtsEngineType
@@ -45,6 +46,80 @@ data class BookshelfSortLockState(
     val lockedOrderIds: List<String> = emptyList()
 )
 
+sealed interface BookshelfShelfItem {
+    val stableKey: String
+    val sortTimestamp: Long
+
+    data class GroupItem(
+        val group: BookGroupEntity,
+        val books: List<BookEntity>,
+        override val sortTimestamp: Long
+    ) : BookshelfShelfItem {
+        override val stableKey: String get() = "group_${group.id}"
+        /** Up to 3 most recently read books in this group, ordered front-to-back. */
+        val recentCovers: List<BookEntity> get() = books.take(3)
+    }
+
+    data class SingleBookItem(
+        val book: BookEntity,
+        override val sortTimestamp: Long = book.lastReadTime
+    ) : BookshelfShelfItem {
+        override val stableKey: String get() = "book_${book.id}"
+    }
+}
+
+internal fun buildBookshelfShelfItems(
+    books: List<BookEntity>,
+    groups: List<BookGroupEntity>,
+    sortLock: BookshelfSortLockState = BookshelfSortLockState()
+): List<BookshelfShelfItem> {
+    val validGroupIds = groups.map { it.id }.toSet()
+    val groupedBooksMap = HashMap<String, MutableList<BookEntity>>()
+    val ungroupedBooks = ArrayList<BookEntity>()
+
+    for (book in books) {
+        val gid = book.groupId
+        if (gid != null && gid in validGroupIds) {
+            groupedBooksMap.getOrPut(gid) { ArrayList() }.add(book)
+        } else {
+            ungroupedBooks.add(book)
+        }
+    }
+
+    val items = ArrayList<BookshelfShelfItem>(groups.size + ungroupedBooks.size)
+    for (group in groups) {
+        val members = groupedBooksMap[group.id]
+            .orEmpty()
+            .sortedWith(compareByDescending<BookEntity> { it.lastReadTime }.thenByDescending { it.addedTime })
+        val latestTs = members.firstOrNull()?.lastReadTime ?: group.updatedAt
+        items.add(
+            BookshelfShelfItem.GroupItem(
+                group = group,
+                books = members,
+                sortTimestamp = maxOf(latestTs, group.updatedAt)
+            )
+        )
+    }
+    for (book in ungroupedBooks) {
+        items.add(BookshelfShelfItem.SingleBookItem(book = book, sortTimestamp = book.lastReadTime))
+    }
+
+    if (sortLock.isLocked && sortLock.lockedOrderIds.isNotEmpty()) {
+        val orderRank = HashMap<String, Int>(sortLock.lockedOrderIds.size)
+        sortLock.lockedOrderIds.forEachIndexed { idx, id -> orderRank[id] = idx }
+        return items.sortedWith(
+            compareBy<BookshelfShelfItem> { item ->
+                when (item) {
+                    is BookshelfShelfItem.SingleBookItem -> orderRank[item.book.id] ?: Int.MAX_VALUE
+                    is BookshelfShelfItem.GroupItem -> item.books.minOfOrNull { orderRank[it.id] ?: Int.MAX_VALUE } ?: Int.MAX_VALUE
+                }
+            }.thenByDescending { it.sortTimestamp }
+        )
+    }
+
+    return items.sortedByDescending { it.sortTimestamp }
+}
+
 data class McpUiState(
     val isRequestingAccess: Boolean = false,
     val isTesting: Boolean = false,
@@ -72,6 +147,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val books: StateFlow<List<BookEntity>> = repository.observeBooks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val bookGroups: StateFlow<List<BookGroupEntity>> = repository.observeBookGroups()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val _sortLockState = MutableStateFlow(BookshelfSortLockState())
     val sortLockState: StateFlow<BookshelfSortLockState> = _sortLockState.asStateFlow()
 
@@ -94,6 +172,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             ordered
         }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val shelfItems: StateFlow<List<BookshelfShelfItem>> = combine(books, bookGroups, _sortLockState) { allBooks, groups, lock ->
+        buildBookshelfShelfItems(allBooks, groups, lock)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val bookCount: StateFlow<Int> = repository.observeBookCount()
@@ -826,6 +908,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.deleteBooks(ids)
             _snackbarMessage.value = "已从书架移除 ${ids.size} 本书籍"
+        }
+    }
+
+    fun createBookGroupAndMove(name: String, bookIds: List<String>, onCreated: (BookGroupEntity) -> Unit = {}) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            _snackbarMessage.value = "请输入分组名称"
+            return
+        }
+        viewModelScope.launch {
+            val created = repository.createBookGroup(cleanName, bookIds)
+            _snackbarMessage.value = if (bookIds.isNotEmpty()) {
+                "已新建分组「${created.name}」并移入 ${bookIds.size} 本书籍"
+            } else {
+                "已新建分组「${created.name}」"
+            }
+            onCreated(created)
+        }
+    }
+
+    fun moveBooksToGroup(bookIds: List<String>, groupId: String?, groupName: String? = null) {
+        if (bookIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.moveBooksToGroup(bookIds, groupId)
+            _snackbarMessage.value = if (groupId != null) {
+                val label = groupName?.takeIf { it.isNotBlank() } ?: "目标分组"
+                "已将 ${bookIds.size} 本书籍移入「$label」"
+            } else {
+                "已将 ${bookIds.size} 本书籍移出分组"
+            }
+        }
+    }
+
+    fun renameBookGroup(groupId: String, newName: String) {
+        val cleanName = newName.trim()
+        if (cleanName.isEmpty()) {
+            _snackbarMessage.value = "分组名称不能为空"
+            return
+        }
+        viewModelScope.launch {
+            val ok = repository.renameBookGroup(groupId, cleanName)
+            if (ok) {
+                _snackbarMessage.value = "分组已重命名为「$cleanName」"
+            }
+        }
+    }
+
+    fun dissolveBookGroup(groupId: String, groupName: String) {
+        viewModelScope.launch {
+            repository.dissolveBookGroup(groupId)
+            _snackbarMessage.value = "已解散分组「$groupName」，书籍已放回主书架"
         }
     }
 

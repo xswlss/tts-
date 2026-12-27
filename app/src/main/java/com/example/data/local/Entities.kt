@@ -293,7 +293,19 @@ object TtsVoicePresets {
     )
 }
 
-@Entity(tableName = "books")
+@Entity(tableName = "book_groups")
+data class BookGroupEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val sortOrder: Int = 0,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "books",
+    indices = [Index(value = ["groupId"])]
+)
 data class BookEntity(
     @PrimaryKey val id: String,
     val title: String,
@@ -318,7 +330,8 @@ data class BookEntity(
     val aiRating: Float = 0f,
     val aiUpdatedAt: Long = 0L,
     val category: String = "未分类",
-    val audioChaptersCount: Int = 0
+    val audioChaptersCount: Int = 0,
+    val groupId: String? = null
 ) {
     val isLocal: Boolean
         get() = sourceType == BookSourceType.LOCAL_TXT.name || sourceType == BookSourceType.LOCAL_EPUB.name

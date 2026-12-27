@@ -174,6 +174,8 @@ private fun AiFreeAudioBookRoot(
     var bookshelfManageMode by rememberSaveable { mutableStateOf(false) }
     var bookshelfSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var bookshelfVisibleIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var bookshelfMoveGroupTrigger by remember { mutableIntStateOf(0) }
+    var bookshelfCreateGroupTrigger by remember { mutableIntStateOf(0) }
     var pendingListenAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showAnalyticsOverlay by remember { mutableStateOf(false) }
     var analyticsOriginBounds by remember { mutableStateOf<Rect?>(null) }
@@ -430,7 +432,9 @@ private fun AiFreeAudioBookRoot(
                                         if (!enabled) bookshelfSelectedIds = emptySet()
                                     },
                                     onSelectedIdsChange = { ids -> bookshelfSelectedIds = ids },
-                                    onVisibleBookIdsChange = { ids -> bookshelfVisibleIds = ids }
+                                    onVisibleBookIdsChange = { ids -> bookshelfVisibleIds = ids },
+                                    moveGroupTrigger = bookshelfMoveGroupTrigger,
+                                    createGroupTrigger = bookshelfCreateGroupTrigger
                                 )
                                 1 -> BookSearchScreen(
                                     viewModel = mainViewModel,
@@ -515,6 +519,16 @@ private fun AiFreeAudioBookRoot(
                             emptySet()
                         } else {
                             bookshelfVisibleIds.toSet()
+                        }
+                    },
+                    onMoveToGroup = {
+                        if (bookshelfSelectedIds.isNotEmpty()) {
+                            bookshelfMoveGroupTrigger++
+                        }
+                    },
+                    onCreateGroup = {
+                        if (bookshelfSelectedIds.isNotEmpty()) {
+                            bookshelfCreateGroupTrigger++
                         }
                     },
                     onDeleteSelected = {

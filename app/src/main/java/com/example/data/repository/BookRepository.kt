@@ -2,10 +2,12 @@ package com.example.data.repository
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.withTransaction
 import com.example.BuildConfig
 import com.example.data.local.ActivitySessionType
 import com.example.data.local.AppDatabase
 import com.example.data.local.BookEntity
+import com.example.data.local.BookGroupEntity
 import com.example.data.local.BookSourceType
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.BuiltinGuideSeeder
@@ -105,6 +107,8 @@ class BookRepository(
 
     fun observeBooks(): Flow<List<BookEntity>> = database.bookDao().observeAllBooks()
 
+    fun observeBookGroups(): Flow<List<BookGroupEntity>> = database.bookGroupDao().observeAllGroups()
+
     fun observeBook(bookId: String): Flow<BookEntity?> = database.bookDao().observeBook(bookId)
 
     fun observeBookCount(): Flow<Int> = database.bookDao().observeBookCount()
@@ -144,6 +148,59 @@ class BookRepository(
                     mcpClient.deleteRemoteBook(prefs.mcpServerUrl, prefs.deviceId, prefs.deviceToken, id)
                 }
             }
+        }
+    }
+
+    suspend fun createBookGroup(
+        rawName: String,
+        initialBookIds: List<String> = emptyList()
+    ): BookGroupEntity = withContext(Dispatchers.IO) {
+        val cleanName = rawName.trim().take(24).ifBlank { "新建分组" }
+        val now = System.currentTimeMillis()
+        val group = BookGroupEntity(
+            id = "grp_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}",
+            name = cleanName,
+            sortOrder = 0,
+            createdAt = now,
+            updatedAt = now
+        )
+        database.withTransaction {
+            database.bookGroupDao().upsertGroup(group)
+            val distinctIds = initialBookIds.filter { it.isNotBlank() }.distinct()
+            if (distinctIds.isNotEmpty()) {
+                database.bookDao().updateBooksGroup(distinctIds, group.id)
+            }
+        }
+        group
+    }
+
+    suspend fun moveBooksToGroup(bookIds: List<String>, groupId: String?) = withContext(Dispatchers.IO) {
+        val distinctIds = bookIds.filter { it.isNotBlank() }.distinct()
+        if (distinctIds.isEmpty()) return@withContext
+        val now = System.currentTimeMillis()
+        database.withTransaction {
+            if (groupId != null) {
+                val target = database.bookGroupDao().getGroupById(groupId) ?: return@withTransaction
+                database.bookDao().updateBooksGroup(distinctIds, target.id)
+                database.bookGroupDao().touchGroup(target.id, now)
+            } else {
+                database.bookDao().updateBooksGroup(distinctIds, null)
+            }
+        }
+    }
+
+    suspend fun renameBookGroup(groupId: String, newName: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanName = newName.trim().take(24)
+        if (groupId.isBlank() || cleanName.isEmpty()) return@withContext false
+        database.bookGroupDao().renameGroup(groupId, cleanName, System.currentTimeMillis())
+        true
+    }
+
+    suspend fun dissolveBookGroup(groupId: String) = withContext(Dispatchers.IO) {
+        if (groupId.isBlank()) return@withContext
+        database.withTransaction {
+            database.bookDao().clearGroupForBooks(groupId)
+            database.bookGroupDao().deleteGroupById(groupId)
         }
     }
 

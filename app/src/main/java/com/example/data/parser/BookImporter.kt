@@ -1119,7 +1119,8 @@ class BookImporter(
                 aiWarningNotes = keepAiWarnings,
                 aiRating = keepAiRating,
                 aiUpdatedAt = keepAiUpdated,
-                audioChaptersCount = existing.audioChaptersCount
+                audioChaptersCount = existing.audioChaptersCount,
+                groupId = existing.groupId
             )
         }
     }
