@@ -2476,10 +2476,7 @@ class TtsPlaybackController(
         scope.launch {
             val prefs = repository.preferences.preferencesFlow.first()
             val curCfg = prefs.multiVoiceConfig
-            val updatedOverrides = curCfg.bookOverrides.toMutableMap().apply {
-                put(s.bookId, false)
-            }
-            repository.preferences.updateMultiVoiceConfig(curCfg.copy(bookOverrides = updatedOverrides))
+            repository.preferences.updateMultiVoiceConfig(curCfg.withBookEnabled(s.bookId, false))
             _state.update {
                 it.copy(multiVoiceActive = false, activeSpeakerName = null)
             }

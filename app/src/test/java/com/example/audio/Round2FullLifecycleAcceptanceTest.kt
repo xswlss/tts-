@@ -378,7 +378,7 @@ class Round2FullLifecycleAcceptanceTest {
             listOf(ChapterEntity(bookId = bookId, chapterIndex = 0, title = "第一章", content = body, isCached = true))
         )
         prefsRepo.updateMultiVoiceConfig(
-            MultiVoiceConfig(enabled = true, bookOverrides = mapOf(bookId to true), recognitionMode = MultiVoiceRecognitionMode.LOCAL_RULES)
+            MultiVoiceConfig(enabled = true, perBookEnabled = mapOf(bookId to true), recognitionMode = MultiVoiceRecognitionMode.LOCAL_RULES)
         )
         val repo = BookRepository(context, db, prefsRepo, McpApiClient())
         val controller = TtsPlaybackController(context, repo)
@@ -455,7 +455,7 @@ class Round2FullLifecycleAcceptanceTest {
             listOf(ChapterEntity(bookId = bookId, chapterIndex = 0, title = "第一章", content = body, isCached = true))
         )
         prefsRepo.updateMultiVoiceConfig(
-            MultiVoiceConfig(enabled = true, bookOverrides = mapOf(bookId to true), recognitionMode = MultiVoiceRecognitionMode.LOCAL_RULES)
+            MultiVoiceConfig(enabled = true, perBookEnabled = mapOf(bookId to true), recognitionMode = MultiVoiceRecognitionMode.LOCAL_RULES)
         )
         val orch = MultiVoiceOrchestrator(db.multiVoiceDao())
         val mgr = OfflineAudioManager(

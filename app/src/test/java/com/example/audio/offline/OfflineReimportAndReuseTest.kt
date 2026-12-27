@@ -130,7 +130,7 @@ class OfflineReimportAndReuseTest {
 
         val mvCfg = MultiVoiceConfig(
             enabled = true,
-            bookOverrides = mapOf(bookId to true),
+            perBookEnabled = mapOf(bookId to true),
             narratorVoiceId = "zh-CN-XiaoxiaoNeural"
         )
         prefsRepo.updateMultiVoiceConfig(mvCfg)
