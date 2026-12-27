@@ -222,7 +222,9 @@ class Round2FullLifecycleAcceptanceTest {
     @Test
     fun coldStartOffline_realDriver_nonZeroResume_crossChunkSeek_autoAdvance_zeroNetwork() = runBlocking {
         val bookId = "r2_cold_resume_book"
-        val ch0Body = "第一段很长的内容用于生成第一个离线分块。\n第二段继续内容用于生成第二个离线分块。"
+        val ch0Body = "第一段山雨欲来风满楼，林舟推开木门望向远方的灰暗天际，雨水顺着屋檐不断滴落。".repeat(2) +
+            "\n" +
+            "第二段灯火摇曳不定，苏禾轻声整理桌上的旧地图，准备迎接漫长而寒冷的夜晚。".repeat(3)
         val ch1Body = "第二章的第一段内容，用于验证自然播完自动切章。"
 
         val contentRequests = AtomicInteger(0)
@@ -254,7 +256,7 @@ class Round2FullLifecycleAcceptanceTest {
             )
         )
         prefsRepo.updateSmartSegmentationConfig(
-            SmartSegmentationConfig(enabled = true, firstChunkMaxChars = 25, secondChunkMaxChars = 25, steadyChunkMaxChars = 25)
+            SmartSegmentationConfig(enabled = true, firstChunkMaxChars = 60, secondChunkMaxChars = 60, steadyChunkMaxChars = 60)
         )
         val mgr1 = OfflineAudioManager(
             context = context,
@@ -401,13 +403,13 @@ class Round2FullLifecycleAcceptanceTest {
             drainMainAndIo()
             assertTrue("首句应已派发", dispatched.isNotEmpty())
 
-            // Walk through EVERY utterance by firing real onDone() (prove no truncation after utterance 0)
+            // Walk through EVERY utterance by firing real onDone() (wait past pauseAfterMs up to 680ms)
             var safety = 0
             while (safety < 12 && doneCallbacks.isNotEmpty()) {
                 val cb = doneCallbacks.last()
                 val prevSize = dispatched.size
                 cb.invoke()
-                drainMainAndIo(20)
+                drainMainAndIo(55)
                 if (dispatched.size == prevSize) break
                 safety++
             }
@@ -429,7 +431,7 @@ class Round2FullLifecycleAcceptanceTest {
             while (doneCallbacks.size < 20) {
                 val prev = dispatched.size
                 doneCallbacks.last().invoke()
-                drainMainAndIo(20)
+                drainMainAndIo(55)
                 if (!controller.state.value.isPlaying || dispatched.size == prev) break
             }
             assertFalse("END_OF_CHAPTER 在章末应自动暂停", controller.state.value.isPlaying)

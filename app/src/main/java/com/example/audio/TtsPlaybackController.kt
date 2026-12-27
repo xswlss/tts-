@@ -930,11 +930,7 @@ class TtsPlaybackController(
                         audioDurationMs = totalDur,
                         isPlaying = autoStart,
                         isBuffering = false,
-                        activeSourceBadge = if (earlyIsMv) {
-                            if (!initialSpeaker.isNullOrBlank()) "离线多角色 · $initialSpeaker" else "离线多角色听书（免流量）"
-                        } else {
-                            "离线听书（免流量）"
-                        },
+                        activeSourceBadge = if (earlyIsMv) "离线多角色听书（免流量）" else "离线听书（免流量）",
                         multiVoiceActive = earlyIsMv,
                         activeSpeakerName = initialSpeaker,
                         errorMessage = null
@@ -1074,11 +1070,7 @@ class TtsPlaybackController(
                         audioDurationMs = totalDur,
                         isPlaying = autoStart,
                         isBuffering = false,
-                        activeSourceBadge = if (isMvEnabled) {
-                            if (!initialSpeaker.isNullOrBlank()) "离线多角色 · $initialSpeaker" else "离线多角色听书（免流量）"
-                        } else {
-                            "离线听书（免流量）"
-                        },
+                        activeSourceBadge = if (isMvEnabled) "离线多角色听书（免流量）" else "离线听书（免流量）",
                         multiVoiceActive = isMvEnabled,
                         activeSpeakerName = initialSpeaker,
                         errorMessage = null
@@ -1790,8 +1782,7 @@ class TtsPlaybackController(
         if (!speakerName.isNullOrBlank()) {
             _state.update {
                 it.copy(
-                    activeSpeakerName = speakerName,
-                    activeSourceBadge = "离线多角色 · $speakerName"
+                    activeSpeakerName = speakerName
                 )
             }
         }
