@@ -89,7 +89,7 @@ class Round2FullLifecycleAcceptanceTest {
 
     private suspend fun drainMainAndIo(ticks: Int = 40) {
         repeat(ticks) {
-            shadowOf(Looper.getMainLooper()).idle()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(20L))
             delay(15L)
         }
     }
