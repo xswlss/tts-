@@ -48,10 +48,24 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: |
+          cat > /tmp/maven-mirror.init.gradle <<'EOF'
+          gradle.settingsEvaluated { settings ->
+              settings.dependencyResolutionManagement.repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+              }
+              def repos = settings.dependencyResolutionManagement.repositories
+              def mirror = repos.find { it.hasProperty('url') && it.url.toString().contains('maven-central.storage-download.googleapis.com') }
+              if (mirror != null) {
+                  repos.remove(mirror)
+                  repos.add(0, mirror)
+              }
+          }
+          EOF
+          ./gradlew --init-script /tmp/maven-mirror.init.gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: ./gradlew --init-script /tmp/maven-mirror.init.gradle :app:assembleDebug --no-daemon --no-configuration-cache
 
       - name: Extract App Version & Prepare APK Asset
         id: version
