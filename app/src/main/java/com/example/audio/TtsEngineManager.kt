@@ -66,6 +66,8 @@ class TtsEngineManager(private val context: Context) {
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
     private val edgeTtsClient = EdgeTtsClient(edgeDirectClient)
+    val localModelManager = com.example.audio.localneural.LocalNeuralModelManager(context)
+    val localNeuralEngine = com.example.audio.localneural.LocalOnnxTtsEngine(context, localModelManager)
     @Volatile
     private var preferVpsEdgeRelay: Boolean = false
     @Volatile
@@ -841,6 +843,7 @@ class TtsEngineManager(private val context: Context) {
                 onBufferingChanged(false)
                 speakWithSystemTts(cleanText, effectivePrefs)
             }
+            TtsEngineType.LOCAL_NEURAL_TTS,
             TtsEngineType.AZURE_SPEECH, TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.CUSTOM_HTTP -> {
                 speakWithOnlineTts(cleanText, lookaheadParagraphs, effectivePrefs, onBufferingChanged, onError)
             }
@@ -883,7 +886,8 @@ class TtsEngineManager(private val context: Context) {
             val trimmed = nextText.trim()
             if (trimmed.isNotEmpty()) {
                 val key = cacheKey(prefs, trimmed)
-                if (!File(audioCacheDir, "$key.audio").exists() && !prefetchJobs.containsKey(key)) {
+                val ext = if (prefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS) "wav" else "audio"
+                if (!File(audioCacheDir, "$key.$ext").exists() && !prefetchJobs.containsKey(key)) {
                     prefetchJobs[key] = scope.launch {
                         runCatching { fetchOrGetCachedAudioFileAsync(trimmed, prefs) }
                         prefetchJobs.remove(key)
@@ -1068,10 +1072,21 @@ class TtsEngineManager(private val context: Context) {
                 }
                 res
             }
+            TtsEngineType.LOCAL_NEURAL_TTS,
             TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.CUSTOM_HTTP, TtsEngineType.AZURE_SPEECH -> {
                 val deferred = scope.async(Dispatchers.IO) {
                     val started = System.currentTimeMillis()
                     val (label, bytes, previewName) = when (effectivePrefs.ttsEngineType) {
+                        TtsEngineType.LOCAL_NEURAL_TTS -> {
+                            val res = localNeuralEngine.synthesizeToWav(
+                                text = sample,
+                                voiceId = effectivePrefs.neuralVoiceId,
+                                speed = effectivePrefs.ttsSpeechRate,
+                                preferredModelId = effectivePrefs.localNeuralModelId,
+                                defaultSpeakerId = effectivePrefs.localNeuralSpeakerId
+                            )
+                            Triple("内置神经语音试听", res.wavBytes, "local_neural_preview.wav")
+                        }
                         TtsEngineType.EDGE_TTS_PROXY -> {
                             val b = requestEdgeTtsProxy(sample, effectivePrefs)
                             Triple("微软 Edge 试听", b, "edge_pron_preview.audio")
@@ -1166,7 +1181,8 @@ class TtsEngineManager(private val context: Context) {
 
     private suspend fun fetchOrGetCachedAudioFileAsync(text: String, prefs: AppPreferences): File {
         val key = cacheKey(prefs, text)
-        val outFile = File(audioCacheDir, "$key.audio")
+        val ext = if (prefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS) "wav" else "audio"
+        val outFile = File(audioCacheDir, "$key.$ext")
         if (outFile.exists() && outFile.length() > 128) {
             outFile.setLastModified(System.currentTimeMillis())
             return outFile
@@ -1183,15 +1199,23 @@ class TtsEngineManager(private val context: Context) {
         }
     }
 
-    private fun fetchOrGetCachedAudioFile(text: String, prefs: AppPreferences): File {
+    private suspend fun fetchOrGetCachedAudioFile(text: String, prefs: AppPreferences): File {
         val key = cacheKey(prefs, text)
-        val outFile = File(audioCacheDir, "$key.audio")
+        val ext = if (prefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS) "wav" else "audio"
+        val outFile = File(audioCacheDir, "$key.$ext")
         if (outFile.exists() && outFile.length() > 128) {
             outFile.setLastModified(System.currentTimeMillis())
             return outFile
         }
 
         val audioBytes = when (prefs.ttsEngineType) {
+            TtsEngineType.LOCAL_NEURAL_TTS -> localNeuralEngine.synthesizeToWav(
+                text = text,
+                voiceId = prefs.neuralVoiceId,
+                speed = prefs.ttsSpeechRate,
+                preferredModelId = prefs.localNeuralModelId,
+                defaultSpeakerId = prefs.localNeuralSpeakerId
+            ).wavBytes
             TtsEngineType.AZURE_SPEECH -> requestAzureSpeech(text, prefs)
             TtsEngineType.EDGE_TTS_PROXY -> requestEdgeTtsProxy(text, prefs)
             TtsEngineType.CUSTOM_HTTP -> requestCustomHttpTts(text, prefs)
@@ -1615,6 +1639,7 @@ class TtsEngineManager(private val context: Context) {
         prefetchJobs.clear()
         inFlightAudioJobs.values.forEach { it.cancel() }
         inFlightAudioJobs.clear()
+        localNeuralEngine.release()
         mainHandler.post {
             runCatching { systemTts?.shutdown() }
             systemTts = null
@@ -1675,6 +1700,14 @@ class TtsEngineManager(private val context: Context) {
 
     private fun cacheKey(prefs: AppPreferences, text: String): String {
         val voiceKey = when (prefs.ttsEngineType) {
+            TtsEngineType.LOCAL_NEURAL_TTS -> {
+                val sid = com.example.audio.localneural.LocalNeuralModelCatalog.resolveSpeakerId(
+                    voiceId = prefs.neuralVoiceId,
+                    modelId = prefs.localNeuralModelId,
+                    defaultSid = prefs.localNeuralSpeakerId
+                )
+                "${prefs.localNeuralModelId}|sid=$sid|spd=${"%.2f".format(prefs.ttsSpeechRate)}"
+            }
             TtsEngineType.CUSTOM_HTTP -> "${prefs.customTtsUrl}|${prefs.customTtsVoice}|${prefs.customTtsBodyTemplate}"
             TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.AZURE_SPEECH -> {
                 val p = resolveProsody(prefs)
@@ -1699,6 +1732,19 @@ class TtsEngineManager(private val context: Context) {
         val effectivePrefs = prefs.copy(neuralVoiceId = voiceId.ifBlank { prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } })
         val pauseMs = chunk.segments.lastOrNull()?.pauseAfterMs ?: 0
         when (effectivePrefs.ttsEngineType) {
+            TtsEngineType.LOCAL_NEURAL_TTS -> {
+                val res = localNeuralEngine.synthesizeToWav(
+                    text = chunk.text,
+                    voiceId = effectivePrefs.neuralVoiceId,
+                    speed = effectivePrefs.ttsSpeechRate,
+                    preferredModelId = effectivePrefs.localNeuralModelId,
+                    defaultSpeakerId = effectivePrefs.localNeuralSpeakerId
+                )
+                com.example.audio.offline.SynthesizedChunkResult(
+                    audioBytes = res.wavBytes,
+                    durationMs = res.durationMs
+                )
+            }
             TtsEngineType.EDGE_TTS_PROXY -> {
                 val prosody = resolveProsody(effectivePrefs)
                 val res = edgeTtsClient.synthesizeTimed(

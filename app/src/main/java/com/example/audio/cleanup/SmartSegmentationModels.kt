@@ -134,6 +134,7 @@ data class SpokenUtteranceSegment(
 
 object SegmentationEngineCompatibility {
     fun supportsCustomPause(engineType: TtsEngineType): Boolean = when (engineType) {
+        TtsEngineType.LOCAL_NEURAL_TTS -> true
         TtsEngineType.EDGE_TTS_PROXY -> false
         TtsEngineType.SYSTEM_TTS -> true
         TtsEngineType.CUSTOM_HTTP -> true
@@ -141,6 +142,7 @@ object SegmentationEngineCompatibility {
     }
 
     fun formatBadge(engineType: TtsEngineType): String = when (engineType) {
+        TtsEngineType.LOCAL_NEURAL_TTS -> "内置神经语音：极速离线逐句断句 + 自定义自然停顿 + 多角色"
         TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge：智能分块首音加速（仅自然标点节奏，不支持自定义句间静音停顿）"
         TtsEngineType.SYSTEM_TTS -> "系统 TTS：逐句断句 + 独立静音停顿调度（不读标签）"
         TtsEngineType.CUSTOM_HTTP -> "自定义 HTTP：逐句断句 + 独立停顿调度（不读标签）"

@@ -19,6 +19,10 @@ android {
     versionCode = 20123
     versionName = "20123.0"
 
+    ndk {
+      abiFilters += listOf("arm64-v8a")
+    }
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -128,6 +132,8 @@ dependencies {
   // implementation(libs.retrofit)
   implementation(libs.jsoup)
   implementation(libs.gson)
+  implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+  implementation("org.apache.commons:commons-compress:1.27.1")
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.session)
   implementation(libs.androidx.media3.common)

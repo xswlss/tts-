@@ -96,6 +96,8 @@ fun TtsSettingsScreen(
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val isTestingCustomTts by viewModel.isTestingCustomTts.collectAsStateWithLifecycle()
+    val localDownloadState by viewModel.localModelDownloadState.collectAsStateWithLifecycle()
+    val isKokoroInstalled by viewModel.isKokoroModelInstalled.collectAsStateWithLifecycle()
     val entrance = rememberSecondaryEntranceDriver()
 
     var azureKey by remember { mutableStateOf(prefs.azureApiKey) }
@@ -762,6 +764,175 @@ fun TtsSettingsScreen(
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+
+                        TtsEngineType.LOCAL_NEURAL_TTS -> {
+                            val activeModelId = prefs.localNeuralModelId
+                            val activeSpec = com.example.audio.localneural.LocalNeuralModelCatalog.modelById(activeModelId)
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Text(
+                                        text = "内置神经语音与模型管理",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    // Model selector cards
+                                    com.example.audio.localneural.LocalNeuralModelCatalog.MODELS.forEach { spec ->
+                                        val isSelected = activeModelId == spec.id
+                                        val isKokoro = spec.id == com.example.audio.localneural.LocalNeuralModelCatalog.KOKORO_V1_1_ID
+                                        val ready = !isKokoro || isKokoroInstalled
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (isSelected) TomatoRed.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .clickable {
+                                                    if (ready) viewModel.selectLocalNeuralModel(spec.id)
+                                                }
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = spec.displayName,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = if (isSelected) TomatoRed else MaterialTheme.colorScheme.onSurface
+                                                        )
+                                                        Text(
+                                                            text = spec.subtitle,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                    if (isSelected) {
+                                                        Icon(Icons.Filled.Check, contentDescription = "已选中", tint = TomatoRed)
+                                                    }
+                                                }
+                                                if (isKokoro) {
+                                                    if (localDownloadState.isDownloading) {
+                                                        androidx.compose.material3.LinearProgressIndicator(
+                                                            progress = { localDownloadState.progress.coerceIn(0f, 1f) },
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            color = TomatoRed
+                                                        )
+                                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                                            Text(
+                                                                text = localDownloadState.statusText,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                modifier = Modifier.weight(1f)
+                                                            )
+                                                            TextButton(onClick = { viewModel.cancelKokoroDownload() }) {
+                                                                Text("取消", color = TomatoRed)
+                                                            }
+                                                        }
+                                                    } else if (isKokoroInstalled) {
+                                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                            if (!isSelected) {
+                                                                Button(
+                                                                    onClick = { viewModel.selectLocalNeuralModel(spec.id) },
+                                                                    colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
+                                                                ) { Text("启用") }
+                                                            }
+                                                            OutlinedButton(onClick = { viewModel.deleteKokoroModel() }) {
+                                                                Text("删除模型")
+                                                            }
+                                                        }
+                                                    } else {
+                                                        Button(
+                                                            onClick = { viewModel.downloadKokoroModel() },
+                                                            colors = ButtonDefaults.buttonColors(containerColor = TomatoRed)
+                                                        ) { Text("下载高清包 (~${spec.approxSizeMb}MB)") }
+                                                        localDownloadState.error?.let { err ->
+                                                            Text(
+                                                                text = err,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.error
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                    Text(
+                                        text = "推荐角色音色（点按切换并试听）",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        com.example.audio.localneural.LocalNeuralModelCatalog.PRESETS.forEach { preset ->
+                                            val isSelected = prefs.neuralVoiceId == preset.id
+                                            val sid = if (activeModelId == com.example.audio.localneural.LocalNeuralModelCatalog.KOKORO_V1_1_ID) {
+                                                preset.kokoroSid
+                                            } else {
+                                                preset.aishell3Sid
+                                            }
+                                            FilterChip(
+                                                selected = isSelected,
+                                                onClick = {
+                                                    viewModel.selectLocalNeuralSpeaker(sid, preset.id)
+                                                    viewModel.auditionLocalVoice(preset.id, preset.label)
+                                                },
+                                                label = { Text(preset.label) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = TomatoRed.copy(alpha = 0.14f),
+                                                    selectedLabelColor = TomatoRed
+                                                )
+                                            )
+                                        }
+                                    }
+
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                    val maxSid = (activeSpec.numSpeakers - 1).coerceAtLeast(1)
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "自定义说话人编号：#${prefs.localNeuralSpeakerId.coerceIn(0, maxSid)}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                val s = prefs.localNeuralSpeakerId.coerceIn(0, maxSid)
+                                                viewModel.auditionLocalVoice("local_sid_$s", "音色 #$s")
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp), tint = TomatoRed)
+                                            Spacer(Modifier.width(2.dp))
+                                            Text("试听", color = TomatoRed)
+                                        }
+                                    }
+                                    Slider(
+                                        value = prefs.localNeuralSpeakerId.coerceIn(0, maxSid).toFloat(),
+                                        onValueChange = { value ->
+                                            viewModel.selectLocalNeuralSpeaker(value.roundToInt().coerceIn(0, maxSid))
+                                        },
+                                        valueRange = 0f..maxSid.toFloat(),
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = TomatoRed,
+                                            activeTrackColor = TomatoRed
+                                        )
+                                    )
                                 }
                             }
                         }

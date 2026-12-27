@@ -46,8 +46,10 @@ data class AppPreferences(
     val readerHorizontalPaddingDp: Float = 20f,
     val txtChapterRegex: String = DEFAULT_TXT_CHAPTER_REGEX,
     val preCacheChapterCount: Int = 5,
-    // TTS settings (Default: Built-in direct Microsoft Edge-TTS)
-    val ttsEngineType: TtsEngineType = TtsEngineType.EDGE_TTS_PROXY,
+    // TTS settings (Default: Built-in offline multi-speaker neural TTS powered by sherpa-onnx)
+    val ttsEngineType: TtsEngineType = TtsEngineType.LOCAL_NEURAL_TTS,
+    val localNeuralModelId: String = "vits-icefall-zh-aishell3",
+    val localNeuralSpeakerId: Int = 10,
     val ttsSpeechRate: Float = 1.0f,
     val neuralVoiceId: String = "zh-CN-XiaoxiaoNeural",
     val edgeTtsStyle: String = EdgeTtsStylePreset.DEFAULT.name,
@@ -129,6 +131,8 @@ class UserPreferencesRepository(private val context: Context) {
         val PRE_CACHE_COUNT = intPreferencesKey("pre_cache_chapter_count")
 
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
+        val LOCAL_NEURAL_MODEL_ID = stringPreferencesKey("local_neural_model_id")
+        val LOCAL_NEURAL_SPEAKER_ID = intPreferencesKey("local_neural_speaker_id")
         val TTS_RATE = floatPreferencesKey("tts_rate")
         val NEURAL_VOICE_ID = stringPreferencesKey("neural_voice_id")
         val EDGE_TTS_STYLE = stringPreferencesKey("edge_tts_style")
@@ -198,7 +202,10 @@ class UserPreferencesRepository(private val context: Context) {
             preCacheChapterCount = (prefs[Keys.PRE_CACHE_COUNT] ?: 5).coerceIn(1, 20),
             ttsEngineType = prefs[Keys.TTS_ENGINE]?.let {
                 runCatching { TtsEngineType.valueOf(it) }.getOrNull()
-            } ?: TtsEngineType.EDGE_TTS_PROXY,
+            } ?: TtsEngineType.LOCAL_NEURAL_TTS,
+            localNeuralModelId = prefs[Keys.LOCAL_NEURAL_MODEL_ID]?.takeIf { it.isNotBlank() }
+                ?: "vits-icefall-zh-aishell3",
+            localNeuralSpeakerId = (prefs[Keys.LOCAL_NEURAL_SPEAKER_ID] ?: 10).coerceIn(0, 200),
             ttsSpeechRate = (prefs[Keys.TTS_RATE] ?: 1.0f).coerceIn(0.5f, 3.0f),
             neuralVoiceId = prefs[Keys.NEURAL_VOICE_ID] ?: "zh-CN-XiaoxiaoNeural",
             edgeTtsStyle = prefs[Keys.EDGE_TTS_STYLE] ?: EdgeTtsStylePreset.DEFAULT.name,
@@ -406,6 +413,8 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun updateTtsSettings(
         engineType: TtsEngineType? = null,
+        localNeuralModelId: String? = null,
+        localNeuralSpeakerId: Int? = null,
         speechRate: Float? = null,
         neuralVoiceId: String? = null,
         edgeTtsStyle: String? = null,
@@ -432,6 +441,8 @@ class UserPreferencesRepository(private val context: Context) {
     ) {
         context.appDataStore.edit { prefs ->
             engineType?.let { prefs[Keys.TTS_ENGINE] = it.name }
+            localNeuralModelId?.let { prefs[Keys.LOCAL_NEURAL_MODEL_ID] = it.trim().ifBlank { "vits-icefall-zh-aishell3" } }
+            localNeuralSpeakerId?.let { prefs[Keys.LOCAL_NEURAL_SPEAKER_ID] = it.coerceIn(0, 200) }
             speechRate?.let { prefs[Keys.TTS_RATE] = it.coerceIn(0.5f, 3.0f) }
             neuralVoiceId?.let { prefs[Keys.NEURAL_VOICE_ID] = it }
             edgeTtsStyle?.let { prefs[Keys.EDGE_TTS_STYLE] = EdgeTtsStylePreset.fromName(it).name }

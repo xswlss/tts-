@@ -23,3 +23,5 @@ mcp-server/data/
 mcp-server/package-lock.json
 debug.keystore
 .android-preview/
+app/libs/*.aar
+app/src/main/assets/vits-icefall-zh-aishell3/

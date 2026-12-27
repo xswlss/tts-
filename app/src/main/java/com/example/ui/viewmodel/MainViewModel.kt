@@ -1472,6 +1472,97 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    val localModelManager: com.example.audio.localneural.LocalNeuralModelManager =
+        playbackController.engineManager.localModelManager
+
+    val localModelDownloadState: StateFlow<com.example.audio.localneural.LocalModelDownloadState> =
+        localModelManager.downloadState
+
+    private val _isKokoroModelInstalled = MutableStateFlow(localModelManager.isKokoroInstalled())
+    val isKokoroModelInstalled: StateFlow<Boolean> = _isKokoroModelInstalled.asStateFlow()
+
+    private var kokoroDownloadJob: Job? = null
+
+    fun refreshLocalModelStatus() {
+        _isKokoroModelInstalled.value = localModelManager.isKokoroInstalled()
+    }
+
+    fun selectLocalNeuralModel(modelId: String) {
+        if (modelId == com.example.audio.localneural.LocalNeuralModelCatalog.KOKORO_V1_1_ID &&
+            !localModelManager.isKokoroInstalled()
+        ) {
+            _snackbarMessage.value = "请先下载 Kokoro 高清模型后再切换"
+            return
+        }
+        viewModelScope.launch {
+            repository.preferences.updateTtsSettings(
+                engineType = TtsEngineType.LOCAL_NEURAL_TTS,
+                localNeuralModelId = modelId
+            )
+            _snackbarMessage.value = "已切换本地模型：${com.example.audio.localneural.LocalNeuralModelCatalog.modelById(modelId).displayName}"
+        }
+    }
+
+    fun selectLocalNeuralSpeaker(sid: Int, presetVoiceId: String? = null) {
+        viewModelScope.launch {
+            repository.preferences.updateTtsSettings(
+                engineType = TtsEngineType.LOCAL_NEURAL_TTS,
+                localNeuralSpeakerId = sid,
+                neuralVoiceId = presetVoiceId ?: "local_sid_$sid"
+            )
+        }
+    }
+
+    fun downloadKokoroModel() {
+        if (kokoroDownloadJob?.isActive == true) return
+        kokoroDownloadJob = viewModelScope.launch {
+            val res = localModelManager.downloadAndInstallKokoro(coroutineContext[Job])
+            _isKokoroModelInstalled.value = localModelManager.isKokoroInstalled()
+            res.onSuccess {
+                _snackbarMessage.value = "Kokoro 高清模型下载完成，可立即切换使用"
+            }.onFailure { err ->
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    _snackbarMessage.value = err.message ?: "Kokoro 模型下载失败"
+                }
+            }
+        }
+    }
+
+    fun cancelKokoroDownload() {
+        kokoroDownloadJob?.cancel()
+        kokoroDownloadJob = null
+        localModelManager.cancelDownload()
+    }
+
+    fun deleteKokoroModel() {
+        localModelManager.deleteKokoroModel()
+        _isKokoroModelInstalled.value = false
+        if (prefs.value.localNeuralModelId == com.example.audio.localneural.LocalNeuralModelCatalog.KOKORO_V1_1_ID) {
+            viewModelScope.launch {
+                repository.preferences.updateTtsSettings(
+                    localNeuralModelId = com.example.audio.localneural.LocalNeuralModelCatalog.VITS_AISHELL3_ID
+                )
+            }
+        }
+        _snackbarMessage.value = "已删除 Kokoro 模型，已切回内置 VITS"
+    }
+
+    fun auditionLocalVoice(voiceId: String, label: String) {
+        auditionJob?.cancel()
+        auditionJob = viewModelScope.launch {
+            playbackController.auditionSampleText(
+                text = "你好，这是$label 的本地离线神经语音试听。",
+                voiceIdOverride = voiceId
+            )
+                .onSuccess { msg -> _snackbarMessage.value = msg }
+                .onFailure { err ->
+                    if (err !is kotlinx.coroutines.CancellationException) {
+                        _snackbarMessage.value = err.message ?: "本地语音试听失败"
+                    }
+                }
+        }
+    }
+
     val multiVoiceOrchestrator: com.example.audio.multivoice.MultiVoiceOrchestrator = app.multiVoiceOrchestrator
 
     fun updateMultiVoiceConfig(config: com.example.audio.multivoice.MultiVoiceConfig) {

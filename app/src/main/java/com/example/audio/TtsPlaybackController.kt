@@ -126,17 +126,23 @@ class TtsPlaybackController(
         if (isCraft && resolvedAudio != null) {
             return "CRAFT|${rawHash.orEmpty()}|${resolvedAudio.audioFile.name}|${resolvedAudio.voiceLabel}|${resolvedAudio.ttsModel}"
         }
-        return if (prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY) {
-            val prosody = com.example.data.local.ResolvedEdgeProsody.resolve(
-                styleName = prefs.edgeTtsStyle,
-                styleIntensity = prefs.edgeTtsStyleIntensity,
-                ratePercent = prefs.edgeTtsRatePercent,
-                pitchHz = prefs.edgeTtsPitchHz,
-                volumePercent = prefs.edgeTtsVolumePercent
-            )
-            "EDGE|${spokenHash.orEmpty()}|${prefs.neuralVoiceId}|${prosody.azureStyle}|${prosody.styleIntensity}|${prosody.rateAttr}|${prosody.pitchAttr}|${prosody.volumeAttr}|$outputSignature"
-        } else {
-            "PARA|${prefs.ttsEngineType.name}|${spokenHash.orEmpty()}|$outputSignature"
+        return when (prefs.ttsEngineType) {
+            TtsEngineType.LOCAL_NEURAL_TTS -> {
+                "LOCAL|${spokenHash.orEmpty()}|${prefs.localNeuralModelId}|${prefs.localNeuralSpeakerId}|${prefs.neuralVoiceId}|${"%.2f".format(prefs.ttsSpeechRate)}|$outputSignature"
+            }
+            TtsEngineType.EDGE_TTS_PROXY -> {
+                val prosody = com.example.data.local.ResolvedEdgeProsody.resolve(
+                    styleName = prefs.edgeTtsStyle,
+                    styleIntensity = prefs.edgeTtsStyleIntensity,
+                    ratePercent = prefs.edgeTtsRatePercent,
+                    pitchHz = prefs.edgeTtsPitchHz,
+                    volumePercent = prefs.edgeTtsVolumePercent
+                )
+                "EDGE|${spokenHash.orEmpty()}|${prefs.neuralVoiceId}|${prosody.azureStyle}|${prosody.styleIntensity}|${prosody.rateAttr}|${prosody.pitchAttr}|${prosody.volumeAttr}|$outputSignature"
+            }
+            else -> {
+                "PARA|${prefs.ttsEngineType.name}|${spokenHash.orEmpty()}|$outputSignature"
+            }
         }
     }
 
@@ -656,6 +662,7 @@ class TtsPlaybackController(
         scope.launch {
             repository.preferences.preferencesFlow.collect { prefs ->
                 val availableEngines = buildList {
+                    add(TtsEngineType.LOCAL_NEURAL_TTS)
                     add(TtsEngineType.EDGE_TTS_PROXY)
                     add(TtsEngineType.SYSTEM_TTS)
                     if (prefs.azureApiKey.isNotBlank()) add(TtsEngineType.AZURE_SPEECH)
@@ -714,6 +721,13 @@ class TtsPlaybackController(
         systemVoices: List<SystemVoiceInfo>
     ): String {
         return when (prefs.ttsEngineType) {
+            TtsEngineType.LOCAL_NEURAL_TTS -> {
+                com.example.audio.localneural.LocalNeuralModelCatalog.labelForVoiceId(
+                    voiceId = prefs.neuralVoiceId,
+                    modelId = prefs.localNeuralModelId,
+                    defaultSid = prefs.localNeuralSpeakerId
+                )
+            }
             TtsEngineType.SYSTEM_TTS -> {
                 systemVoices.firstOrNull { it.name == prefs.systemVoiceName }?.displayName
                     ?: "系统默认语音"
@@ -2582,15 +2596,21 @@ class TtsPlaybackController(
             chapterProgressCache[key] = CachedChapterProgress(keepPosMs, idx, activeChapterContentHash, activeSpokenContentHash)
             repository.saveChapterAudioProgress(s.bookId, s.chapterIndex, keepPosMs, idx)
             val prefs = repository.preferences.preferencesFlow.first()
+            val isOfflineEngine = prefs.ttsEngineType == TtsEngineType.SYSTEM_TTS ||
+                prefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS
             val circuitOpen = !forceSystemFallback &&
                 prefs.autoFallbackToSystemTts &&
-                prefs.ttsEngineType != TtsEngineType.SYSTEM_TTS &&
+                !isOfflineEngine &&
                 onlineCircuitBreaker.shouldBypassOnline()
             val useSystemFallback = forceSystemFallback || circuitOpen
             val cleanupTag = if (prefs.textCleanupConfig.enabled && prepared?.hasAnyEffect == true) " · 已净化" else ""
             val badge = when {
                 circuitOpen -> "弱网保护 · 系统语音续播$cleanupTag"
                 forceSystemFallback -> "在线接口异常 · 已切系统语音兜底$cleanupTag"
+                prefs.ttsEngineType == TtsEngineType.LOCAL_NEURAL_TTS -> {
+                    val mTag = if (prefs.localNeuralModelId == com.example.audio.localneural.LocalNeuralModelCatalog.KOKORO_V1_1_ID) "Kokoro 高清" else "内置 VITS"
+                    "$mTag · 离线极速$cleanupTag"
+                }
                 prefs.ttsEngineType == TtsEngineType.CUSTOM_HTTP -> "${prefs.customTtsName.ifBlank { "自定义 HTTP TTS" }}$cleanupTag"
                 prefs.ttsEngineType == TtsEngineType.EDGE_TTS_PROXY -> "微软 Edge 官方语音$cleanupTag"
                 prefs.ttsEngineType == TtsEngineType.AZURE_SPEECH -> "Azure 神经语音$cleanupTag"
@@ -2710,7 +2730,7 @@ class TtsPlaybackController(
                     _state.update { it.copy(isBuffering = buffering) }
                 },
                 onDone = {
-                    if (!useSystemFallback && prefs.ttsEngineType != TtsEngineType.SYSTEM_TTS) {
+                    if (!useSystemFallback && !isOfflineEngine) {
                         onlineCircuitBreaker.recordOnlineSuccess()
                     }
                     handleParagraphCompleted()
@@ -2719,7 +2739,7 @@ class TtsPlaybackController(
                     // Tier 3 Seamless Auto-Fallback to System TTS with circuit breaker cooldown
                     val shouldFallback = !useSystemFallback &&
                         prefs.autoFallbackToSystemTts &&
-                        prefs.ttsEngineType != TtsEngineType.SYSTEM_TTS
+                        !isOfflineEngine
                     if (shouldFallback) {
                         onlineCircuitBreaker.recordOnlineFailure()
                         playCurrentParagraph(forceSystemFallback = true)

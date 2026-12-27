@@ -70,13 +70,20 @@ fun MultiVoiceSettingsScreen(
     val audioState by viewModel.audioState.collectAsStateWithLifecycle()
     val config = prefs.multiVoiceConfig
     val activeBookId = audioState.bookId.ifBlank { "default_book" }
+    val activeVoiceOptions = remember(prefs.ttsEngineType) {
+        if (prefs.ttsEngineType == com.example.data.local.TtsEngineType.LOCAL_NEURAL_TTS) {
+            com.example.audio.localneural.LocalNeuralModelCatalog.PRESETS.map { it.id to it.label }
+        } else {
+            ROLE_VOICE_OPTIONS
+        }
+    }
 
     var roles by remember { mutableStateOf<List<VoiceRoleProfile>>(emptyList()) }
     var editingRole by remember { mutableStateOf<VoiceRoleProfile?>(null) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var showAddRoleDialog by remember { mutableStateOf(false) }
     var newRoleName by remember { mutableStateOf("") }
-    var newRoleVoiceId by remember { mutableStateOf(ROLE_VOICE_OPTIONS.first().first) }
+    var newRoleVoiceId by remember(activeVoiceOptions) { mutableStateOf(activeVoiceOptions.first().first) }
     var renameText by remember { mutableStateOf("") }
     var aliasText by remember { mutableStateOf("") }
     var currentChapterHash by remember { mutableStateOf("") }
@@ -232,8 +239,17 @@ fun MultiVoiceSettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(role.canonicalName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                             val aliasLabel = if (role.aliases.isNotEmpty()) "别名: ${role.aliases.joinToString("、")} · " else ""
+                            val voiceLabel = if (prefs.ttsEngineType == com.example.data.local.TtsEngineType.LOCAL_NEURAL_TTS) {
+                                com.example.audio.localneural.LocalNeuralModelCatalog.labelForVoiceId(
+                                    role.voiceId,
+                                    prefs.localNeuralModelId,
+                                    prefs.localNeuralSpeakerId
+                                )
+                            } else {
+                                activeVoiceOptions.firstOrNull { it.first == role.voiceId }?.second ?: role.voiceId
+                            }
                             Text(
-                                text = "$aliasLabel${ROLE_VOICE_OPTIONS.firstOrNull { it.first == role.voiceId }?.second ?: role.voiceId}",
+                                text = "$aliasLabel$voiceLabel",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -346,7 +362,7 @@ fun MultiVoiceSettingsScreen(
                         },
                         modifier = Modifier.align(Alignment.End)
                     ) { Text("添加别名", color = TomatoRed) }
-                    ROLE_VOICE_OPTIONS.forEach { (voiceId, label) ->
+                    activeVoiceOptions.forEach { (voiceId, label) ->
                         TextButton(
                             onClick = {
                                 viewModel.updateMultiVoiceRoleVoice(activeBookId, target.roleId, voiceId)
@@ -382,7 +398,7 @@ fun MultiVoiceSettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    ROLE_VOICE_OPTIONS.forEach { (voiceId, label) ->
+                    activeVoiceOptions.forEach { (voiceId, label) ->
                         TextButton(
                             onClick = { newRoleVoiceId = voiceId },
                             modifier = Modifier.fillMaxWidth()

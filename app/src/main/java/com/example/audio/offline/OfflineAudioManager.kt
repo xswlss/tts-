@@ -260,7 +260,12 @@ class OfflineAudioManager(
     }
 
     fun prosodySignatureFor(prefs: AppPreferences): String {
-        val raw = "${prefs.edgeTtsStyle}|${"%.2f".format(prefs.edgeTtsStyleIntensity)}|${prefs.edgeTtsRatePercent}|${prefs.edgeTtsPitchHz}|${prefs.edgeTtsVolumePercent}|${"%.2f".format(prefs.ttsSpeechRate)}"
+        val localExtra = if (prefs.ttsEngineType == com.example.data.local.TtsEngineType.LOCAL_NEURAL_TTS) {
+            "|${prefs.localNeuralModelId}|${prefs.localNeuralSpeakerId}"
+        } else {
+            ""
+        }
+        val raw = "${prefs.edgeTtsStyle}|${"%.2f".format(prefs.edgeTtsStyleIntensity)}|${prefs.edgeTtsRatePercent}|${prefs.edgeTtsPitchHz}|${prefs.edgeTtsVolumePercent}|${"%.2f".format(prefs.ttsSpeechRate)}$localExtra"
         return OfflineAudioStorage.sha256Hex(raw.toByteArray(Charsets.UTF_8)).take(16)
     }
 
@@ -268,7 +273,12 @@ class OfflineAudioManager(
         val segSig = prefs.smartSegmentationConfig.configSignature()
         val cleanSig = if (prefs.textCleanupConfig.enabled) prefs.textCleanupConfig.configSignature(bookId) else ""
         val pronSig = if (prefs.pronunciationConfig.enabled) prefs.pronunciationConfig.configSignature(bookId) else ""
-        return "off_v1|$cleanSig|$pronSig|$segSig"
+        val localTag = if (prefs.ttsEngineType == com.example.data.local.TtsEngineType.LOCAL_NEURAL_TTS) {
+            "|ln:${prefs.localNeuralModelId}"
+        } else {
+            ""
+        }
+        return "off_v1|$cleanSig|$pronSig|$segSig$localTag"
     }
 
     suspend fun enqueueChapters(

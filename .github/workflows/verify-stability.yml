@@ -38,6 +38,34 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Cache sherpa-onnx AAR and built-in Chinese TTS model
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/libs/sherpa-onnx-2.0.4.aar
+            app/src/main/assets/vits-icefall-zh-aishell3
+          key: sherpa-onnx-v2.0.4-aishell3-v1
+
+      - name: Download sherpa-onnx AAR and built-in Chinese VITS model
+        run: |
+          mkdir -p app/libs app/src/main/assets
+          if [ ! -f app/libs/sherpa-onnx-2.0.4.aar ]; then
+            curl -fSL -o app/libs/sherpa-onnx-2.0.4.aar \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
+          fi
+          if [ ! -f app/src/main/assets/vits-icefall-zh-aishell3/model.onnx ]; then
+            curl -fSL -o /tmp/vits-icefall-zh-aishell3.tar.bz2 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-icefall-zh-aishell3.tar.bz2"
+            tar -xjf /tmp/vits-icefall-zh-aishell3.tar.bz2 -C app/src/main/assets/
+            rm -f /tmp/vits-icefall-zh-aishell3.tar.bz2
+          fi
+          test -f app/libs/sherpa-onnx-2.0.4.aar
+          test -f app/src/main/assets/vits-icefall-zh-aishell3/model.onnx
+          test -f app/src/main/assets/vits-icefall-zh-aishell3/lexicon.txt
+          test -f app/src/main/assets/vits-icefall-zh-aishell3/tokens.txt
+          test -f app/src/main/assets/vits-icefall-zh-aishell3/rule.far
+          ls -lh app/libs/sherpa-onnx-2.0.4.aar app/src/main/assets/vits-icefall-zh-aishell3/
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
