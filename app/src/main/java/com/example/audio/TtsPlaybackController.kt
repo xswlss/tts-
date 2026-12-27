@@ -167,9 +167,22 @@ class TtsPlaybackController(
         return out
     }
 
+    @Volatile
+    var multiVoiceOrchestrator: com.example.audio.multivoice.MultiVoiceOrchestrator? = null
+
+    @Volatile
+    var activeMultiVoiceChapter: com.example.audio.multivoice.PreparedMultiVoiceChapter? = null
+        private set
+
+    @Volatile
+    private var activeMultiVoiceUtteranceIndex: Int = -1
+
+    internal var multiVoiceDispatchInterceptorForTest: ((speakerName: String, voiceId: String, spokenText: String, rawParagraphIndex: Int, rawStart: Int, rawEnd: Int) -> Boolean)? = null
+
     internal var offlinePlaybackInterceptorForTest: ((chapterIndex: Int, packageKey: String, chunks: List<com.example.audio.offline.OfflineChunkManifest>, startChunkIndex: Int, offsetMs: Long) -> Boolean)? = null
 
     internal var auditionExecutorForTest: (suspend (String, AppPreferences) -> Result<String>)? = null
+    internal var auditionVoiceExecutorForTest: (suspend (String, String?, AppPreferences) -> Result<String>)? = null
     internal var pauseDelayForTest: (suspend (Long) -> Unit)? = null
 
     suspend fun auditionSegments(segments: List<com.example.audio.cleanup.SpokenUtteranceSegment>): Result<String> {
@@ -210,7 +223,7 @@ class TtsPlaybackController(
         )
     }
 
-    suspend fun auditionSampleText(text: String): Result<String> {
+    suspend fun auditionSampleText(text: String, voiceIdOverride: String? = null): Result<String> {
         val sample = text.trim()
         if (sample.isEmpty()) {
             return Result.failure(IllegalArgumentException("试听文本为空"))
@@ -224,11 +237,15 @@ class TtsPlaybackController(
             }
         }
         val prefs = repository.preferences.preferencesFlow.first()
+        val voiceExec = auditionVoiceExecutorForTest
+        if (voiceExec != null) {
+            return voiceExec(sample, voiceIdOverride, prefs)
+        }
         val testExec = auditionExecutorForTest
         return if (testExec != null) {
             testExec(sample, prefs)
         } else {
-            engineManager.auditionText(sample, prefs)
+            engineManager.auditionText(sample, prefs, voiceIdOverride = voiceIdOverride)
         }
     }
 
@@ -1332,6 +1349,11 @@ class TtsPlaybackController(
                 errorMessage = null,
                 cloudAudioCleanupNotice = null
             )
+        }
+
+        if (prefs.multiVoiceConfig.isEnabledForBook(bookId) && multiVoiceOrchestrator != null) {
+            playCurrentParagraph()
+            return
         }
 
         val intercepted = engineDispatchInterceptorForTest?.invoke(
@@ -2483,6 +2505,79 @@ class TtsPlaybackController(
                 else -> "本地系统语音$cleanupTag"
             }
             _state.update { it.copy(activeSourceBadge = badge) }
+
+            val mvEnabled = prefs.multiVoiceConfig.isEnabledForBook(s.bookId)
+            val mvOrch = multiVoiceOrchestrator
+            if (mvEnabled && mvOrch != null && !forceSystemFallback) {
+                val mvHash = activeChapterContentHash.orEmpty()
+                val mvPlan = activeMultiVoiceChapter?.takeIf {
+                    it.bookId == s.bookId && it.chapterHash == mvHash
+                } ?: mvOrch.prepareChapterPlan(
+                    bookId = s.bookId,
+                    rawTitle = activeRawTitle.ifBlank { s.chapterTitle },
+                    rawParagraphs = s.paragraphs,
+                    chapterHash = mvHash,
+                    prefs = prefs
+                ).also { activeMultiVoiceChapter = it }
+                if (mvPlan.utterances.isNotEmpty()) {
+                    val uIdx = if (activeMultiVoiceUtteranceIndex in mvPlan.utterances.indices) {
+                        activeMultiVoiceUtteranceIndex
+                    } else {
+                        mvPlan.utterances.indexOfFirst { it.segment.rawParagraphIndex >= idx }.coerceAtLeast(0)
+                    }
+                    activeMultiVoiceUtteranceIndex = uIdx
+                    val utt = mvPlan.utterances[uIdx]
+                    val rawP = s.paragraphs.getOrNull(utt.segment.rawParagraphIndex).orEmpty()
+                    val hlS = utt.segment.rawStartInParagraph.coerceIn(0, rawP.length)
+                    val hlE = utt.segment.rawEndInParagraph.coerceIn(hlS, rawP.length)
+                    _state.update {
+                        it.copy(
+                            playbackMode = AudioPlaybackMode.TTS_STREAM,
+                            isCraftChapterAudio = false,
+                            multiVoiceActive = true,
+                            activeSpeakerName = utt.speakerName,
+                            currentParagraphIndex = utt.segment.rawParagraphIndex,
+                            activeHighlightStart = hlS,
+                            activeHighlightEnd = hlE,
+                            activeSourceBadge = "多角色 · ${utt.speakerName}",
+                            isPlaying = true,
+                            isBuffering = false,
+                            errorMessage = null
+                        )
+                    }
+                    val intercepted = multiVoiceDispatchInterceptorForTest?.invoke(
+                        utt.speakerName,
+                        utt.voiceId,
+                        utt.segment.text,
+                        utt.segment.rawParagraphIndex,
+                        hlS,
+                        hlE
+                    ) == true
+                    if (intercepted) return@launch
+                    val nextLookahead = mvPlan.utterances.drop(uIdx + 1).take(2).map { it.segment.text }
+                    engineManager.speakParagraph(
+                        text = utt.segment.text,
+                        lookaheadParagraphs = nextLookahead,
+                        prefs = prefs,
+                        voiceIdOverride = utt.voiceId,
+                        onBufferingChanged = { b -> _state.update { it.copy(isBuffering = b) } },
+                        onDone = {
+                            if (uIdx + 1 < mvPlan.utterances.size && _state.value.isPlaying) {
+                                activeMultiVoiceUtteranceIndex = uIdx + 1
+                                playCurrentParagraph()
+                            } else {
+                                activeMultiVoiceUtteranceIndex = -1
+                                nextChapter(saveOutgoingProgress = false)
+                            }
+                        },
+                        onError = { msg ->
+                            stopListeningTracker()
+                            _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = msg) }
+                        }
+                    )
+                    return@launch
+                }
+            }
 
             val intercepted = engineDispatchInterceptorForTest?.invoke(
                 if (useSystemFallback) "SYSTEM_TTS" else prefs.ttsEngineType.name,

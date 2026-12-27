@@ -1400,6 +1400,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun auditionRoleVoice(role: com.example.audio.multivoice.VoiceRoleProfile) {
+        auditionJob?.cancel()
+        auditionJob = viewModelScope.launch {
+            playbackController.auditionSampleText(
+                text = "${role.canonicalName}，你好，这是该角色所选音色的试听。",
+                voiceIdOverride = role.voiceId
+            )
+                .onSuccess { msg -> _snackbarMessage.value = msg }
+                .onFailure { err ->
+                    if (err !is kotlinx.coroutines.CancellationException) {
+                        _snackbarMessage.value = err.message ?: "角色试听失败"
+                    }
+                }
+        }
+    }
+
+    fun addMultiVoiceRole(bookId: String, name: String, voiceId: String) {
+        viewModelScope.launch {
+            runCatching { multiVoiceOrchestrator.addCustomRole(bookId, name, voiceId) }
+                .onSuccess { _snackbarMessage.value = "已添加角色「${it.canonicalName}」" }
+                .onFailure { _snackbarMessage.value = it.message ?: "添加角色失败" }
+        }
+    }
+
+    fun renameMultiVoiceRole(bookId: String, roleId: String, newName: String) {
+        viewModelScope.launch {
+            multiVoiceOrchestrator.renameRole(bookId, roleId, newName)
+            _snackbarMessage.value = "已重命名角色"
+        }
+    }
+
+    fun mergeMultiVoiceAlias(bookId: String, targetRoleId: String, aliasName: String) {
+        viewModelScope.launch {
+            multiVoiceOrchestrator.mergeRoleAlias(bookId, targetRoleId, aliasName)
+            _snackbarMessage.value = "已合并别名「$aliasName」"
+        }
+    }
+
     fun resetMultiVoiceRoles(bookId: String) {
         viewModelScope.launch {
             multiVoiceOrchestrator.resetBookRoles(bookId, prefs.value.multiVoiceConfig)

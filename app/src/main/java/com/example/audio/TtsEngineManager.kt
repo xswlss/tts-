@@ -779,6 +779,7 @@ class TtsEngineManager(private val context: Context) {
         lookaheadParagraphs: List<String>,
         prefs: AppPreferences,
         forceEngineOverride: TtsEngineType? = null,
+        voiceIdOverride: String? = null,
         onBufferingChanged: (Boolean) -> Unit,
         onDone: () -> Unit,
         onError: (String) -> Unit
@@ -795,7 +796,10 @@ class TtsEngineManager(private val context: Context) {
         }
 
         val effectiveEngine = forceEngineOverride ?: prefs.ttsEngineType
-        val effectivePrefs = if (forceEngineOverride != null) prefs.copy(ttsEngineType = forceEngineOverride) else prefs
+        val effectivePrefs = prefs.copy(
+            ttsEngineType = effectiveEngine,
+            neuralVoiceId = if (!voiceIdOverride.isNullOrBlank()) voiceIdOverride else prefs.neuralVoiceId
+        )
 
         when (effectiveEngine) {
             TtsEngineType.SYSTEM_TTS -> {
@@ -978,10 +982,20 @@ class TtsEngineManager(private val context: Context) {
         return Result.success("已开始分段试听（${speakable.size} 段）")
     }
 
-    suspend fun auditionText(text: String, prefs: AppPreferences, pauseAfterMs: Int = 0): Result<String> {
+    suspend fun auditionText(
+        text: String,
+        prefs: AppPreferences,
+        pauseAfterMs: Int = 0,
+        voiceIdOverride: String? = null
+    ): Result<String> {
         val sample = text.trim()
         if (sample.isEmpty()) {
             return Result.failure(IllegalArgumentException("试听文本为空"))
+        }
+        val effectivePrefs = if (!voiceIdOverride.isNullOrBlank()) {
+            prefs.copy(neuralVoiceId = voiceIdOverride)
+        } else {
+            prefs
         }
         val myAudVer = auditionVersion.incrementAndGet()
         activeAuditionJob?.cancel()
@@ -990,7 +1004,7 @@ class TtsEngineManager(private val context: Context) {
         isAuditionActive = true
         val myToken = playbackToken.incrementAndGet()
 
-        return when (prefs.ttsEngineType) {
+        return when (effectivePrefs.ttsEngineType) {
             TtsEngineType.SYSTEM_TTS -> {
                 val res = withContext(Dispatchers.Main) {
                     if (myAudVer != auditionVersion.get() || myToken != playbackToken.get()) {
@@ -1001,10 +1015,10 @@ class TtsEngineManager(private val context: Context) {
                         isAuditionActive = false
                         return@withContext Result.failure<String>(IllegalStateException("系统语音引擎尚未就绪，请稍后重试"))
                     }
-                    tts.setSpeechRate(prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
-                    if (prefs.systemVoiceName.isNotBlank()) {
+                    tts.setSpeechRate(effectivePrefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+                    if (effectivePrefs.systemVoiceName.isNotBlank()) {
                         runCatching {
-                            val voice = tts.voices?.firstOrNull { it.name == prefs.systemVoiceName }
+                            val voice = tts.voices?.firstOrNull { it.name == effectivePrefs.systemVoiceName }
                             if (voice != null) tts.voice = voice
                         }
                     }
@@ -1022,17 +1036,17 @@ class TtsEngineManager(private val context: Context) {
             TtsEngineType.EDGE_TTS_PROXY, TtsEngineType.CUSTOM_HTTP, TtsEngineType.AZURE_SPEECH -> {
                 val deferred = scope.async(Dispatchers.IO) {
                     val started = System.currentTimeMillis()
-                    val (label, bytes, previewName) = when (prefs.ttsEngineType) {
+                    val (label, bytes, previewName) = when (effectivePrefs.ttsEngineType) {
                         TtsEngineType.EDGE_TTS_PROXY -> {
-                            val b = requestEdgeTtsProxy(sample, prefs)
+                            val b = requestEdgeTtsProxy(sample, effectivePrefs)
                             Triple("微软 Edge 试听", b, "edge_pron_preview.audio")
                         }
                         TtsEngineType.CUSTOM_HTTP -> {
-                            val b = requestCustomHttpTts(sample, prefs)
+                            val b = requestCustomHttpTts(sample, effectivePrefs)
                             Triple("自定义 HTTP 试听", b, "custom_pron_preview.audio")
                         }
                         else -> {
-                            val b = requestAzureSpeech(sample, prefs, pauseAfterMs)
+                            val b = requestAzureSpeech(sample, effectivePrefs, pauseAfterMs)
                             Triple("Azure 试听", b, "azure_pron_preview.audio")
                         }
                     }
@@ -1055,7 +1069,7 @@ class TtsEngineManager(private val context: Context) {
                         player.stop()
                         player.clearMediaItems()
                         player.setMediaItem(MediaItem.fromUri(Uri.fromFile(previewFile)))
-                        player.playbackParameters = PlaybackParameters(prefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
+                        player.playbackParameters = PlaybackParameters(effectivePrefs.ttsSpeechRate.coerceIn(0.5f, 3.0f))
                         player.prepare()
                         player.play()
                     }

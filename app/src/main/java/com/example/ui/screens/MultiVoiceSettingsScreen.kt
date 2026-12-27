@@ -206,7 +206,7 @@ fun MultiVoiceSettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        IconButton(onClick = { viewModel.auditionPronunciationText("${role.canonicalName}，你好，这是角色试听。") }) {
+                        IconButton(onClick = { viewModel.auditionRoleVoice(role) }) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = "试听", tint = TomatoRed)
                         }
                         Spacer(Modifier.width(4.dp))

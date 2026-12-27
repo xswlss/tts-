@@ -79,9 +79,14 @@ class MultiVoiceOrchestrator(
         val segments = readablePrepared.utteranceSegments
         val existingRoles = getRolesForBook(bookId, mvConfig)
 
+        // Manual overrides are keyed strictly by (bookId, chapterHash) independent of configSignature
+        // so manual edits survive restarts, config changes, mode switches, and re-identification.
+        val overrideKey = sha256("mv_overrides|$bookId|$chapterHash").take(24)
+        val overrideEntry = multiVoiceDao.getChapterCache(bookId, overrideKey)
+        val manualOverrides = parseOverrides(overrideEntry?.manualOverridesJson)
+
         val cacheKey = sha256("mv_cache|$bookId|$chapterHash|${mvConfig.configSignature(bookId)}").take(24)
         val cachedEntry = multiVoiceDao.getChapterCache(bookId, cacheKey)
-        val manualOverrides = parseOverrides(cachedEntry?.manualOverridesJson)
 
         var aiAssignments: Map<Int, Pair<String, Float>>? = parseAiAssignments(cachedEntry?.assignmentsJson)
         var fallbackNotice: String? = null
@@ -97,7 +102,7 @@ class MultiVoiceOrchestrator(
                         chapterHash = chapterHash,
                         configSignature = mvConfig.configSignature(bookId),
                         assignmentsJson = serializeAiAssignments(aiResp.assignments),
-                        manualOverridesJson = serializeOverrides(manualOverrides)
+                        manualOverridesJson = "{}"
                     )
                 )
             } else {
@@ -114,16 +119,32 @@ class MultiVoiceOrchestrator(
             aiAssignments = aiAssignments
         )
 
+        // Project pronunciation rules onto attributed utterance spoken texts AFTER speaker names
+        // were recognized, while strictly preserving original rawParagraphIndex & rawStart/rawEnd spans.
+        val finalUtterances = if (prefs.pronunciationConfig.enabled) {
+            val pronEngine = com.example.audio.cleanup.NovelPronunciationEngine()
+            attr.utterances.map { utt ->
+                val pronRes = pronEngine.previewSentence(utt.segment.text, prefs.pronunciationConfig, bookId)
+                if (pronRes.spokenText == utt.segment.text) {
+                    utt
+                } else {
+                    utt.copy(segment = utt.segment.copy(text = pronRes.spokenText))
+                }
+            }
+        } else {
+            attr.utterances
+        }
+
         // Persist newly discovered roles strictly scoped to this bookId
         val roleEntities = attr.discoveredRoles.map { it.toEntity() }
         multiVoiceDao.upsertRoles(roleEntities)
 
-        val chunks = MultiVoiceChapterPlanner.buildMultiVoicePlan(attr.utterances, maxChunkChars = maxChunkChars)
+        val chunks = MultiVoiceChapterPlanner.buildMultiVoicePlan(finalUtterances, maxChunkChars = maxChunkChars)
         PreparedMultiVoiceChapter(
             bookId = bookId,
             chapterHash = chapterHash,
             roles = attr.discoveredRoles,
-            utterances = attr.utterances,
+            utterances = finalUtterances,
             chunks = chunks,
             aiFallbackNotice = fallbackNotice
         )
@@ -171,6 +192,29 @@ class MultiVoiceOrchestrator(
         }
     }
 
+    suspend fun addCustomRole(bookId: String, name: String, voiceId: String): VoiceRoleProfile = withContext(Dispatchers.IO) {
+        val clean = name.trim()
+        require(clean.isNotEmpty()) { "角色名称不能为空" }
+        val roleId = "role_${sha256("$bookId|$clean").take(16)}"
+        val profile = VoiceRoleProfile(
+            roleId = roleId,
+            bookId = bookId,
+            canonicalName = clean,
+            aliases = emptyList(),
+            voiceId = voiceId
+        )
+        multiVoiceDao.upsertRole(profile.toEntity())
+        profile
+    }
+
+    suspend fun renameRole(bookId: String, roleId: String, newName: String) = withContext(Dispatchers.IO) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return@withContext
+        val target = multiVoiceDao.getRole(bookId, roleId) ?: return@withContext
+        if (target.isNarrator || target.isUnknownDialogue) return@withContext
+        multiVoiceDao.upsertRole(target.copy(canonicalName = clean, updatedAt = System.currentTimeMillis()))
+    }
+
     suspend fun setManualOverride(
         bookId: String,
         chapterHash: String,
@@ -178,17 +222,17 @@ class MultiVoiceOrchestrator(
         segmentId: Int,
         roleId: String
     ) = withContext(Dispatchers.IO) {
-        val cacheKey = sha256("mv_cache|$bookId|$chapterHash|${config.configSignature(bookId)}").take(24)
-        val existing = multiVoiceDao.getChapterCache(bookId, cacheKey)
+        val overrideKey = sha256("mv_overrides|$bookId|$chapterHash").take(24)
+        val existing = multiVoiceDao.getChapterCache(bookId, overrideKey)
         val overrides = parseOverrides(existing?.manualOverridesJson).toMutableMap()
         overrides[segmentId] = roleId
         multiVoiceDao.upsertChapterCache(
             ChapterMultiVoiceCacheEntity(
-                cacheKey = cacheKey,
+                cacheKey = overrideKey,
                 bookId = bookId,
                 chapterHash = chapterHash,
-                configSignature = config.configSignature(bookId),
-                assignmentsJson = existing?.assignmentsJson ?: "{}",
+                configSignature = "manual_overrides",
+                assignmentsJson = "{}",
                 manualOverridesJson = serializeOverrides(overrides),
                 updatedAt = System.currentTimeMillis()
             )

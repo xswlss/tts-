@@ -128,6 +128,7 @@ class AiAudioBookApp : Application() {
             }
         }
         playbackController.offlineAudioManager = offlineAudioManager
+        playbackController.multiVoiceOrchestrator = multiVoiceOrchestrator
         appScope.launch {
             offlineAudioManager.recoverAfterRestart(autoResume = true)
         }
