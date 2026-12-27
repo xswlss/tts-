@@ -97,7 +97,7 @@ jobs:
           retention-days: 14
 
       - name: Build Debug APK (Verification Only - No Release)
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: ./gradlew --init-script /tmp/maven-mirror.init.gradle :app:assembleDebug --no-daemon
 
       - name: Upload Debug APK Artifact (Verification Only)
         if: always()
@@ -109,7 +109,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Run Android Lint (Verification Only)
-        run: ./gradlew :app:lintDebug --no-daemon
+        run: ./gradlew --init-script /tmp/maven-mirror.init.gradle :app:lintDebug --no-daemon --no-configuration-cache
 
       - name: Upload Android Lint Report
         if: always()
