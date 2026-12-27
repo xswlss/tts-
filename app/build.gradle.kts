@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.aifreeaudio.kqmrtx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 20123
-    versionName = "20123.0"
+    versionCode = 20124
+    versionName = "20124.0"
 
     ndk {
       abiFilters += listOf("arm64-v8a")
