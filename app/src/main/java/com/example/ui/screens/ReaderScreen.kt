@@ -732,35 +732,21 @@ fun ReaderScreen(
                 }
             }
 
-            // Subtle Reading Status Footer
-            Row(
+            // Minimal Page Progress Footer (no chapter title blocking reading view)
+            val total = uiState.chapters.size.coerceAtLeast(uiState.book?.totalChapters ?: 1)
+            Text(
+                text = if (prefs.readerPageTurnMode.isHorizontalPaged) {
+                    "${pagerState.currentPage + 1}/${horizontalPages.size}页 · ${uiState.currentChapterIndex + 1}/$total"
+                } else {
+                    "第 ${uiState.currentChapterIndex + 1} / $total 章"
+                },
+                color = subTextColor,
+                fontSize = 11.sp,
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
+                    .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(horizontal = horizontalPaddingDp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = uiState.currentChapterTitle,
-                    color = subTextColor,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(12.dp))
-                val total = uiState.chapters.size.coerceAtLeast(uiState.book?.totalChapters ?: 1)
-                Text(
-                    text = if (prefs.readerPageTurnMode.isHorizontalPaged) {
-                        "${pagerState.currentPage + 1}/${horizontalPages.size}页 · ${uiState.currentChapterIndex + 1}/$total"
-                    } else {
-                        "第 ${uiState.currentChapterIndex + 1} / $total 章"
-                    },
-                    color = subTextColor,
-                    fontSize = 11.sp
-                )
-            }
+                    .padding(horizontal = horizontalPaddingDp, vertical = 6.dp)
+            )
         }
 
         // Warm amber eye-care blue-light filter overlay (non-blocking)

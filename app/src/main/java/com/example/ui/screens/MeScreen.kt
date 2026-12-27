@@ -81,6 +81,7 @@ fun MeScreen(
     onOpenAudioStudio: () -> Unit = {},
     onOpenOfflineAudio: () -> Unit = {},
     onOpenMultiVoice: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
     onOpenTtsSettings: () -> Unit,
     onOpenImportSettings: () -> Unit,
     onOpenAnalytics: (originBounds: Rect?) -> Unit = {},
@@ -277,18 +278,6 @@ fun MeScreen(
                     )
 
                     SettingsNavigationRow(
-                        icon = Icons.Filled.Psychology,
-                        title = "Agent 与提示词",
-                        onClick = onOpenAgentSettings,
-                        testTag = "me_open_agent_settings"
-                    )
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                    )
-
-                    SettingsNavigationRow(
                         icon = Icons.Filled.AutoAwesome,
                         title = "语音合成台",
                         trailingValue = if (prefs.isCloudApproved) "已就绪" else "未授权",
@@ -316,10 +305,10 @@ fun MeScreen(
 
                     SettingsNavigationRow(
                         icon = Icons.Filled.Tune,
-                        title = "导入与预缓存",
-                        trailingValue = "预缓存 ${prefs.preCacheChapterCount} 章",
-                        onClick = onOpenImportSettings,
-                        testTag = "me_open_import_settings"
+                        title = "设置",
+                        trailingValue = "MCP · Agent",
+                        onClick = onOpenAppSettings,
+                        testTag = "me_open_app_settings"
                     )
 
                     HorizontalDivider(

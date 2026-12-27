@@ -87,6 +87,10 @@ import com.example.ui.screens.AgentChatScreen
 import com.example.ui.screens.AgentSettingsScreen
 import com.example.ui.screens.AudioPlayerScreen
 import com.example.ui.screens.AudioSynthStudioScreen
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Search
+import com.example.ui.screens.AppSettingsScreen
+import com.example.ui.screens.BookSearchScreen
 import com.example.ui.screens.BookshelfScreen
 import com.example.ui.screens.McpConnectScreen
 import com.example.ui.screens.MeScreen
@@ -115,6 +119,8 @@ private const val ROUTE_OFFLINE_AUDIO = "settings/offline_audio"
 private const val ROUTE_MULTI_VOICE_SETTINGS = "settings/tts/multivoice"
 private const val ROUTE_AUDIO_STUDIO = "studio/audio"
 private const val ROUTE_IMPORT_SETTINGS = "settings/import"
+private const val ROUTE_APP_SETTINGS = "settings/app"
+private const val ROUTE_MCP_SETTINGS = "settings/mcp"
 private const val ROUTE_AGENT_CHAT = "agent/chat"
 private const val ROUTE_AGENT_SETTINGS = "settings/agent"
 
@@ -256,7 +262,7 @@ private fun AiFreeAudioBookRoot(
     val tabs = remember {
         listOf(
             BottomTabItem("书架", Icons.Filled.LibraryBooks, Icons.Outlined.LibraryBooks, "tab_bookshelf"),
-            BottomTabItem("MewCP", Icons.Filled.Hub, Icons.Outlined.Hub, "tab_mcp"),
+            BottomTabItem("搜索", Icons.Filled.Search, Icons.Outlined.Search, "tab_search"),
             BottomTabItem("我的", Icons.Filled.Person, Icons.Outlined.Person, "tab_me")
         )
     }
@@ -374,7 +380,9 @@ private fun AiFreeAudioBookRoot(
                                     onQuickSynthAudio = { bookId, chapterIdx ->
                                         quickSynthTarget = bookId to chapterIdx
                                     },
-                                    onNavigateToMcp = { selectedTab = 1 },
+                                    onNavigateToMcp = {
+                                        navController.navigate(ROUTE_MCP_SETTINGS) { launchSingleTop = true }
+                                    },
                                     onOpenAgentChat = {
                                         navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
                                     },
@@ -390,8 +398,18 @@ private fun AiFreeAudioBookRoot(
                                     },
                                     bottomContentPadding = extraBottom
                                 )
-                                1 -> McpConnectScreen(
+                                1 -> BookSearchScreen(
                                     viewModel = mainViewModel,
+                                    onOpenLocalBook = { book ->
+                                        openBookWith3DTransition(
+                                            book = book,
+                                            originBoundsInRoot = null,
+                                            showCoverBadges = false
+                                        )
+                                    },
+                                    onOpenAgentChat = {
+                                        navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                    },
                                     bottomContentPadding = extraBottom
                                 )
                                 2 -> MeScreen(
@@ -410,6 +428,9 @@ private fun AiFreeAudioBookRoot(
                                     },
                                     onOpenMultiVoice = {
                                         navController.navigate(ROUTE_MULTI_VOICE_SETTINGS) { launchSingleTop = true }
+                                    },
+                                    onOpenAppSettings = {
+                                        navController.navigate(ROUTE_APP_SETTINGS) { launchSingleTop = true }
                                     },
                                     onOpenTtsSettings = {
                                         navController.navigate(ROUTE_TTS_SETTINGS) { launchSingleTop = true }
@@ -574,6 +595,29 @@ private fun AiFreeAudioBookRoot(
 
         composable(ROUTE_IMPORT_SETTINGS) {
             ReadingImportSettingsScreen(
+                viewModel = mainViewModel,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(ROUTE_APP_SETTINGS) {
+            AppSettingsScreen(
+                viewModel = mainViewModel,
+                onBack = { navController.popBackStack() },
+                onOpenMcpSettings = {
+                    navController.navigate(ROUTE_MCP_SETTINGS) { launchSingleTop = true }
+                },
+                onOpenAgentSettings = {
+                    navController.navigate(ROUTE_AGENT_SETTINGS) { launchSingleTop = true }
+                },
+                onOpenImportSettings = {
+                    navController.navigate(ROUTE_IMPORT_SETTINGS) { launchSingleTop = true }
+                }
+            )
+        }
+
+        composable(ROUTE_MCP_SETTINGS) {
+            McpConnectScreen(
                 viewModel = mainViewModel,
                 onBack = { navController.popBackStack() }
             )

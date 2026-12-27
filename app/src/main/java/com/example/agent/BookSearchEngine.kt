@@ -145,6 +145,13 @@ data class DiscoveredBookItem(
     val matchScore: Int = 0
 )
 
+data class BookUiSearchResponse(
+    val query: String,
+    val items: List<DiscoveredBookItem>,
+    val diagnostics: List<SourceSearchDiagnostic>,
+    val errorMessage: String? = null
+)
+
 data class FanqieChapterMeta(
     val index: Int,
     val itemId: String,
@@ -419,6 +426,83 @@ class BookSearchEngine(
             maxFanqieDetailConcurrency = maxFanqieDetailConcurrency,
             useCache = useCache,
             onStatus = onStatus
+        )
+    }
+
+    suspend fun searchBooksForUi(
+        query: String,
+        limit: Int = 20,
+        onStatus: (String) -> Unit = {}
+    ): BookUiSearchResponse {
+        val clean = query.trim()
+        if (clean.isEmpty()) {
+            return BookUiSearchResponse(query = "", items = emptyList(), diagnostics = emptyList())
+        }
+        val tokens = clean
+            .split(Regex("[\\s,，、/]+"))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .ifEmpty { listOf(clean) }
+
+        val rawMap = runCatching {
+            discoverByTagsAsync(
+                tags = tokens,
+                mediaType = "novel",
+                limit = limit,
+                onStatus = onStatus
+            )
+        }.getOrElse { err ->
+            return BookUiSearchResponse(
+                query = clean,
+                items = emptyList(),
+                diagnostics = emptyList(),
+                errorMessage = err.message ?: "搜索失败"
+            )
+        }
+
+        val items = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            val list = rawMap["items"] as? List<Map<String, Any>> ?: emptyList()
+            list.map { m ->
+                @Suppress("UNCHECKED_CAST")
+                DiscoveredBookItem(
+                    title = m["title"]?.toString().orEmpty(),
+                    author = m["author"]?.toString().orEmpty(),
+                    platform = m["platform"]?.toString().orEmpty(),
+                    mediaType = m["mediaType"]?.toString().orEmpty().ifBlank { "novel" },
+                    tags = (m["tags"] as? List<*>)?.mapNotNull { it?.toString() }.orEmpty(),
+                    status = m["status"]?.toString().orEmpty(),
+                    wordCountText = m["wordCountText"]?.toString().orEmpty(),
+                    rating = m["rating"]?.toString().orEmpty(),
+                    summary = m["summary"]?.toString().orEmpty(),
+                    url = m["url"]?.toString().orEmpty(),
+                    fanqieBookId = m["fanqieBookId"]?.toString().orEmpty(),
+                    coverUrl = m["coverUrl"]?.toString().orEmpty(),
+                    matchScore = (m["matchScore"] as? Number)?.toInt() ?: 0
+                )
+            }
+        }.getOrDefault(emptyList())
+
+        val diagnostics = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            val list = rawMap["sourceDiagnostics"] as? List<Map<String, Any>> ?: emptyList()
+            list.map { d ->
+                SourceSearchDiagnostic(
+                    source = d["source"]?.toString().orEmpty(),
+                    status = d["status"]?.toString().orEmpty(),
+                    count = (d["count"] as? Number)?.toInt() ?: 0,
+                    elapsedMs = (d["elapsedMs"] as? Number)?.toLong() ?: 0L,
+                    error = d["error"]?.toString().orEmpty()
+                )
+            }
+        }.getOrDefault(emptyList())
+
+        val errMsg = if (rawMap["ok"] == false && items.isEmpty()) "各书源暂不可用或请求超时，请重试" else null
+        return BookUiSearchResponse(
+            query = clean,
+            items = items,
+            diagnostics = diagnostics,
+            errorMessage = errMsg
         )
     }
 

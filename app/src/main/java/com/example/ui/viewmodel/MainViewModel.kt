@@ -1042,6 +1042,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    data class BookSearchUiState(
+        val query: String = "",
+        val isSearching: Boolean = false,
+        val hasSearched: Boolean = false,
+        val statusMessage: String = "",
+        val items: List<com.example.agent.DiscoveredBookItem> = emptyList(),
+        val diagnostics: List<com.example.agent.SourceSearchDiagnostic> = emptyList(),
+        val errorMessage: String? = null
+    )
+
+    private val _bookSearchState = MutableStateFlow(BookSearchUiState())
+    val bookSearchState: StateFlow<BookSearchUiState> = _bookSearchState.asStateFlow()
+
+    private val uiBookSearchEngine by lazy {
+        com.example.agent.BookSearchEngine(
+            client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .build(),
+            gson = com.google.gson.Gson()
+        )
+    }
+    private var bookSearchJob: Job? = null
+
+    fun searchBooks(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        bookSearchJob?.cancel()
+        _bookSearchState.value = BookSearchUiState(
+            query = clean,
+            isSearching = true,
+            hasSearched = true,
+            statusMessage = "正在并发检索书源..."
+        )
+        bookSearchJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val res = uiBookSearchEngine.searchBooksForUi(
+                query = clean,
+                limit = 20,
+                onStatus = { msg ->
+                    _bookSearchState.value = _bookSearchState.value.copy(statusMessage = msg)
+                }
+            )
+            _bookSearchState.value = BookSearchUiState(
+                query = clean,
+                isSearching = false,
+                hasSearched = true,
+                statusMessage = "",
+                items = res.items,
+                diagnostics = res.diagnostics,
+                errorMessage = res.errorMessage
+            )
+        }
+    }
+
+    fun clearBookSearch() {
+        bookSearchJob?.cancel()
+        _bookSearchState.value = BookSearchUiState()
+    }
+
     fun toggleOfflineQueuePause() {
         viewModelScope.launch {
             if (offlineAudioManager.isPaused.value) {
