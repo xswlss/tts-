@@ -301,16 +301,18 @@ data class McpLiveEvent(
     val taskId: String? = null
 )
 
-class McpApiClient {
+class McpApiClient(
+    private val httpClientOverride: OkHttpClient? = null
+) {
     val gson: Gson = Gson()
 
-    val httpClient: OkHttpClient = OkHttpClient.Builder()
+    val httpClient: OkHttpClient = httpClientOverride ?: OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private val downloadClient: OkHttpClient = OkHttpClient.Builder()
+    private val downloadClient: OkHttpClient = httpClientOverride ?: OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)

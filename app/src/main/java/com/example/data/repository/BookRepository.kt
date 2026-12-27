@@ -149,6 +149,10 @@ class BookRepository(
 
     suspend fun getBookById(bookId: String): BookEntity? = database.bookDao().getBookById(bookId)
 
+    /** Pure local Room query (never triggers remote network or silent prefetch). */
+    suspend fun getLocalChapterOnly(bookId: String, chapterIndex: Int): ChapterEntity? =
+        database.chapterDao().getChapter(bookId, chapterIndex)
+
     suspend fun getChapterSummariesOnce(bookId: String): List<ChapterEntity> =
         database.chapterDao().getChapterSummariesOnce(bookId)
 

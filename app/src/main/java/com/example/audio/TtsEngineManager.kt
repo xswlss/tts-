@@ -280,6 +280,31 @@ class TtsEngineManager(private val context: Context) {
         onVoicesLoadedCallback?.invoke(list)
     }
 
+    @Volatile
+    internal var chapterAudioDriverForTest: (
+        (
+            audioFile: File,
+            startMs: Long,
+            speechRate: Float,
+            onDurationReady: (Long) -> Unit,
+            onPositionTick: (Long, Long) -> Unit,
+            onDone: () -> Unit,
+            onError: (String) -> Unit
+        ) -> Boolean
+    )? = null
+
+    @Volatile
+    internal var paragraphSpeechDriverForTest: (
+        (
+            text: String,
+            effectiveEngine: TtsEngineType,
+            effectiveVoiceId: String,
+            onBufferingChanged: (Boolean) -> Unit,
+            onDone: () -> Unit,
+            onError: (String) -> Unit
+        ) -> Boolean
+    )? = null
+
     // ==================== Tier 1: Full-Chapter Audio Playback ====================
     fun playChapterAudio(
         audioFile: File,
@@ -297,6 +322,11 @@ class TtsEngineManager(private val context: Context) {
         onChapterPositionTickCallback = onPositionTick
         onParagraphDoneCallback = onDone
         onPlaybackErrorCallback = onError
+
+        val driver = chapterAudioDriverForTest
+        if (driver != null && driver(audioFile, startMs, speechRate, onDurationReady, onPositionTick, onDone, onError)) {
+            return
+        }
 
         mainHandler.post {
             val player = exoPlayer
@@ -800,6 +830,11 @@ class TtsEngineManager(private val context: Context) {
             ttsEngineType = effectiveEngine,
             neuralVoiceId = if (!voiceIdOverride.isNullOrBlank()) voiceIdOverride else prefs.neuralVoiceId
         )
+
+        val driver = paragraphSpeechDriverForTest
+        if (driver != null && driver(cleanText, effectiveEngine, effectivePrefs.neuralVoiceId, onBufferingChanged, onDone, onError)) {
+            return
+        }
 
         when (effectiveEngine) {
             TtsEngineType.SYSTEM_TTS -> {

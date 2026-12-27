@@ -824,6 +824,8 @@ class TtsPlaybackController(
         activeRuleReloadJob?.cancel()
         segmentPauseJob?.cancel()
         activeSegmentIndex = -1
+        activeMultiVoiceUtteranceIndex = -1
+        activeMultiVoiceChapter = null
         currentTimeline = null
         activeResolvedAudio = null
         lastSavedParagraph = -1
@@ -840,11 +842,10 @@ class TtsPlaybackController(
             isMultiVoice = earlyIsMv
         )
         if (earlyOfflinePkg != null && myVersion == playbackLoadVersion.get()) {
+            val localChapter = repository.getLocalChapterOnly(bookId, chapterIndex)
             val manifestParas = earlyOfflinePkg.manifest.rawParagraphs.ifEmpty {
                 val localRaw = earlyOfflinePkg.manifest.rawContentText.ifBlank {
-                    repository.getBookById(bookId)?.let {
-                        null
-                    }.orEmpty()
+                    localChapter?.content.orEmpty()
                 }
                 TextSegmenter.splitParagraphs(localRaw)
             }
@@ -871,7 +872,22 @@ class TtsPlaybackController(
                 val cached = chapterProgressCache[progKey]?.takeIf {
                     it.contentHash == activeChapterContentHash && it.playbackSource == expectedIdentity
                 }
-                val initialPara = (explicitStartParagraph ?: cached?.paragraphIndex ?: fallbackParagraph).coerceIn(0, maxParaIdx)
+                val persistedMs = if (
+                    resumeSavedChapterProgress &&
+                    localChapter != null &&
+                    localChapter.lastAudioSourceIdentity == expectedIdentity &&
+                    localChapter.lastAudioPositionMs > 0L
+                ) {
+                    localChapter.lastAudioPositionMs
+                } else {
+                    0L
+                }
+                val persistedParaIdx = if (resumeSavedChapterProgress && localChapter != null && localChapter.lastAudioParagraphIndex > 0) {
+                    localChapter.lastAudioParagraphIndex.coerceIn(0, maxParaIdx)
+                } else {
+                    0
+                }
+                val initialPara = (explicitStartParagraph ?: cached?.paragraphIndex ?: if (persistedParaIdx > 0) persistedParaIdx else fallbackParagraph).coerceIn(0, maxParaIdx)
                 val allCues = earlyOfflinePkg.allCues()
                 val totalDur = earlyOfflinePkg.manifest.chunks.sumOf { it.estimatedDurationMs.coerceAtLeast(100L) }
                 val timeline = ChapterTimelineAligner.buildTimeline(
@@ -882,14 +898,18 @@ class TtsPlaybackController(
                 )
                 currentTimeline = timeline
                 val startMs = when {
-                    explicitStartParagraph != null -> timeline.segments.firstOrNull { it.paragraphIndex >= initialPara }?.startMs ?: 0L
-                    cached != null -> cached.positionMs.coerceIn(0L, totalDur)
+                    explicitStartParagraph != null -> timeline.startMsForParagraph(initialPara).coerceIn(0L, totalDur)
+                    cached != null && resumeSavedChapterProgress -> cached.positionMs.coerceIn(0L, totalDur)
+                    persistedMs > 0L -> persistedMs.coerceIn(0L, totalDur)
+                    persistedParaIdx > 0 -> timeline.startMsForParagraph(persistedParaIdx).coerceIn(0L, totalDur)
+                    fallbackParagraph > 0 -> timeline.startMsForParagraph(fallbackParagraph.coerceIn(0, maxParaIdx)).coerceIn(0L, totalDur)
                     else -> 0L
                 }
                 val startSeg = timeline.segments.lastOrNull { it.startMs <= startMs } ?: timeline.segments.firstOrNull()
                 val initPara = startSeg?.paragraphIndex?.coerceIn(0, maxParaIdx) ?: initialPara
                 val durations = earlyOfflinePkg.manifest.chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
                 val (startChunkIdx, offsetInChunkMs) = EdgeChapterPlanner.locatePosition(durations, startMs)
+                val initialSpeaker = if (earlyIsMv) resolveOfflineSpeakerName(earlyOfflinePkg.manifest, startChunkIdx) else null
                 activeTimelineIdentity = expectedIdentity
                 val book = repository.getBookById(bookId)
                 _state.update {
@@ -910,9 +930,13 @@ class TtsPlaybackController(
                         audioDurationMs = totalDur,
                         isPlaying = autoStart,
                         isBuffering = false,
-                        activeSourceBadge = if (earlyIsMv) "离线多角色听书（免流量）" else "离线听书（免流量）",
+                        activeSourceBadge = if (earlyIsMv) {
+                            if (!initialSpeaker.isNullOrBlank()) "离线多角色 · $initialSpeaker" else "离线多角色听书（免流量）"
+                        } else {
+                            "离线听书（免流量）"
+                        },
                         multiVoiceActive = earlyIsMv,
-                        activeSpeakerName = if (earlyIsMv) "多角色" else null,
+                        activeSpeakerName = initialSpeaker,
                         errorMessage = null
                     )
                 }
@@ -924,7 +948,7 @@ class TtsPlaybackController(
                     offsetInChunkMs
                 ) == true
                 if (intercepted) return
-                playOfflineChunk(earlyOfflinePkg, startChunkIdx, offsetInChunkMs, earlyPrefs.ttsSpeechRate, totalDur)
+                playOfflineChunk(earlyOfflinePkg, startChunkIdx, offsetInChunkMs, earlyPrefs.ttsSpeechRate, totalDur, myVersion)
                 return
             }
         }
@@ -1036,6 +1060,7 @@ class TtsPlaybackController(
                 val initPara = startSeg?.paragraphIndex?.coerceIn(0, maxParaIdx) ?: initialPara
                 val durations = offlinePkg.manifest.chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
                 val (startChunkIdx, offsetInChunkMs) = EdgeChapterPlanner.locatePosition(durations, startMs)
+                val initialSpeaker = if (isMvEnabled) resolveOfflineSpeakerName(offlinePkg.manifest, startChunkIdx) else null
                 activeTimelineIdentity = "offline|${offlinePkg.entity.packageKey}"
                 _state.update {
                     it.copy(
@@ -1049,9 +1074,13 @@ class TtsPlaybackController(
                         audioDurationMs = totalDur,
                         isPlaying = autoStart,
                         isBuffering = false,
-                        activeSourceBadge = if (isMvEnabled) "离线多角色听书（免流量）" else "离线听书（免流量）",
+                        activeSourceBadge = if (isMvEnabled) {
+                            if (!initialSpeaker.isNullOrBlank()) "离线多角色 · $initialSpeaker" else "离线多角色听书（免流量）"
+                        } else {
+                            "离线听书（免流量）"
+                        },
                         multiVoiceActive = isMvEnabled,
-                        activeSpeakerName = if (isMvEnabled) "多角色" else null,
+                        activeSpeakerName = initialSpeaker,
                         errorMessage = null
                     )
                 }
@@ -1063,7 +1092,7 @@ class TtsPlaybackController(
                     offsetInChunkMs
                 ) == true
                 if (intercepted) return@onSuccess
-                playOfflineChunk(offlinePkg, startChunkIdx, offsetInChunkMs, prefs.ttsSpeechRate, totalDur)
+                playOfflineChunk(offlinePkg, startChunkIdx, offsetInChunkMs, prefs.ttsSpeechRate, totalDur, myVersion)
                 return@onSuccess
             } else {
                 activeOfflineChapter = null
@@ -1599,6 +1628,8 @@ class TtsPlaybackController(
         activeRuleReloadJob?.cancel()
         segmentPauseJob?.cancel()
         activeSegmentIndex = -1
+        activeMultiVoiceUtteranceIndex = -1
+        activeMultiVoiceChapter = null
         persistCurrentChapterAudioProgress()
         engineManager.stopCurrent()
         stopListeningTracker(exitedBook = true)
@@ -1621,8 +1652,10 @@ class TtsPlaybackController(
     fun jumpToParagraph(index: Int) {
         val s = _state.value
         if (!s.isActive || s.paragraphs.isEmpty()) return
+        playbackLoadVersion.incrementAndGet()
         segmentPauseJob?.cancel()
         activeSegmentIndex = -1
+        activeMultiVoiceUtteranceIndex = -1
         val prepared = activePreparedChapter
         val requested = index.coerceIn(0, s.paragraphs.lastIndex)
         val safe = if (prepared != null && !s.isCraftChapterAudio && !prepared.isEntireChapterFiltered) {
@@ -1693,6 +1726,7 @@ class TtsPlaybackController(
         lastSavedChapterSecond = clamped / 1000L
         val offlinePkg = activeOfflineChapter
         if (offlinePkg != null) {
+            val myVersion = playbackLoadVersion.incrementAndGet()
             val durations = offlinePkg.manifest.chunks.map { it.estimatedDurationMs.coerceAtLeast(100L) }.toLongArray()
             val (targetChunkIdx, offsetInChunk) = EdgeChapterPlanner.locatePosition(durations, clamped)
             val intercepted = offlinePlaybackInterceptorForTest?.invoke(
@@ -1703,7 +1737,7 @@ class TtsPlaybackController(
                 offsetInChunk
             ) == true
             if (!intercepted) {
-                playOfflineChunk(offlinePkg, targetChunkIdx, offsetInChunk, s.speechRate, timeline.totalDurationMs)
+                playOfflineChunk(offlinePkg, targetChunkIdx, offsetInChunk, s.speechRate, timeline.totalDurationMs, myVersion)
             }
         } else {
             engineManager.seekChapterAudio(clamped)
@@ -1711,13 +1745,33 @@ class TtsPlaybackController(
         persistCurrentChapterAudioProgress()
     }
 
+    private fun resolveOfflineSpeakerName(
+        manifest: com.example.audio.offline.OfflineAudioManifest,
+        chunkIdx: Int
+    ): String? {
+        val json = manifest.multiVoiceRoleMapJson ?: return null
+        return runCatching {
+            val arr = org.json.JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optInt("chunkIndex", -1) == chunkIdx) {
+                    val name = obj.optString("speakerName").trim()
+                    if (name.isNotEmpty()) return@runCatching name
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
     private fun playOfflineChunk(
         offlinePkg: com.example.audio.offline.ResolvedOfflineChapter,
         chunkIdx: Int,
         offsetInChunkMs: Long,
         speechRate: Float,
-        totalDurMs: Long
+        totalDurMs: Long,
+        expectedVersion: Long = playbackLoadVersion.get()
     ) {
+        if (expectedVersion != playbackLoadVersion.get()) return
         val chunks = offlinePkg.manifest.chunks
         if (chunkIdx !in chunks.indices) {
             handleChapterAudioCompleted()
@@ -1730,6 +1784,17 @@ class TtsPlaybackController(
             _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = "离线音频分块缺失，请前往离线听书修复") }
             return
         }
+        val speakerName = if (_state.value.multiVoiceActive) {
+            resolveOfflineSpeakerName(offlinePkg.manifest, chunkIdx)
+        } else null
+        if (!speakerName.isNullOrBlank()) {
+            _state.update {
+                it.copy(
+                    activeSpeakerName = speakerName,
+                    activeSourceBadge = "离线多角色 · $speakerName"
+                )
+            }
+        }
         startListeningTracker()
         engineManager.playChapterAudio(
             audioFile = file,
@@ -1737,17 +1802,20 @@ class TtsPlaybackController(
             speechRate = speechRate,
             onDurationReady = { },
             onPositionTick = { posMs, _ ->
+                if (expectedVersion != playbackLoadVersion.get()) return@playChapterAudio
                 val globalPos = EdgeChapterPlanner.chunkStartMs(durations, chunkIdx) + posMs
                 handleChapterAudioTick(globalPos, totalDurMs)
             },
             onDone = {
-                if (chunkIdx + 1 < chunks.size && _state.value.isPlaying) {
-                    playOfflineChunk(offlinePkg, chunkIdx + 1, 0L, _state.value.speechRate, totalDurMs)
+                if (expectedVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@playChapterAudio
+                if (chunkIdx + 1 < chunks.size) {
+                    playOfflineChunk(offlinePkg, chunkIdx + 1, 0L, _state.value.speechRate, totalDurMs, expectedVersion)
                 } else {
                     handleChapterAudioCompleted()
                 }
             },
             onError = { err ->
+                if (expectedVersion != playbackLoadVersion.get()) return@playChapterAudio
                 stopListeningTracker()
                 _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = err) }
             }
@@ -2123,6 +2191,8 @@ class TtsPlaybackController(
         if (!s.isActive || s.bookId.isBlank() || s.paragraphs.isEmpty()) return
         val myVersion = playbackLoadVersion.incrementAndGet()
         activeRuleReloadJob?.cancel()
+        activeMultiVoiceUtteranceIndex = -1
+        activeMultiVoiceChapter = null
         val snapshotBookId = s.bookId
         val snapshotChapterIndex = s.chapterIndex
         preferRealtimeOverrideBookChapter = snapshotBookId to snapshotChapterIndex
@@ -2391,7 +2461,41 @@ class TtsPlaybackController(
         )
     }
 
-    private fun playCurrentParagraph(forceSystemFallback: Boolean = false) {
+    fun invalidateMultiVoicePlanCache() {
+        activeMultiVoiceChapter = null
+        activeMultiVoiceUtteranceIndex = -1
+    }
+
+    fun switchToSingleVoice() {
+        val s = _state.value
+        if (s.bookId.isBlank()) return
+        playbackLoadVersion.incrementAndGet()
+        segmentPauseJob?.cancel()
+        activeMultiVoiceUtteranceIndex = -1
+        activeMultiVoiceChapter = null
+        scope.launch {
+            val prefs = repository.preferences.preferencesFlow.first()
+            val curCfg = prefs.multiVoiceConfig
+            val updatedOverrides = curCfg.bookOverrides.toMutableMap().apply {
+                put(s.bookId, false)
+            }
+            repository.preferences.updateMultiVoiceConfig(curCfg.copy(bookOverrides = updatedOverrides))
+            _state.update {
+                it.copy(multiVoiceActive = false, activeSpeakerName = null)
+            }
+            if (s.isActive) {
+                loadAndPlayChapter(
+                    bookId = s.bookId,
+                    chapterIndex = s.chapterIndex,
+                    explicitStartParagraph = s.currentParagraphIndex,
+                    autoStart = s.isPlaying,
+                    resumeSavedChapterProgress = false
+                )
+            }
+        }
+    }
+
+    private fun playCurrentParagraph(forceSystemFallback: Boolean = false, explicitUtteranceIndex: Int? = null) {
         val s = _state.value
         if (s.paragraphs.isEmpty()) return
         val prepared = activePreparedChapter
@@ -2508,7 +2612,8 @@ class TtsPlaybackController(
 
             val mvEnabled = prefs.multiVoiceConfig.isEnabledForBook(s.bookId)
             val mvOrch = multiVoiceOrchestrator
-            if (mvEnabled && mvOrch != null && !forceSystemFallback) {
+            if (mvEnabled && mvOrch != null && !useSystemFallback) {
+                val myVersion = playbackLoadVersion.get()
                 val mvHash = activeChapterContentHash.orEmpty()
                 val mvPlan = activeMultiVoiceChapter?.takeIf {
                     it.bookId == s.bookId && it.chapterHash == mvHash
@@ -2519,11 +2624,13 @@ class TtsPlaybackController(
                     chapterHash = mvHash,
                     prefs = prefs
                 ).also { activeMultiVoiceChapter = it }
+                if (myVersion != playbackLoadVersion.get()) return@launch
                 if (mvPlan.utterances.isNotEmpty()) {
-                    val uIdx = if (activeMultiVoiceUtteranceIndex in mvPlan.utterances.indices) {
-                        activeMultiVoiceUtteranceIndex
-                    } else {
-                        mvPlan.utterances.indexOfFirst { it.segment.rawParagraphIndex >= idx }.coerceAtLeast(0)
+                    val uIdx = when {
+                        explicitUtteranceIndex != null && explicitUtteranceIndex in mvPlan.utterances.indices -> explicitUtteranceIndex
+                        activeMultiVoiceUtteranceIndex in mvPlan.utterances.indices &&
+                            mvPlan.utterances[activeMultiVoiceUtteranceIndex].segment.rawParagraphIndex == idx -> activeMultiVoiceUtteranceIndex
+                        else -> mvPlan.utterances.indexOfFirst { it.segment.rawParagraphIndex >= idx }.coerceAtLeast(0)
                     }
                     activeMultiVoiceUtteranceIndex = uIdx
                     val utt = mvPlan.utterances[uIdx]
@@ -2562,15 +2669,30 @@ class TtsPlaybackController(
                         voiceIdOverride = utt.voiceId,
                         onBufferingChanged = { b -> _state.update { it.copy(isBuffering = b) } },
                         onDone = {
-                            if (uIdx + 1 < mvPlan.utterances.size && _state.value.isPlaying) {
-                                activeMultiVoiceUtteranceIndex = uIdx + 1
-                                playCurrentParagraph()
+                            if (myVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@speakParagraph
+                            if (uIdx + 1 < mvPlan.utterances.size) {
+                                val nextIdx = uIdx + 1
+                                val pauseMs = utt.segment.pauseAfterMs.coerceAtLeast(0)
+                                if (pauseMs > 0) {
+                                    segmentPauseJob?.cancel()
+                                    segmentPauseJob = scope.launch {
+                                        kotlinx.coroutines.delay(pauseMs.toLong())
+                                        if (myVersion == playbackLoadVersion.get() && _state.value.isPlaying) {
+                                            activeMultiVoiceUtteranceIndex = nextIdx
+                                            playCurrentParagraph(explicitUtteranceIndex = nextIdx)
+                                        }
+                                    }
+                                } else {
+                                    activeMultiVoiceUtteranceIndex = nextIdx
+                                    playCurrentParagraph(explicitUtteranceIndex = nextIdx)
+                                }
                             } else {
                                 activeMultiVoiceUtteranceIndex = -1
-                                nextChapter(saveOutgoingProgress = false)
+                                handleChapterAudioCompleted()
                             }
                         },
                         onError = { msg ->
+                            if (myVersion != playbackLoadVersion.get()) return@speakParagraph
                             stopListeningTracker()
                             _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = msg) }
                         }
