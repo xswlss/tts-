@@ -47,20 +47,35 @@ class AiAudioBookApp : Application() {
     lateinit var multiVoiceOrchestrator: MultiVoiceOrchestrator
         private set
 
-    lateinit var agentConfigStore: AgentConfigStore
-        private set
+    val agentConfigStore: AgentConfigStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AgentConfigStore(this)
+    }
 
-    lateinit var bookSourceStore: BookSourceStore
-        private set
+    val bookSourceStore: BookSourceStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        BookSourceStore(this)
+    }
 
-    lateinit var domainHealthStore: DomainHealthStore
-        private set
+    val domainHealthStore: DomainHealthStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        DomainHealthStore(this)
+    }
 
-    lateinit var bookAgentTools: BookAgentTools
-        private set
+    val bookAgentTools: BookAgentTools by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        BookAgentTools(
+            context = this,
+            repository = repository,
+            bookSourceStore = bookSourceStore,
+            domainHealthStore = domainHealthStore,
+            configStore = agentConfigStore
+        )
+    }
 
-    lateinit var deepSeekAgentHarness: DeepSeekAgentHarness
-        private set
+    val deepSeekAgentHarness: DeepSeekAgentHarness by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        DeepSeekAgentHarness(
+            configStore = agentConfigStore,
+            tools = bookAgentTools,
+            repository = repository
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -86,21 +101,6 @@ class AiAudioBookApp : Application() {
         repository.onBookContentChangedListener = { bookId ->
             playbackController.invalidateBookProgressCache(bookId)
         }
-        agentConfigStore = AgentConfigStore(this)
-        bookSourceStore = BookSourceStore(this)
-        domainHealthStore = DomainHealthStore(this)
-        bookAgentTools = BookAgentTools(
-            context = this,
-            repository = repository,
-            bookSourceStore = bookSourceStore,
-            domainHealthStore = domainHealthStore,
-            configStore = agentConfigStore
-        )
-        deepSeekAgentHarness = DeepSeekAgentHarness(
-            configStore = agentConfigStore,
-            tools = bookAgentTools,
-            repository = repository
-        )
         // Eagerly wire OfflineAudioManager & MultiVoiceOrchestrator at Application cold start
         multiVoiceOrchestrator = MultiVoiceOrchestrator(
             multiVoiceDao = database.multiVoiceDao(),
@@ -127,7 +127,7 @@ class AiAudioBookApp : Application() {
                 if (!prefs.multiVoiceConfig.isEnabledForBook(bookId)) {
                     Triple(emptyList(), emptyMap(), null)
                 } else {
-                    val hash = ChapterContentFingerprint.compute(rawParas.joinToString("\n")).orEmpty()
+                    val hash = ChapterContentFingerprint.computeFromParagraphs(rawParas).orEmpty()
                     val mv = multiVoiceOrchestrator.prepareChapterPlan(bookId, rawTitle, rawParas, hash, prefs)
                     MultiVoiceChapterPlanner.toOfflineHookPayload(mv.chunks, prefs.edgeTtsRatePercent)
                 }
@@ -136,7 +136,7 @@ class AiAudioBookApp : Application() {
                 if (!prefs.multiVoiceConfig.isEnabledForBook(bookId)) {
                     ""
                 } else {
-                    val hash = ChapterContentFingerprint.compute(rawParas.joinToString("\n")).orEmpty()
+                    val hash = ChapterContentFingerprint.computeFromParagraphs(rawParas).orEmpty()
                     multiVoiceOrchestrator.computeEffectiveMultiVoiceSignature(bookId, rawTitle, rawParas, hash, prefs)
                 }
             }
@@ -145,6 +145,14 @@ class AiAudioBookApp : Application() {
         playbackController.multiVoiceOrchestrator = multiVoiceOrchestrator
         appScope.launch {
             offlineAudioManager.recoverAfterRestart(autoResume = true)
+        }
+        appScope.launch {
+            // Warm lightweight JSON stores off the main thread so Agent screen opens instantaneously
+            runCatching {
+                agentConfigStore
+                bookSourceStore
+                domainHealthStore
+            }
         }
     }
 }

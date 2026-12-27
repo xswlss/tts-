@@ -84,6 +84,12 @@ interface BookDao {
     fun observeBookCount(): Flow<Int>
 }
 
+data class ChapterSearchRow(
+    val chapterIndex: Int,
+    val title: String,
+    val content: String
+)
+
 @Dao
 interface ChapterDao {
     @Query(
@@ -240,6 +246,9 @@ interface ChapterDao {
 
     @Query("SELECT * FROM chapters WHERE bookId = :bookId AND content IS NOT NULL AND content LIKE '%' || :keyword || '%' ORDER BY chapterIndex ASC")
     suspend fun searchCachedChapters(bookId: String, keyword: String): List<ChapterEntity>
+
+    @Query("SELECT chapterIndex, title, content FROM chapters WHERE bookId = :bookId AND content IS NOT NULL AND content LIKE '%' || :keyword || '%' ORDER BY chapterIndex ASC")
+    suspend fun searchCachedChapterRows(bookId: String, keyword: String): List<ChapterSearchRow>
 
     @Query("DELETE FROM chapters WHERE bookId = :bookId")
     suspend fun deleteChaptersForBook(bookId: String)

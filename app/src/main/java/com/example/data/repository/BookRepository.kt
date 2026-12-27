@@ -245,6 +245,9 @@ class BookRepository(
             val batchSize = 50
             var offset = 0
             var downloaded = 0
+            val existingMap = database.chapterDao().getAllChaptersOnce(bookId)
+                .associateBy { it.chapterIndex }
+                .toMutableMap()
             while (offset < total) {
                 val batch = mcpClient.fetchRemoteChaptersBatch(
                     baseUrl = prefs.mcpServerUrl,
@@ -256,7 +259,6 @@ class BookRepository(
                 ).getOrThrow()
                 if (batch.isEmpty()) break
 
-                val existingMap = database.chapterDao().getAllChaptersOnce(bookId).associateBy { it.chapterIndex }
                 val entities = batch.map { ch ->
                     val old = existingMap[ch.index]
                     val sameContent = old != null &&
@@ -271,21 +273,24 @@ class BookRepository(
                         content = ch.content,
                         wordCount = ch.wordCount.takeIf { it > 0 } ?: ch.content.count { !it.isWhitespace() },
                         isCached = true,
-                        hasCloudAudio = if (sameContent) old!!.hasCloudAudio else false,
-                        audioDurationMs = if (sameContent) old!!.audioDurationMs else 0L,
-                        audioVoiceLabel = if (sameContent) old!!.audioVoiceLabel else null,
-                        audioTtsModel = if (sameContent) old!!.audioTtsModel else null,
-                        audioTtsModelLabel = if (sameContent) old!!.audioTtsModelLabel else null,
-                        audioLocalPath = if (sameContent) old!!.audioLocalPath else null,
-                        audioAlignmentJson = if (sameContent) old!!.audioAlignmentJson else null,
-                        audioAlignmentMode = if (sameContent) old!!.audioAlignmentMode else null,
-                        lastAudioPositionMs = if (sameContent) old!!.lastAudioPositionMs else 0L,
-                        lastAudioParagraphIndex = if (sameContent) old!!.lastAudioParagraphIndex else 0,
-                        lastAudioUpdatedAt = if (sameContent) old!!.lastAudioUpdatedAt else 0L,
-                        lastAudioSourceIdentity = if (sameContent) old!!.lastAudioSourceIdentity else null
+                        hasCloudAudio = if (sameContent) old.hasCloudAudio else false,
+                        audioDurationMs = if (sameContent) old.audioDurationMs else 0L,
+                        audioVoiceLabel = if (sameContent) old.audioVoiceLabel else null,
+                        audioTtsModel = if (sameContent) old.audioTtsModel else null,
+                        audioTtsModelLabel = if (sameContent) old.audioTtsModelLabel else null,
+                        audioLocalPath = if (sameContent) old.audioLocalPath else null,
+                        audioAlignmentJson = if (sameContent) old.audioAlignmentJson else null,
+                        audioAlignmentMode = if (sameContent) old.audioAlignmentMode else null,
+                        lastAudioPositionMs = if (sameContent) old.lastAudioPositionMs else 0L,
+                        lastAudioParagraphIndex = if (sameContent) old.lastAudioParagraphIndex else 0,
+                        lastAudioUpdatedAt = if (sameContent) old.lastAudioUpdatedAt else 0L,
+                        lastAudioSourceIdentity = if (sameContent) old.lastAudioSourceIdentity else null
                     )
                 }
                 database.chapterDao().insertChapters(entities)
+                for (entity in entities) {
+                    existingMap[entity.chapterIndex] = entity
+                }
                 downloaded += entities.size
                 offset += batch.size
                 onProgress(downloaded.coerceAtMost(total), total)
@@ -452,6 +457,7 @@ class BookRepository(
                     val allNow = database.chapterDao().getAllChaptersOnce(bookId)
                     val uncachedIndices = allNow.filter { !it.isCached || it.content.isNullOrBlank() }
                     if (uncachedIndices.isNotEmpty() && totalChapters > 0) {
+                        val existingMap = allNow.associateBy { it.chapterIndex }.toMutableMap()
                         var offset = uncachedIndices.first().chapterIndex
                         val batchSize = 80
                         while (offset < totalChapters) {
@@ -465,7 +471,6 @@ class BookRepository(
                                 limit = batchSize
                             ).getOrNull().orEmpty()
                             if (batch.isEmpty()) break
-                            val existingMap = database.chapterDao().getAllChaptersOnce(bookId).associateBy { it.chapterIndex }
                             val entities = batch.map { ch ->
                                 val old = existingMap[ch.index]
                                 val sameContent = old != null &&
@@ -480,21 +485,24 @@ class BookRepository(
                                     content = ch.content,
                                     wordCount = ch.wordCount.takeIf { it > 0 } ?: ch.content.count { !it.isWhitespace() },
                                     isCached = true,
-                                    hasCloudAudio = if (sameContent) old!!.hasCloudAudio else false,
-                                    audioDurationMs = if (sameContent) old!!.audioDurationMs else 0L,
-                                    audioVoiceLabel = if (sameContent) old!!.audioVoiceLabel else null,
-                                    audioTtsModel = if (sameContent) old!!.audioTtsModel else null,
-                                    audioTtsModelLabel = if (sameContent) old!!.audioTtsModelLabel else null,
-                                    audioLocalPath = if (sameContent) old!!.audioLocalPath else null,
-                                    audioAlignmentJson = if (sameContent) old!!.audioAlignmentJson else null,
-                                    audioAlignmentMode = if (sameContent) old!!.audioAlignmentMode else null,
-                                    lastAudioPositionMs = if (sameContent) old!!.lastAudioPositionMs else 0L,
-                                    lastAudioParagraphIndex = if (sameContent) old!!.lastAudioParagraphIndex else 0,
-                                    lastAudioUpdatedAt = if (sameContent) old!!.lastAudioUpdatedAt else 0L,
-                                    lastAudioSourceIdentity = if (sameContent) old!!.lastAudioSourceIdentity else null
+                                    hasCloudAudio = if (sameContent) old.hasCloudAudio else false,
+                                    audioDurationMs = if (sameContent) old.audioDurationMs else 0L,
+                                    audioVoiceLabel = if (sameContent) old.audioVoiceLabel else null,
+                                    audioTtsModel = if (sameContent) old.audioTtsModel else null,
+                                    audioTtsModelLabel = if (sameContent) old.audioTtsModelLabel else null,
+                                    audioLocalPath = if (sameContent) old.audioLocalPath else null,
+                                    audioAlignmentJson = if (sameContent) old.audioAlignmentJson else null,
+                                    audioAlignmentMode = if (sameContent) old.audioAlignmentMode else null,
+                                    lastAudioPositionMs = if (sameContent) old.lastAudioPositionMs else 0L,
+                                    lastAudioParagraphIndex = if (sameContent) old.lastAudioParagraphIndex else 0,
+                                    lastAudioUpdatedAt = if (sameContent) old.lastAudioUpdatedAt else 0L,
+                                    lastAudioSourceIdentity = if (sameContent) old.lastAudioSourceIdentity else null
                                 )
                             }
                             database.chapterDao().insertChapters(entities)
+                            for (entity in entities) {
+                                existingMap[entity.chapterIndex] = entity
+                            }
                             offset += batch.size
                         }
                     }
@@ -506,51 +514,183 @@ class BookRepository(
         val finalTotal = maxOf(totalChapters, scannedCount)
         onProgress(scannedCount, finalTotal)
 
-        // Ultra-fast SQLite pre-filter so we only split paragraphs in chapters that actually contain the keyword
-        val candidateChapters = database.chapterDao().searchCachedChapters(bookId, keyword)
+        // Lightweight projection + O(N) single-pass match pointer: zero scanning or allocation on non-matching lines
+        val candidateChapters = database.chapterDao().searchCachedChapterRows(bookId, keyword)
         val matches = ArrayList<KeywordSearchMatch>(candidateChapters.size * 2)
+        val keywordHasSpace = keyword.indexOf(' ') >= 0
+        val keywordLen = keyword.length.coerceAtLeast(1)
+        val needIgnoreCase = keyword.any { it.lowercaseChar() != it.uppercaseChar() }
         var globalIdx = 0
         var matchedChapters = 0
 
         for (chapter in candidateChapters) {
-            val paragraphs = TextSegmenter.splitParagraphs(chapter.content)
-            val chapterHits = ArrayList<KeywordSearchMatch>()
-            for ((paraIdx, para) in paragraphs.withIndex()) {
-                var searchFrom = 0
-                var occInPara = 0
-                while (true) {
-                    val foundAt = para.indexOf(keyword, startIndex = searchFrom, ignoreCase = true)
-                    if (foundAt < 0) break
-                    val snippetStart = (foundAt - 22).coerceAtLeast(0)
-                    val snippetEnd = (foundAt + keyword.length + 34).coerceAtMost(para.length)
-                    val prefix = if (snippetStart > 0) "…" else ""
-                    val suffix = if (snippetEnd < para.length) "…" else ""
-                    val snippet = prefix + para.substring(snippetStart, snippetEnd) + suffix
-                    val hlStart = prefix.length + (foundAt - snippetStart)
-                    val hlEnd = hlStart + keyword.length
+            val content = chapter.content
+            val contentLen = content.length
+            // Advance a single match cursor linearly across the chapter (O(N) total instead of rescanning per line)
+            var nextMatch = if (keywordHasSpace) {
+                -1
+            } else if (needIgnoreCase) {
+                content.indexOf(keyword, startIndex = 0, ignoreCase = true)
+            } else {
+                content.indexOf(keyword, startIndex = 0)
+            }
+            if (!keywordHasSpace && nextMatch < 0) continue
 
-                    chapterHits.add(
-                        KeywordSearchMatch(
-                            chapterIndex = chapter.chapterIndex,
-                            chapterTitle = chapter.title.ifBlank { "第 ${chapter.chapterIndex + 1} 章" },
-                            paragraphIndex = paraIdx,
-                            occurrenceInParagraph = occInPara,
-                            globalMatchIndex = globalIdx++,
-                            snippet = snippet,
-                            highlightStart = hlStart,
-                            highlightEnd = hlEnd,
-                            chapterMatchCount = 0
-                        )
-                    )
-                    occInPara++
-                    searchFrom = foundAt + keyword.length.coerceAtLeast(1)
+            val chapterTitle = chapter.title.ifBlank { "第 ${chapter.chapterIndex + 1} 章" }
+            val chapterStartMatchIndex = matches.size
+            val hasCr = content.indexOf('\r') >= 0
+            val hasFullWidthSpace = content.indexOf('\u3000') >= 0
+            var paraIdx = 0
+            var lineStart = 0
+
+            while (lineStart <= contentLen) {
+                val nl = content.indexOf('\n', lineStart)
+                val lineEnd = if (!hasCr) {
+                    if (nl < 0) contentLen else nl
+                } else {
+                    val cr = content.indexOf('\r', lineStart)
+                    when {
+                        nl < 0 && cr < 0 -> contentLen
+                        nl < 0 -> cr
+                        cr < 0 -> nl
+                        else -> if (cr < nl) cr else nl
+                    }
+                }
+                if (lineEnd > lineStart) {
+                    var s = lineStart
+                    var e = lineEnd
+                    while (s < e) {
+                        val c = content[s]
+                        if (c <= ' ' || c == '\u3000' || (c.code >= 0x80 && c.isWhitespace())) s++ else break
+                    }
+                    while (e > s) {
+                        val c = content[e - 1]
+                        if (c <= ' ' || c == '\u3000' || (c.code >= 0x80 && c.isWhitespace())) e-- else break
+                    }
+                    if (s < e) {
+                        if (keywordHasSpace) {
+                            val para = if (hasFullWidthSpace && content.indexOf('\u3000', s).let { it in s until e }) {
+                                val sb = StringBuilder(e - s)
+                                for (k in s until e) {
+                                    val ch = content[k]
+                                    sb.append(if (ch == '\u3000') ' ' else ch)
+                                }
+                                sb.toString()
+                            } else {
+                                content.substring(s, e)
+                            }
+                            var searchFrom = 0
+                            var occInPara = 0
+                            while (true) {
+                                val foundAt = if (needIgnoreCase) {
+                                    para.indexOf(keyword, startIndex = searchFrom, ignoreCase = true)
+                                } else {
+                                    para.indexOf(keyword, startIndex = searchFrom)
+                                }
+                                if (foundAt < 0) break
+                                val snippetStart = (foundAt - 22).coerceAtLeast(0)
+                                val snippetEnd = (foundAt + keyword.length + 34).coerceAtMost(para.length)
+                                val prefix = if (snippetStart > 0) "…" else ""
+                                val suffix = if (snippetEnd < para.length) "…" else ""
+                                val snippet = prefix + para.substring(snippetStart, snippetEnd) + suffix
+                                val hlStart = prefix.length + (foundAt - snippetStart)
+                                val hlEnd = hlStart + keyword.length
+                                matches.add(
+                                    KeywordSearchMatch(
+                                        chapterIndex = chapter.chapterIndex,
+                                        chapterTitle = chapterTitle,
+                                        paragraphIndex = paraIdx,
+                                        occurrenceInParagraph = occInPara,
+                                        globalMatchIndex = globalIdx++,
+                                        snippet = snippet,
+                                        highlightStart = hlStart,
+                                        highlightEnd = hlEnd,
+                                        chapterMatchCount = 0
+                                    )
+                                )
+                                occInPara++
+                                searchFrom = foundAt + keywordLen
+                            }
+                        } else {
+                            // Fast-forward pointer if a match started in trimmed leading whitespace
+                            while (nextMatch in 0 until s) {
+                                nextMatch = if (needIgnoreCase) {
+                                    content.indexOf(keyword, startIndex = s, ignoreCase = true)
+                                } else {
+                                    content.indexOf(keyword, startIndex = s)
+                                }
+                            }
+                            if (nextMatch >= s && nextMatch + keyword.length <= e) {
+                                val normalizedPara = if (hasFullWidthSpace && content.indexOf('\u3000', s).let { it in s until e }) {
+                                    val sb = StringBuilder(e - s)
+                                    for (k in s until e) {
+                                        val ch = content[k]
+                                        sb.append(if (ch == '\u3000') ' ' else ch)
+                                    }
+                                    sb.toString()
+                                } else {
+                                    content.substring(s, e)
+                                }
+                                val paraLen = normalizedPara.length
+                                var occInPara = 0
+                                while (nextMatch >= s && nextMatch + keyword.length <= e) {
+                                    val foundAt = nextMatch - s
+                                    val snippetStart = (foundAt - 22).coerceAtLeast(0)
+                                    val snippetEnd = (foundAt + keyword.length + 34).coerceAtMost(paraLen)
+                                    val prefix = if (snippetStart > 0) "…" else ""
+                                    val suffix = if (snippetEnd < paraLen) "…" else ""
+                                    val snippet = prefix + normalizedPara.substring(snippetStart, snippetEnd) + suffix
+                                    val hlStart = prefix.length + (foundAt - snippetStart)
+                                    val hlEnd = hlStart + keyword.length
+                                    matches.add(
+                                        KeywordSearchMatch(
+                                            chapterIndex = chapter.chapterIndex,
+                                            chapterTitle = chapterTitle,
+                                            paragraphIndex = paraIdx,
+                                            occurrenceInParagraph = occInPara,
+                                            globalMatchIndex = globalIdx++,
+                                            snippet = snippet,
+                                            highlightStart = hlStart,
+                                            highlightEnd = hlEnd,
+                                            chapterMatchCount = 0
+                                        )
+                                    )
+                                    occInPara++
+                                    nextMatch = if (needIgnoreCase) {
+                                        content.indexOf(keyword, startIndex = nextMatch + keywordLen, ignoreCase = true)
+                                    } else {
+                                        content.indexOf(keyword, startIndex = nextMatch + keywordLen)
+                                    }
+                                }
+                            } else if (nextMatch in s until e) {
+                                // Match straddled line boundary; advance past lineEnd
+                                nextMatch = if (needIgnoreCase) {
+                                    content.indexOf(keyword, startIndex = lineEnd, ignoreCase = true)
+                                } else {
+                                    content.indexOf(keyword, startIndex = lineEnd)
+                                }
+                            }
+                        }
+                        paraIdx++
+                    }
+                }
+                if (lineEnd >= contentLen) break
+                lineStart = if (hasCr && content[lineEnd] == '\r' && lineEnd + 1 < contentLen && content[lineEnd + 1] == '\n') {
+                    lineEnd + 2
+                } else {
+                    lineEnd + 1
+                }
+                if (!keywordHasSpace && nextMatch < 0) {
+                    // No more occurrences anywhere in this chapter!
+                    break
                 }
             }
-            if (chapterHits.isNotEmpty()) {
+
+            val chCount = matches.size - chapterStartMatchIndex
+            if (chCount > 0) {
                 matchedChapters++
-                val chCount = chapterHits.size
-                chapterHits.forEach { hit ->
-                    matches.add(hit.copy(chapterMatchCount = chCount))
+                for (mIdx in chapterStartMatchIndex until matches.size) {
+                    matches[mIdx] = matches[mIdx].copy(chapterMatchCount = chCount)
                 }
             }
         }
@@ -620,7 +760,7 @@ class BookRepository(
 
     suspend fun recordDurationSeconds(readingDelta: Long = 0L, listeningDelta: Long = 0L) {
         if (readingDelta <= 0L && listeningDelta <= 0L) return
-        val key = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val key = DATE_KEY_FORMAT.get()!!.format(Date())
         val current = database.readingStatsDao().getStatsForDate(key) ?: ReadingStatsEntity(dateKey = key)
         database.readingStatsDao().upsertStats(
             current.copy(
@@ -726,7 +866,7 @@ class BookRepository(
             }.getOrDefault(false)
             val hashTagMatch = if (isManagedCache && contentHash12 != null) {
                 val baseName = file.nameWithoutExtension
-                val existingHashTag = Regex("_[0-9a-f]{12}$").find(baseName)?.value?.removePrefix("_")
+                val existingHashTag = HASH_TAG_SUFFIX_REGEX.find(baseName)?.value?.removePrefix("_")
                 existingHashTag == null || existingHashTag == contentHash12
             } else {
                 true
@@ -885,7 +1025,7 @@ class BookRepository(
     }
 
     private fun sanitizeCacheName(raw: String): String =
-        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "book" }
+        raw.replace(CACHE_NAME_SANITIZE_REGEX, "_").take(64).ifBlank { "book" }
 
     data class BookAudioStatusSnapshot(
         val bookId: String,
@@ -941,10 +1081,27 @@ class BookRepository(
         val safeBookDir = File(chapterAudioCacheDir, sanitizeCacheName(bookId))
         if (safeBookDir.exists() && safeBookDir.isDirectory) {
             safeBookDir.listFiles()?.forEach { f ->
-                if (f.isFile && !f.name.endsWith(".tmp") && f.length() > 256L) {
-                    val m = Regex("^ch_(\\d+)\\.").find(f.name)
-                    m?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { idx ->
-                        localSet.add(idx)
+                val name = f.name
+                if (name.startsWith("ch_") && !name.endsWith(".tmp") && f.isFile && f.length() > 256L) {
+                    val dotIdx = name.indexOf('.', startIndex = 3)
+                    val endNum = if (dotIdx > 3) dotIdx else name.indexOf('_', startIndex = 3)
+                    if (endNum > 3) {
+                        var valid = true
+                        var num = 0
+                        for (k in 3 until endNum) {
+                            val d = name[k] - '0'
+                            if (d !in 0..9) {
+                                valid = false
+                                break
+                            }
+                            num = num * 10 + d
+                        }
+                        if (valid && dotIdx > 3) {
+                            // Verify exact match to "^ch_(\\d+)\\."
+                            if (endNum == dotIdx) {
+                                localSet.add(num)
+                            }
+                        }
                     }
                 }
             }
@@ -952,8 +1109,9 @@ class BookRepository(
 
         var syncedFromServer = false
         var cloudBackedOnServer = false
-        val prefs = preferences.preferencesFlow.first()
-        if (refreshRemote && prefs.isCloudApproved && prefs.mcpServerUrl.isNotBlank() && prefs.deviceToken.isNotBlank()) {
+        if (refreshRemote) {
+            val prefs = preferences.preferencesFlow.first()
+            if (prefs.isCloudApproved && prefs.mcpServerUrl.isNotBlank() && prefs.deviceToken.isNotBlank()) {
             val remoteRes = handleAuthFailure(
                 mcpClient.fetchBookAudioList(
                     baseUrl = prefs.mcpServerUrl,
@@ -1011,6 +1169,7 @@ class BookRepository(
                     chapters = chapterDao.getChapterSummariesOnce(bookId)
                     chapters.forEach { titleMap[it.chapterIndex] = it.title }
                 }
+            }
             }
         }
 
@@ -1449,6 +1608,12 @@ class BookRepository(
     suspend fun clearLocalCaches() = clearTemporaryCaches()
 
     companion object {
+        private val HASH_TAG_SUFFIX_REGEX = Regex("_[0-9a-f]{12}$")
+        private val CACHE_NAME_SANITIZE_REGEX = Regex("[^a-zA-Z0-9._-]")
+        private val DATE_KEY_FORMAT = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        }
+
         fun resolveRemoteCoverUrl(baseUrl: String, remoteCoverUrl: String?): String? {
             val trimmed = remoteCoverUrl?.trim().orEmpty()
             if (trimmed.isBlank()) return null

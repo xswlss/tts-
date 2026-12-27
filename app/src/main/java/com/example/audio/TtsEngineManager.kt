@@ -60,17 +60,27 @@ class TtsEngineManager(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val gson = Gson()
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .build()
-    private val edgeDirectClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .build()
-    private val edgeTtsClient = EdgeTtsClient(edgeDirectClient)
-    val localModelManager = com.example.audio.localneural.LocalNeuralModelManager(context)
-    val localNeuralEngine = com.example.audio.localneural.LocalOnnxTtsEngine(context, localModelManager)
+    private val httpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .build()
+    }
+    private val edgeDirectClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        httpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+    private val edgeTtsClient: EdgeTtsClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        EdgeTtsClient(edgeDirectClient)
+    }
+    val localModelManager: com.example.audio.localneural.LocalNeuralModelManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        com.example.audio.localneural.LocalNeuralModelManager(context)
+    }
+    val localNeuralEngine: com.example.audio.localneural.LocalOnnxTtsEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        com.example.audio.localneural.LocalOnnxTtsEngine(context, localModelManager)
+    }
     @Volatile
     private var preferVpsEdgeRelay: Boolean = false
     @Volatile

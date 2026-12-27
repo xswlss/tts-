@@ -116,16 +116,21 @@ class NovelTextCleanupEngine {
             // 3. Site ads / watermarks / bare URLs (strip inline bracketed watermarks & URLs FIRST
             //    so normal story sentences containing an inline watermark are preserved!)
             if (config.filterSiteAdsAndUrls) {
-                val hadInlineUrl = INLINE_URL_REGEX.containsMatchIn(tracked.text)
-                val afterBracketAd = tracked.replaceRegex(INLINE_BRACKET_AD_REGEX, "").trim()
-                if (afterBracketAd.length < tracked.length) {
-                    hits.add(CleanupHit("site_ad", "网站广告水印", tracked.length - afterBracketAd.length))
-                    tracked = afterBracketAd
+                val mayHaveUrl = mayContainUrl(tracked.text)
+                val hadInlineUrl = mayHaveUrl && INLINE_URL_REGEX.containsMatchIn(tracked.text)
+                if (hasOpeningBracket(tracked.text)) {
+                    val afterBracketAd = tracked.replaceRegex(INLINE_BRACKET_AD_REGEX, "").trim()
+                    if (afterBracketAd.length < tracked.length) {
+                        hits.add(CleanupHit("site_ad", "网站广告水印", tracked.length - afterBracketAd.length))
+                        tracked = afterBracketAd
+                    }
                 }
-                val afterUrl = tracked.replaceRegex(INLINE_URL_REGEX, "").trim()
-                if (afterUrl.length < tracked.length) {
-                    hits.add(CleanupHit("url", "推广网址链接", tracked.length - afterUrl.length))
-                    tracked = afterUrl
+                if (hadInlineUrl) {
+                    val afterUrl = tracked.replaceRegex(INLINE_URL_REGEX, "").trim()
+                    if (afterUrl.length < tracked.length) {
+                        hits.add(CleanupHit("url", "推广网址链接", tracked.length - afterUrl.length))
+                        tracked = afterUrl
+                    }
                 }
                 if (tracked.isEmpty()) {
                     results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
@@ -152,10 +157,12 @@ class NovelTextCleanupEngine {
                     results.add(ParagraphProcessingResult(i, raw, "", filteredOut = true, modified = true, hits = hits))
                     continue
                 }
-                val afterInlinePromo = tracked.replaceRegex(INLINE_BRACKET_PROMO_REGEX, "").trim()
-                if (afterInlinePromo.length < tracked.length && afterInlinePromo.isNotEmpty()) {
-                    hits.add(CleanupHit("promo_ticket", "求票宣传内容", tracked.length - afterInlinePromo.length))
-                    tracked = afterInlinePromo
+                if (hasOpeningBracket(tracked.text)) {
+                    val afterInlinePromo = tracked.replaceRegex(INLINE_BRACKET_PROMO_REGEX, "").trim()
+                    if (afterInlinePromo.length < tracked.length && afterInlinePromo.isNotEmpty()) {
+                        hits.add(CleanupHit("promo_ticket", "求票宣传内容", tracked.length - afterInlinePromo.length))
+                        tracked = afterInlinePromo
+                    }
                 }
             }
 
@@ -370,20 +377,95 @@ class NovelTextCleanupEngine {
 
     private fun isPureDecorativeDivider(text: String): Boolean {
         if (text.length < 3) return false
-        return DECORATIVE_DIVIDER_REGEX.matches(text)
+        for (i in text.indices) {
+            if (!isDecorativeDividerChar(text[i])) return false
+        }
+        return true
+    }
+
+    private fun isDecorativeDividerChar(ch: Char): Boolean {
+        if (ch.isWhitespace()) return true
+        return when (ch) {
+            '=', '-', '*', '_', '~', '～', '·', '•', '★', '☆', '◆', '◇', '■', '□', '●', '○',
+            '▲', '△', '▼', '▽', '※', '¤', '╬', '═', '─', '━', '┃', '┆', '┈', '┉', '┊',
+            '…', '—', '+', '|', '/', '\\', '#' -> true
+            else -> false
+        }
     }
 
     private fun collapseExcessiveDecorativeSymbols(input: TrackedText): TrackedText {
-        // Keep normal Chinese ellipsis (……) and em-dash (——), only collapse long junk runs (>= 5 chars)
-        return input.replaceRegex(EXCESSIVE_SYMBOL_RUN_REGEX) { m ->
-            val ch = m.value[0]
-            when (ch) {
-                '—' -> "——"
-                '…' -> "……"
-                '.' -> "..."
-                else -> ""
+        val text = input.text
+        var hasExcessiveRun = false
+        var hasMultiSpace = false
+        var runCount = 0
+        var dotRun = 0
+        var spaceRun = 0
+        for (i in text.indices) {
+            val ch = text[i]
+            if (ch.isWhitespace()) {
+                spaceRun++
+                if (spaceRun >= 2) hasMultiSpace = true
+            } else {
+                spaceRun = 0
             }
-        }.replaceRegex(Regex("\\s{2,}"), " ").trim()
+            if (ch == '.') {
+                dotRun++
+                if (dotRun >= 6) hasExcessiveRun = true
+                runCount = 0
+            } else {
+                dotRun = 0
+                if (isExcessiveSymbolChar(ch)) {
+                    runCount++
+                    if (runCount >= 5) hasExcessiveRun = true
+                } else {
+                    runCount = 0
+                }
+            }
+        }
+        if (!hasExcessiveRun && !hasMultiSpace) return input
+
+        // Keep normal Chinese ellipsis (……) and em-dash (——), only collapse long junk runs (>= 5 chars)
+        var out = if (hasExcessiveRun) {
+            input.replaceRegex(EXCESSIVE_SYMBOL_RUN_REGEX) { m ->
+                val ch = m.value[0]
+                when (ch) {
+                    '—' -> "——"
+                    '…' -> "……"
+                    '.' -> "..."
+                    else -> ""
+                }
+            }
+        } else {
+            input
+        }
+        if (hasMultiSpace || hasExcessiveRun) {
+            out = out.replaceRegex(MULTI_WHITESPACE_REGEX, " ").trim()
+        }
+        return out
+    }
+
+    private fun isExcessiveSymbolChar(ch: Char): Boolean = when (ch) {
+        '=', '-', '*', '_', '~', '～', '·', '•', '★', '☆', '◆', '◇', '■', '□', '●', '○',
+        '▲', '△', '▼', '▽', '※', '¤', '╬', '═', '─', '━', '┃', '┆', '┈', '┉', '┊',
+        '—', '…', '#', '|', '^' -> true
+        else -> false
+    }
+
+    private fun hasOpeningBracket(text: String): Boolean {
+        for (i in text.indices) {
+            when (text[i]) {
+                '（', '(', '[', '【' -> return true
+            }
+        }
+        return false
+    }
+
+    private fun mayContainUrl(text: String): Boolean {
+        for (i in text.indices) {
+            val c = text[i]
+            if (c == '.' || c == ':') return true
+        }
+        return false
     }
 
     private fun isHighConfidenceDuplicateCandidate(raw: String, norm: String): Boolean {
@@ -393,11 +475,14 @@ class NovelTextCleanupEngine {
         return true
     }
 
-    private fun hasDialogueQuote(text: String): Boolean =
-        text.contains('“') || text.contains('”') ||
-            text.contains('「') || text.contains('」') ||
-            text.contains('『') || text.contains('』') ||
-            text.contains('"')
+    private fun hasDialogueQuote(text: String): Boolean {
+        for (i in text.indices) {
+            when (text[i]) {
+                '“', '”', '「', '」', '『', '』', '"' -> return true
+            }
+        }
+        return false
+    }
 
     private fun normalizeForExactMatch(text: String): String = buildString(text.length) {
         for (ch in text) {
@@ -483,5 +568,7 @@ class NovelTextCleanupEngine {
         private val EXCESSIVE_SYMBOL_RUN_REGEX = Regex(
             """([=\-*_~～·•★☆◆◇■□●○▲△▼▽※¤╬═─━┃┆┈┉┊—…#|^]{5,}|\.{6,})"""
         )
+
+        private val MULTI_WHITESPACE_REGEX = Regex("""\s{2,}""")
     }
 }

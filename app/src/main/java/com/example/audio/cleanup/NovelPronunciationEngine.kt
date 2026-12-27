@@ -123,12 +123,12 @@ class NovelPronunciationEngine {
                 true
             }
             "大宛" -> {
-                if (nextChar != null && nextChar in setOf('如', '若', '似')) return false
+                if (nextChar != null && nextChar in DAWAN_RIGHT_BLOCK_CHARS) return false
                 true
             }
             "可汗" -> {
-                if (prevChar != null && prevChar in setOf('不', '无', '宁', '岂', '何')) return false
-                if (nextChar != null && nextChar in setOf('颜', '流', '滴', '水', '珠', '毛', '衫', '血', '液', '渍', '味')) return false
+                if (prevChar != null && prevChar in KEHAN_LEFT_BLOCK_CHARS) return false
+                if (nextChar != null && nextChar in KEHAN_RIGHT_BLOCK_CHARS) return false
                 true
             }
             else -> true
@@ -188,6 +188,15 @@ class NovelPronunciationEngine {
             '院', '馆', '店', '厂', '站', '船', '机', '首', '学', '族', '道', '剑', '路', '很', '多',
             '成', '增', '拉', '延', '漫', '细', '修', '瘦', '高', '矮', '短', '不', '太', '更', '最', '越'
         )
+        private val DAWAN_RIGHT_BLOCK_CHARS = setOf('如', '若', '似')
+        private val KEHAN_LEFT_BLOCK_CHARS = setOf('不', '无', '宁', '岂', '何')
+        private val KEHAN_RIGHT_BLOCK_CHARS = setOf(
+            '颜', '流', '滴', '水', '珠', '毛', '衫', '血', '液', '渍', '味'
+        )
+
+        internal val BUILTIN_ONLY_INDEX: Map<Char, List<PronunciationRule>> by lazy {
+            NovelPronunciationEngine().buildIndex(BuiltinPronunciationPresets.entries)
+        }
     }
 
     fun previewSentence(
@@ -217,10 +226,15 @@ class DictionaryPronunciationStage(
     override val stageId: String = "pronunciation_dictionary"
 
     override fun process(context: SpeechPipelineContext): SpeechPipelineContext {
-        val activeRules = context.pronunciationConfig.effectiveRulesForBook(context.bookId)
-        if (activeRules.isEmpty()) return context
-
-        val index = engine.buildIndex(activeRules)
+        val cfg = context.pronunciationConfig
+        if (!cfg.enabled) return context
+        val index = if (cfg.rules.isEmpty() && cfg.enableBuiltinNames) {
+            NovelPronunciationEngine.BUILTIN_ONLY_INDEX
+        } else {
+            val activeRules = cfg.effectiveRulesForBook(context.bookId)
+            if (activeRules.isEmpty()) return context
+            engine.buildIndex(activeRules)
+        }
         if (index.isEmpty()) return context
 
         // Apply to chapter title

@@ -63,13 +63,58 @@ data class BookImportMetadata(
 
 object TextSegmenter {
     fun splitParagraphs(content: String?): List<String> {
-        if (content.isNullOrBlank()) return emptyList()
-        return content
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .split("\n")
-            .map { it.trim().replace("\u3000", " ").trim() }
-            .filter { it.isNotEmpty() }
+        if (content.isNullOrEmpty()) return emptyList()
+        val len = content.length
+        val result = ArrayList<String>((len / 64).coerceIn(8, 256))
+        val hasCr = content.indexOf('\r') >= 0
+        val hasFullWidthSpace = content.indexOf('\u3000') >= 0
+        var lineStart = 0
+        while (lineStart <= len) {
+            val nl = content.indexOf('\n', lineStart)
+            val lineEnd = if (!hasCr) {
+                if (nl < 0) len else nl
+            } else {
+                val cr = content.indexOf('\r', lineStart)
+                when {
+                    nl < 0 && cr < 0 -> len
+                    nl < 0 -> cr
+                    cr < 0 -> nl
+                    else -> if (cr < nl) cr else nl
+                }
+            }
+            if (lineEnd > lineStart) {
+                var s = lineStart
+                var e = lineEnd
+                while (s < e) {
+                    val c = content[s]
+                    if (c <= ' ' || c == '\u3000' || (c.code >= 0x80 && c.isWhitespace())) s++ else break
+                }
+                while (e > s) {
+                    val c = content[e - 1]
+                    if (c <= ' ' || c == '\u3000' || (c.code >= 0x80 && c.isWhitespace())) e-- else break
+                }
+                if (s < e) {
+                    val fw = if (hasFullWidthSpace) content.indexOf('\u3000', s) else -1
+                    if (fw < 0 || fw >= e) {
+                        result.add(content.substring(s, e))
+                    } else {
+                        val sb = StringBuilder(e - s)
+                        for (k in s until e) {
+                            val ch = content[k]
+                            sb.append(if (ch == '\u3000') ' ' else ch)
+                        }
+                        result.add(sb.toString())
+                    }
+                }
+            }
+            if (lineEnd >= len) break
+            lineStart = if (hasCr && content[lineEnd] == '\r' && lineEnd + 1 < len && content[lineEnd + 1] == '\n') {
+                lineEnd + 2
+            } else {
+                lineEnd + 1
+            }
+        }
+        return result
     }
 }
 
@@ -583,7 +628,15 @@ class BookImporter(
                         val bodyText = if (paragraphNodes.isNotEmpty()) {
                             val lines = LinkedHashSet<String>()
                             for (node in paragraphNodes) {
-                                if (node.children().any { it.tagName() in setOf("p", "div") }) continue
+                                var hasNestedBlock = false
+                                for (child in node.children()) {
+                                    val tn = child.tagName()
+                                    if (tn == "p" || tn == "div") {
+                                        hasNestedBlock = true
+                                        break
+                                    }
+                                }
+                                if (hasNestedBlock) continue
                                 val t = node.text().trim()
                                 if (t.isNotEmpty()) lines.add(t)
                             }
@@ -634,7 +687,7 @@ class BookImporter(
                                 }
                                 coverDirRef = coverDir
                                 val ext = coverManifestItem.path.substringAfterLast('.', "jpg")
-                                    .replace(Regex("[^a-zA-Z0-9]"), "")
+                                    .filter { it.isLetterOrDigit() }
                                     .take(5)
                                     .ifBlank { "jpg" }
                                 val coverBytes = readZipFileEntryBytes(zipFile, coverEntry, maxBytes = 8 * 1024 * 1024)

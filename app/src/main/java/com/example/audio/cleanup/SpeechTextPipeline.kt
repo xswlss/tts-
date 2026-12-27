@@ -75,18 +75,22 @@ class SpeechTextPipeline(
         pronunciationConfig: PronunciationConfig = PronunciationConfig(),
         segmentationConfig: SmartSegmentationConfig = SmartSegmentationConfig()
     ): PreparedSpeechChapter {
-        val seedEntries = rawParagraphs.mapIndexed { idx, text ->
-            val tracked = TrackedText.identity(text)
-            ParagraphProcessingResult(
-                rawIndex = idx,
-                rawText = text,
-                spokenText = text,
-                filteredOut = false,
-                modified = false,
-                hits = emptyList(),
-                spokenCharRawStarts = tracked.rawStarts,
-                spokenCharRawEnds = tracked.rawEnds
-            )
+        val seedEntries = if (stages.firstOrNull() is TextCleanupStage) {
+            emptyList()
+        } else {
+            rawParagraphs.mapIndexed { idx, text ->
+                val tracked = TrackedText.identity(text)
+                ParagraphProcessingResult(
+                    rawIndex = idx,
+                    rawText = text,
+                    spokenText = text,
+                    filteredOut = false,
+                    modified = false,
+                    hits = emptyList(),
+                    spokenCharRawStarts = tracked.rawStarts,
+                    spokenCharRawEnds = tracked.rawEnds
+                )
+            }
         }
         var ctx = SpeechPipelineContext(
             bookId = bookId,

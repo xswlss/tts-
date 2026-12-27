@@ -40,10 +40,12 @@ class AiSpeakerAttributionClient(
     private val httpPostJson: (suspend (url: String, apiKey: String, bodyJson: String) -> Result<String>)? = null
 ) {
     private val gson = Gson()
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
 
     suspend fun identifySpeakers(
         bookId: String,

@@ -63,7 +63,7 @@ object BuiltinGuideSeeder {
                 chapterIndex = idx,
                 title = title,
                 content = body,
-                wordCount = body.replace(Regex("\\s+"), "").length,
+                wordCount = body.count { !it.isWhitespace() },
                 isCached = true
             )
         }

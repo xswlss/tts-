@@ -25,7 +25,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -87,18 +89,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -120,6 +132,8 @@ import com.example.ui.components.sourceBadgeLabel
 import com.example.ui.theme.TomatoGradientBrush
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -531,6 +545,196 @@ fun BookshelfScreen(
                     },
                     label = "bookshelf_layout_mode"
                 ) { isGrid ->
+                    val haptic = LocalHapticFeedback.current
+                    val density = LocalDensity.current
+                    val gapTolerancePx = with(density) { 18.dp.toPx() }
+                    val edgeZonePx = with(density) { 64.dp.toPx() }
+                    val maxAutoScrollPxPerFrame = with(density) { 22.dp.toPx() }
+
+                    val itemRootBounds = remember(isGrid) { mutableMapOf<String, Rect>() }
+                    var containerCoords by remember(isGrid) { mutableStateOf<LayoutCoordinates?>(null) }
+
+                    val latestManageMode by rememberUpdatedState(manageMode)
+                    val latestSelectedIds by rememberUpdatedState(selectedIds)
+                    val latestFilteredBooks by rememberUpdatedState(filteredBooks)
+                    val latestInteractionBlocked by rememberUpdatedState(interactionBlocked)
+                    val latestOnManageModeChange by rememberUpdatedState(onManageModeChange)
+                    val latestOnSelectedIdsChange by rememberUpdatedState(onSelectedIdsChange)
+
+                    var isDragSelecting by remember(isGrid) { mutableStateOf(false) }
+                    var dragPointerLocalPos by remember(isGrid) { mutableStateOf(Offset.Zero) }
+                    var autoScrollSpeedPx by remember(isGrid) { mutableFloatStateOf(0f) }
+                    var dragAnchorIndex by remember(isGrid) { mutableIntStateOf(-1) }
+                    var dragLastEndIndex by remember(isGrid) { mutableIntStateOf(-1) }
+                    var dragBaseSelection by remember(isGrid) { mutableStateOf<Set<String>>(emptySet()) }
+                    var dragSelectTarget by remember(isGrid) { mutableStateOf(true) }
+
+                    fun hitTestBookIndex(localPos: Offset, allowMargin: Boolean): Int? {
+                        val coords = containerCoords?.takeIf { it.isAttached } ?: return null
+                        val rootPos = coords.localToRoot(localPos)
+                        val list = latestFilteredBooks
+                        if (list.isEmpty()) return null
+                        for (i in list.indices) {
+                            val rect = itemRootBounds[list[i].id] ?: continue
+                            if (rect.contains(rootPos)) return i
+                        }
+                        if (!allowMargin) return null
+                        var bestIdx: Int? = null
+                        var bestDistSq = gapTolerancePx * gapTolerancePx
+                        for (i in list.indices) {
+                            val rect = itemRootBounds[list[i].id] ?: continue
+                            val dx = when {
+                                rootPos.x < rect.left -> rect.left - rootPos.x
+                                rootPos.x > rect.right -> rootPos.x - rect.right
+                                else -> 0f
+                            }
+                            val dy = when {
+                                rootPos.y < rect.top -> rect.top - rootPos.y
+                                rootPos.y > rect.bottom -> rootPos.y - rect.bottom
+                                else -> 0f
+                            }
+                            val distSq = dx * dx + dy * dy
+                            if (distSq <= bestDistSq) {
+                                bestDistSq = distSq
+                                bestIdx = i
+                            }
+                        }
+                        return bestIdx
+                    }
+
+                    fun applyDragRange(
+                        anchorIdx: Int,
+                        endIdx: Int,
+                        baseSel: Set<String>,
+                        selectMode: Boolean
+                    ) {
+                        val list = latestFilteredBooks
+                        if (list.isEmpty() || anchorIdx < 0) return
+                        val safeAnchor = anchorIdx.coerceIn(0, list.lastIndex)
+                        val safeEnd = endIdx.coerceIn(0, list.lastIndex)
+                        val lo = minOf(safeAnchor, safeEnd)
+                        val hi = maxOf(safeAnchor, safeEnd)
+                        val rangeIds = buildSet(hi - lo + 1) {
+                            for (i in lo..hi) add(list[i].id)
+                        }
+                        val next = if (selectMode) baseSel + rangeIds else baseSel - rangeIds
+                        latestOnSelectedIdsChange(next)
+                    }
+
+                    // Continuous edge auto-scroll during long-press slide selection
+                    LaunchedEffect(isDragSelecting, isGrid) {
+                        if (!isDragSelecting) return@LaunchedEffect
+                        while (isDragSelecting) {
+                            val speed = autoScrollSpeedPx
+                            if (speed != 0f) {
+                                val scrolled = if (isGrid) gridState.scrollBy(speed) else listState.scrollBy(speed)
+                                if (scrolled != 0f) {
+                                    val hitIdx = hitTestBookIndex(dragPointerLocalPos, allowMargin = true)
+                                    if (hitIdx != null && hitIdx != dragLastEndIndex) {
+                                        dragLastEndIndex = hitIdx
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        applyDragRange(dragAnchorIndex, hitIdx, dragBaseSelection, dragSelectTarget)
+                                    }
+                                }
+                            }
+                            delay(16L)
+                        }
+                    }
+
+                    val dragSelectModifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) containerCoords = coords
+                        }
+                        .pointerInput(isGrid) {
+                            val touchSlop = viewConfiguration.touchSlop
+                            val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+                            awaitEachGesture {
+                                val down = awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Initial
+                                )
+                                if (latestInteractionBlocked) return@awaitEachGesture
+                                val startHitIdx = hitTestBookIndex(down.position, allowMargin = false)
+                                    ?: return@awaitEachGesture
+
+                                val pointerId = down.id
+                                var currentPos = down.position
+                                val earlyCancel = withTimeoutOrNull(longPressTimeout) {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == pointerId }
+                                            ?: return@withTimeoutOrNull true
+                                        if (!change.pressed) return@withTimeoutOrNull true
+                                        if ((change.position - down.position).getDistance() > touchSlop) {
+                                            return@withTimeoutOrNull true
+                                        }
+                                        currentPos = change.position
+                                    }
+                                }
+                                // Only engage drag-select when finger stayed pressed & stationary for longPressTimeout
+                                if (earlyCancel != null) return@awaitEachGesture
+
+                                val booksSnapshot = latestFilteredBooks
+                                val anchorIdx = hitTestBookIndex(currentPos, allowMargin = true)
+                                    ?: startHitIdx.takeIf { it in booksSnapshot.indices }
+                                    ?: return@awaitEachGesture
+                                val anchorBook = booksSnapshot.getOrNull(anchorIdx) ?: return@awaitEachGesture
+
+                                val alreadyInManage = latestManageMode
+                                val baseSel = if (alreadyInManage) latestSelectedIds else emptySet()
+                                val selectMode = if (alreadyInManage) !baseSel.contains(anchorBook.id) else true
+
+                                if (!alreadyInManage) {
+                                    latestOnManageModeChange(true)
+                                }
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+
+                                dragAnchorIndex = anchorIdx
+                                dragLastEndIndex = anchorIdx
+                                dragBaseSelection = baseSel
+                                dragSelectTarget = selectMode
+                                dragPointerLocalPos = currentPos
+                                isDragSelecting = true
+                                applyDragRange(anchorIdx, anchorIdx, baseSel, selectMode)
+
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                        change.consume()
+                                        if (!change.pressed) break
+
+                                        currentPos = change.position
+                                        dragPointerLocalPos = currentPos
+
+                                        val viewportH = size.height.toFloat()
+                                        autoScrollSpeedPx = when {
+                                            viewportH <= 0f -> 0f
+                                            currentPos.y < edgeZonePx -> {
+                                                val factor = ((edgeZonePx - currentPos.y) / edgeZonePx).coerceIn(0f, 1f)
+                                                -maxAutoScrollPxPerFrame * factor
+                                            }
+                                            currentPos.y > viewportH - edgeZonePx -> {
+                                                val factor = ((currentPos.y - (viewportH - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
+                                                maxAutoScrollPxPerFrame * factor
+                                            }
+                                            else -> 0f
+                                        }
+
+                                        val hitIdx = hitTestBookIndex(currentPos, allowMargin = true)
+                                        if (hitIdx != null && hitIdx != dragLastEndIndex) {
+                                            dragLastEndIndex = hitIdx
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            applyDragRange(anchorIdx, hitIdx, baseSel, selectMode)
+                                        }
+                                    }
+                                } finally {
+                                    autoScrollSpeedPx = 0f
+                                    isDragSelecting = false
+                                }
+                            }
+                        }
+
                     if (isGrid) {
                         LazyVerticalGrid(
                             state = gridState,
@@ -545,6 +749,7 @@ fun BookshelfScreen(
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                             modifier = Modifier
                                 .fillMaxSize()
+                                .then(dragSelectModifier)
                                 .clickable(
                                     enabled = manageMode,
                                     interactionSource = remember { MutableInteractionSource() },
@@ -556,7 +761,10 @@ fun BookshelfScreen(
                                 val isSelected = selectedIds.contains(book.id)
                                 var itemCoverBounds by remember(book.id) { mutableStateOf<Rect?>(null) }
                                 DisposableEffect(book.id) {
-                                    onDispose { onClearCoverBounds(book.id, itemCoverBounds) }
+                                    onDispose {
+                                        itemRootBounds.remove(book.id)
+                                        onClearCoverBounds(book.id, itemCoverBounds)
+                                    }
                                 }
                                 BookshelfGridItem(
                                     book = book,
@@ -564,11 +772,17 @@ fun BookshelfScreen(
                                     isSelected = isSelected,
                                     isHiddenForTransition = hiddenBookId == book.id,
                                     interactionBlocked = interactionBlocked,
-                                    modifier = Modifier.animateItem(
-                                        fadeInSpec = tween(220),
-                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                                        fadeOutSpec = tween(180)
-                                    ),
+                                    modifier = Modifier
+                                        .animateItem(
+                                            fadeInSpec = tween(220),
+                                            placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                            fadeOutSpec = tween(180)
+                                        )
+                                        .onGloballyPositioned { coords ->
+                                            if (coords.isAttached) {
+                                                itemRootBounds[book.id] = coords.boundsInRoot()
+                                            }
+                                        },
                                     onCoverBoundsChanged = { rect ->
                                         itemCoverBounds = rect
                                         onReportCoverBounds(book.id, rect)
@@ -581,12 +795,6 @@ fun BookshelfScreen(
                                         } else if (!interactionBlocked) {
                                             viewModel.recordBookSwitch(book.id)
                                             onOpenReader(book, itemCoverBounds, true)
-                                        }
-                                    },
-                                    onLongClick = {
-                                        if (!manageMode && !interactionBlocked) {
-                                            onManageModeChange(true)
-                                            onSelectedIdsChange(setOf(book.id))
                                         }
                                     },
                                     onQuickListen = {
@@ -613,6 +821,7 @@ fun BookshelfScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier
                                 .fillMaxSize()
+                                .then(dragSelectModifier)
                                 .clickable(
                                     enabled = manageMode,
                                     interactionSource = remember { MutableInteractionSource() },
@@ -624,7 +833,10 @@ fun BookshelfScreen(
                                 val isSelected = selectedIds.contains(book.id)
                                 var itemCoverBounds by remember(book.id) { mutableStateOf<Rect?>(null) }
                                 DisposableEffect(book.id) {
-                                    onDispose { onClearCoverBounds(book.id, itemCoverBounds) }
+                                    onDispose {
+                                        itemRootBounds.remove(book.id)
+                                        onClearCoverBounds(book.id, itemCoverBounds)
+                                    }
                                 }
                                 BookshelfListItem(
                                     book = book,
@@ -632,11 +844,17 @@ fun BookshelfScreen(
                                     isSelected = isSelected,
                                     isHiddenForTransition = hiddenBookId == book.id,
                                     interactionBlocked = interactionBlocked,
-                                    modifier = Modifier.animateItem(
-                                        fadeInSpec = tween(220),
-                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                                        fadeOutSpec = tween(180)
-                                    ),
+                                    modifier = Modifier
+                                        .animateItem(
+                                            fadeInSpec = tween(220),
+                                            placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                            fadeOutSpec = tween(180)
+                                        )
+                                        .onGloballyPositioned { coords ->
+                                            if (coords.isAttached) {
+                                                itemRootBounds[book.id] = coords.boundsInRoot()
+                                            }
+                                        },
                                     onCoverBoundsChanged = { rect ->
                                         itemCoverBounds = rect
                                         onReportCoverBounds(book.id, rect)
@@ -649,12 +867,6 @@ fun BookshelfScreen(
                                         } else if (!interactionBlocked) {
                                             viewModel.recordBookSwitch(book.id)
                                             onOpenReader(book, itemCoverBounds, false)
-                                        }
-                                    },
-                                    onLongClick = {
-                                        if (!manageMode && !interactionBlocked) {
-                                            onManageModeChange(true)
-                                            onSelectedIdsChange(setOf(book.id))
                                         }
                                     },
                                     onQuickListen = {
@@ -715,7 +927,6 @@ fun BookshelfScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BookshelfGridItem(
     book: BookEntity,
@@ -726,7 +937,6 @@ private fun BookshelfGridItem(
     modifier: Modifier = Modifier,
     onCoverBoundsChanged: (Rect) -> Unit,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
     onQuickListen: () -> Unit,
     onOpenDetail: () -> Unit
 ) {
@@ -742,7 +952,7 @@ private fun BookshelfGridItem(
             .fillMaxWidth()
             .pressScaleFeedback(enabled = !interactionBlocked, pressedScale = 0.96f)
             .clip(RoundedCornerShape(10.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .clickable(onClick = onClick)
             .testTag("book_grid_item_${book.id}")
     ) {
         Box(
@@ -886,7 +1096,6 @@ private fun BookshelfGridItem(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BookshelfListItem(
     book: BookEntity,
@@ -897,7 +1106,6 @@ private fun BookshelfListItem(
     modifier: Modifier = Modifier,
     onCoverBoundsChanged: (Rect) -> Unit,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
     onQuickListen: () -> Unit,
     onOpenDetail: () -> Unit
 ) {
@@ -911,7 +1119,7 @@ private fun BookshelfListItem(
             .fillMaxWidth()
             .pressScaleFeedback(enabled = !interactionBlocked, pressedScale = 0.98f)
             .clip(RoundedCornerShape(12.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .clickable(onClick = onClick)
     ) {
         Row(
             modifier = Modifier
@@ -922,7 +1130,8 @@ private fun BookshelfListItem(
             AnimatedVisibility(visible = manageMode) {
                 Checkbox(
                     checked = isSelected,
-                    onCheckedChange = { onClick() }
+                    onCheckedChange = null,
+                    modifier = Modifier.padding(end = 10.dp)
                 )
             }
             BookCoverCard(
@@ -1154,7 +1363,7 @@ fun BookshelfManageBottomBar(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "点击空白处退出",
+                        text = "长按滑动连选 · 点空白退出",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1

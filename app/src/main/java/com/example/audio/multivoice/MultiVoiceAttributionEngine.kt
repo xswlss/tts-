@@ -20,18 +20,34 @@ import com.example.audio.cleanup.SpokenUtteranceSegment
  */
 class MultiVoiceAttributionEngine {
 
-    private val speechVerbs = listOf(
-        "说道", "问道", "答道", "叫道", "喊道", "笑道", "冷笑道", "低声道", "轻声道", "叹道",
-        "吼道", "喝道", "嘟囔道", "嘀咕道", "喃喃道", "开口道", "接话道", "反问道", "沉声道",
-        "说", "问", "答", "喊", "叫", "笑", "叹", "道", "补了句", "收起", "推开", "点头", "摇头", "皱眉", "抬眼"
-    )
+    companion object {
+        private val SPEECH_VERBS = listOf(
+            "说道", "问道", "答道", "叫道", "喊道", "笑道", "冷笑道", "低声道", "轻声道", "叹道",
+            "吼道", "喝道", "嘟囔道", "嘀咕道", "喃喃道", "开口道", "接话道", "反问道", "沉声道",
+            "说", "问", "答", "喊", "叫", "笑", "叹", "道", "补了句", "收起", "推开", "点头", "摇头", "皱眉", "抬眼"
+        )
 
-    private val nonNameWords = setOf(
-        "这里", "那里", "自己", "他们", "她们", "我们", "你们", "众人", "大家", "有人",
-        "这人", "那人", "少年", "少女", "男子", "女子", "老人", "声音", "耳边", "空气",
-        "此时", "此刻", "突然", "忽然", "于是", "然后", "接着", "同时", "里面", "外面",
-        "系统", "提示", "字幕", "旁边", "门口", "窗边", "天上", "地上"
-    )
+        private val NON_NAME_WORDS = setOf(
+            "这里", "那里", "自己", "他们", "她们", "我们", "你们", "众人", "大家", "有人",
+            "这人", "那人", "少年", "少女", "男子", "女子", "老人", "声音", "耳边", "空气",
+            "此时", "此刻", "突然", "忽然", "于是", "然后", "接着", "同时", "里面", "外面",
+            "系统", "提示", "字幕", "旁边", "门口", "窗边", "天上", "地上"
+        )
+
+        private val NAME_BEFORE_VERB_REGEX: Regex by lazy {
+            val verbAlternation = SPEECH_VERBS.sortedByDescending { it.length }.joinToString("|")
+            Regex("([\\u4e00-\\u9fa5]{2,4})(?:[^，。！？；：“”「」『』]{0,6}?)(?:$verbAlternation)")
+        }
+
+        private val DEFAULT_VOICE_POOL = listOf(
+            "zh-CN-YunyangNeural",
+            "zh-CN-XiaoyiNeural",
+            "zh-CN-YunjianNeural",
+            "zh-CN-XiaochenNeural",
+            "zh-CN-YunxiaNeural",
+            "zh-CN-XiaohanNeural"
+        )
+    }
 
     data class AttributionResult(
         val utterances: List<MultiVoiceUtterance>,
@@ -139,6 +155,7 @@ class MultiVoiceAttributionEngine {
         aiAssignments: Map<Int, Pair<String, Float>>? = null
     ): AttributionResult {
         val roleMap = LinkedHashMap<String, VoiceRoleProfile>()
+        val characterRoles = ArrayList<VoiceRoleProfile>()
         val narrator = existingRoles.firstOrNull { it.isNarrator }
             ?: VoiceRoleProfile.defaultNarrator(bookId, config.narratorVoiceId)
         val unknown = existingRoles.firstOrNull { it.isUnknownDialogue }
@@ -148,6 +165,7 @@ class MultiVoiceAttributionEngine {
         for (r in existingRoles) {
             if (!r.isNarrator && !r.isUnknownDialogue) {
                 roleMap[r.roleId] = r
+                characterRoles.add(r)
             }
         }
 
@@ -159,22 +177,14 @@ class MultiVoiceAttributionEngine {
         var lastParagraphIndex = -1
         val out = ArrayList<MultiVoiceUtterance>(workingSegments.size)
 
-        val defaultVoicePool = listOf(
-            "zh-CN-YunyangNeural",
-            "zh-CN-XiaoyiNeural",
-            "zh-CN-YunjianNeural",
-            "zh-CN-XiaochenNeural",
-            "zh-CN-YunxiaNeural",
-            "zh-CN-XiaohanNeural"
-        )
-        var voicePoolCursor = roleMap.values.count { !it.isNarrator && !it.isUnknownDialogue }
+        var voicePoolCursor = characterRoles.size
 
         fun getOrCreateRole(candidateName: String): VoiceRoleProfile {
             val clean = candidateName.trim()
             val matched = roleMap.values.firstOrNull { it.matchesName(clean) }
             if (matched != null) return matched
             val roleId = "role_${sha256("$bookId|$clean").take(16)}"
-            val voice = defaultVoicePool[voicePoolCursor % defaultVoicePool.size]
+            val voice = DEFAULT_VOICE_POOL[voicePoolCursor % DEFAULT_VOICE_POOL.size]
             voicePoolCursor++
             val created = VoiceRoleProfile(
                 roleId = roleId,
@@ -184,12 +194,29 @@ class MultiVoiceAttributionEngine {
                 voiceId = voice
             )
             roleMap[roleId] = created
+            characterRoles.add(created)
             return created
         }
 
         // Pre-scan neighbor text by paragraph for attribution cues
-        val paraTextByIdx = workingSegments.groupBy { it.rawParagraphIndex }
-            .mapValues { (_, segs) -> segs.joinToString("") { it.text } }
+        val paraTextByIdx = HashMap<Int, String>(workingSegments.size)
+        run {
+            var curPara = Int.MIN_VALUE
+            val sb = StringBuilder()
+            for (seg in workingSegments) {
+                if (seg.rawParagraphIndex != curPara) {
+                    if (curPara != Int.MIN_VALUE) {
+                        paraTextByIdx[curPara] = sb.toString()
+                        sb.setLength(0)
+                    }
+                    curPara = seg.rawParagraphIndex
+                }
+                sb.append(seg.text)
+            }
+            if (curPara != Int.MIN_VALUE) {
+                paraTextByIdx[curPara] = sb.toString()
+            }
+        }
 
         for (i in workingSegments.indices) {
             val seg = workingSegments[i]
@@ -295,7 +322,7 @@ class MultiVoiceAttributionEngine {
                 prevSegText = prevSegText,
                 nextSegText = nextSegText,
                 paraText = paraText,
-                knownRoles = roleMap.values.toList()
+                characterRoles = characterRoles
             )
 
             val resolvedRole: VoiceRoleProfile
@@ -347,55 +374,83 @@ class MultiVoiceAttributionEngine {
         prevSegText: String,
         nextSegText: String,
         paraText: String,
-        knownRoles: List<VoiceRoleProfile>
+        characterRoles: List<VoiceRoleProfile>
     ): String? {
         // Strip quoted speech to examine attribution text strictly outside quotes
         val segOutside = stripQuotedContent(segText)
         val prevOutside = stripQuotedContent(prevSegText)
         val nextOutside = stripQuotedContent(nextSegText)
-        val paraOutside = stripQuotedContent(paraText)
 
         // Priority A: match known roles / aliases in the immediate adjacent narration FIRST
         // (prevOutside before nextOutside so `林舟说：“走。”苏禾说：“等一下。”` stays accurate!)
-        for (outside in listOf(segOutside, prevOutside, nextOutside)) {
-            if (outside.isBlank()) continue
-            val matchedKnown = matchKnownRoleWithVerbOrLead(outside, knownRoles)
-            if (matchedKnown != null) return matchedKnown
+        if (characterRoles.isNotEmpty()) {
+            if (segOutside.isNotBlank()) matchKnownRoleWithVerbOrLead(segOutside, characterRoles)?.let { return it }
+            if (prevOutside.isNotBlank()) matchKnownRoleWithVerbOrLead(prevOutside, characterRoles)?.let { return it }
+            if (nextOutside.isNotBlank()) matchKnownRoleWithVerbOrLead(nextOutside, characterRoles)?.let { return it }
         }
 
         // Priority B: extract explicit Chinese speaker name before speech/action verb
-        for (outside in listOf(segOutside, prevOutside, nextOutside, paraOutside)) {
-            if (outside.isBlank()) continue
-            val extracted = extractNameBeforeVerb(outside)
-            if (extracted != null) return extracted
-        }
+        if (segOutside.isNotBlank()) extractNameBeforeVerb(segOutside)?.let { return it }
+        if (prevOutside.isNotBlank()) extractNameBeforeVerb(prevOutside)?.let { return it }
+        if (nextOutside.isNotBlank()) extractNameBeforeVerb(nextOutside)?.let { return it }
+        val paraOutside = stripQuotedContent(paraText)
+        if (paraOutside.isNotBlank()) extractNameBeforeVerb(paraOutside)?.let { return it }
 
         // Priority C: lone known role name outside quotes
-        for (outside in listOf(segOutside, prevOutside, nextOutside)) {
-            val match = knownRoles
-                .filter { !it.isNarrator && !it.isUnknownDialogue }
-                .firstOrNull { role ->
-                    outside.contains(role.canonicalName) || role.aliases.any { outside.contains(it) }
-                }
-            if (match != null) return match.canonicalName
+        if (characterRoles.isNotEmpty()) {
+            matchLoneKnownRole(segOutside, characterRoles)?.let { return it }
+            matchLoneKnownRole(prevOutside, characterRoles)?.let { return it }
+            matchLoneKnownRole(nextOutside, characterRoles)?.let { return it }
         }
 
         return null
     }
 
-    private fun matchKnownRoleWithVerbOrLead(outside: String, knownRoles: List<VoiceRoleProfile>): String? {
-        val candidates = knownRoles.filter { !it.isNarrator && !it.isUnknownDialogue }
+    private fun matchLoneKnownRole(outside: String, characterRoles: List<VoiceRoleProfile>): String? {
+        if (outside.isEmpty()) return null
+        for (role in characterRoles) {
+            if (outside.contains(role.canonicalName)) return role.canonicalName
+            for (alias in role.aliases) {
+                if (outside.contains(alias)) return role.canonicalName
+            }
+        }
+        return null
+    }
+
+    private fun matchKnownRoleWithVerbOrLead(outside: String, characterRoles: List<VoiceRoleProfile>): String? {
         var bestRole: VoiceRoleProfile? = null
         var bestScore = -1
-        for (role in candidates) {
-            val names = listOf(role.canonicalName) + role.aliases
-            for (name in names) {
-                if (name.isBlank()) continue
-                val idx = outside.indexOf(name)
+        for (role in characterRoles) {
+            val canonical = role.canonicalName
+            if (canonical.isNotBlank()) {
+                val idx = outside.indexOf(canonical)
                 if (idx >= 0) {
-                    val hasVerbAfter = speechVerbs.any { v ->
-                        val after = outside.substring(idx + name.length)
-                        after.contains(v)
+                    val afterStart = idx + canonical.length
+                    var hasVerbAfter = false
+                    for (v in SPEECH_VERBS) {
+                        if (outside.indexOf(v, startIndex = afterStart) >= 0) {
+                            hasVerbAfter = true
+                            break
+                        }
+                    }
+                    val score = (if (hasVerbAfter) 10 else 0) + (outside.length - idx).coerceAtLeast(0)
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestRole = role
+                    }
+                }
+            }
+            for (alias in role.aliases) {
+                if (alias.isBlank()) continue
+                val idx = outside.indexOf(alias)
+                if (idx >= 0) {
+                    val afterStart = idx + alias.length
+                    var hasVerbAfter = false
+                    for (v in SPEECH_VERBS) {
+                        if (outside.indexOf(v, startIndex = afterStart) >= 0) {
+                            hasVerbAfter = true
+                            break
+                        }
                     }
                     val score = (if (hasVerbAfter) 10 else 0) + (outside.length - idx).coerceAtLeast(0)
                     if (score > bestScore) {
@@ -409,12 +464,9 @@ class MultiVoiceAttributionEngine {
     }
 
     private fun extractNameBeforeVerb(outside: String): String? {
-        val verbAlternation = speechVerbs.sortedByDescending { it.length }.joinToString("|")
-        val regex = Regex("([\\u4e00-\\u9fa5]{2,4})(?:[^，。！？；：“”「」『』]{0,6}?)(?:$verbAlternation)")
-        val matches = regex.findAll(outside).toList()
-        for (m in matches) {
+        for (m in NAME_BEFORE_VERB_REGEX.findAll(outside)) {
             val raw = m.groupValues[1].trim()
-            if (raw.length in 2..4 && raw !in nonNameWords && !raw.startsWith("他") && !raw.startsWith("她") && !raw.startsWith("它")) {
+            if (raw.length in 2..4 && raw !in NON_NAME_WORDS && !raw.startsWith("他") && !raw.startsWith("她") && !raw.startsWith("它")) {
                 return raw
             }
         }

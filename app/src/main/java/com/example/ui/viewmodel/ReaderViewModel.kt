@@ -24,10 +24,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ReaderUiState(
     val book: BookEntity? = null,
@@ -106,17 +108,17 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         observeBookmarksJob?.cancel()
 
         observeBookJob = viewModelScope.launch {
-            repository.observeBook(bookId).collect { b ->
+            repository.observeBook(bookId).distinctUntilChanged().collect { b ->
                 _uiState.update { it.copy(book = b) }
             }
         }
         observeChaptersJob = viewModelScope.launch {
-            repository.observeChapterSummaries(bookId).collect { list ->
+            repository.observeChapterSummaries(bookId).distinctUntilChanged().collect { list ->
                 _uiState.update { it.copy(chapters = list) }
             }
         }
         observeBookmarksJob = viewModelScope.launch {
-            repository.observeBookmarks(bookId).collect { marks ->
+            repository.observeBookmarks(bookId).distinctUntilChanged().collect { marks ->
                 _uiState.update { it.copy(bookmarks = marks) }
             }
         }
@@ -154,7 +156,9 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             val result = repository.loadChapterContent(bookId, chapterIndex)
             result.onSuccess { chapter ->
-                val paras = TextSegmenter.splitParagraphs(chapter.content)
+                val paras = withContext(Dispatchers.Default) {
+                    TextSegmenter.splitParagraphs(chapter.content)
+                }
                 val safePara = paragraphIndex.coerceIn(0, (paras.size - 1).coerceAtLeast(0))
                 val safePage = pageIndex.coerceAtLeast(0)
                 val safeOffset = scrollOffset.coerceAtLeast(0)
