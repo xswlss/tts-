@@ -110,6 +110,135 @@ class OfflineAudioManager(
     @Volatile
     var multiVoicePlanHook: (suspend (bookId: String, chapterIndex: Int, rawTitle: String, rawParagraphs: List<String>, prefs: AppPreferences) -> Triple<List<EdgeChapterChunkPlan>, Map<Int, String>, String?>)? = null
 
+    /**
+     * Purely local, zero-AI signature provider used at playback lookup time so changing a
+     * character's voice invalidates stale multi-voice offline packages immediately.
+     */
+    @Volatile
+    var multiVoiceSignatureProvider: (suspend (bookId: String, chapterIndex: Int, rawTitle: String, rawParagraphs: List<String>, prefs: AppPreferences) -> String?)? = null
+
+    private data class PooledChunkMeta(
+        val sha256: String,
+        val byteLength: Long,
+        val durationMs: Long,
+        val cues: List<ChapterAudioCueDto>
+    )
+
+    private val poolGson = com.google.gson.Gson()
+
+    private fun chunkPoolDir(bookId: String): File =
+        File(File(OfflineAudioStorage.rootDir(context), OfflineAudioStorage.sanitizeSegment(bookId)), "_chunk_pool")
+
+    private fun chunkPoolKey(
+        chunkVoice: String,
+        engineType: String,
+        speechPitch: Int,
+        prosodySig: String,
+        text: String
+    ): String {
+        val raw = "pool_v1|$chunkVoice|$engineType|$speechPitch|$prosodySig|$text"
+        return OfflineAudioStorage.sha256Hex(raw.toByteArray(Charsets.UTF_8)).take(24)
+    }
+
+    private fun tryReuseFromPool(
+        bookId: String,
+        poolKey: String,
+        pkgDir: File,
+        fileName: String,
+        globalOffsetMs: Long,
+        chunk: EdgeChapterChunkPlan,
+        chunkVoice: String
+    ): OfflineChunkManifest? {
+        return runCatching {
+            val poolDir = chunkPoolDir(bookId)
+            val audioFile = File(poolDir, "$poolKey.mp3")
+            val metaFile = File(poolDir, "$poolKey.meta.json")
+            if (!audioFile.exists() || !metaFile.exists() || audioFile.length() == 0L) return null
+            val meta = poolGson.fromJson(metaFile.readText(Charsets.UTF_8), PooledChunkMeta::class.java)
+                ?: return null
+            if (audioFile.length() != meta.byteLength) return null
+            val actualSha = OfflineAudioStorage.sha256Hex(audioFile)
+            if (actualSha != meta.sha256) return null
+            val bytes = audioFile.readBytes()
+            val (writtenFile, sha) = OfflineAudioStorage.writeChunkAtomically(
+                dir = pkgDir,
+                fileName = fileName,
+                bytes = bytes,
+                availableBytesProvider = availableBytesProvider
+            )
+            val dur = meta.durationMs.coerceAtLeast(100L)
+            val shiftedCues = if (meta.cues.isNotEmpty()) {
+                meta.cues.map { c ->
+                    val s = (globalOffsetMs + c.startMs.coerceIn(0L, dur))
+                    val e = (globalOffsetMs + c.endMs.coerceIn(c.startMs + 20L, dur.coerceAtLeast(c.startMs + 20L)))
+                    c.copy(startMs = s, endMs = e)
+                }
+            } else {
+                val firstSeg = chunk.segments.firstOrNull()
+                listOf(
+                    ChapterAudioCueDto(
+                        startMs = globalOffsetMs,
+                        endMs = globalOffsetMs + dur,
+                        text = chunk.text,
+                        paragraphIndex = firstSeg?.rawParagraphIndex ?: chunk.paragraphIndices.firstOrNull(),
+                        charStart = firstSeg?.spokenStartInParagraph,
+                        charEnd = chunk.segments.lastOrNull()?.spokenEndInParagraph
+                    )
+                )
+            }
+            OfflineChunkManifest(
+                chunkIndex = chunk.chunkIndex,
+                fileName = writtenFile.name,
+                byteLength = writtenFile.length(),
+                sha256 = sha,
+                text = chunk.text,
+                voiceId = chunkVoice,
+                paragraphIndices = chunk.paragraphIndices,
+                spokenStartInParagraph = chunk.segments.firstOrNull()?.spokenStartInParagraph ?: 0,
+                spokenEndInParagraph = chunk.segments.lastOrNull()?.spokenEndInParagraph ?: 0,
+                rawStartInParagraph = chunk.segments.firstOrNull()?.rawStartInParagraph ?: 0,
+                rawEndInParagraph = chunk.segments.lastOrNull()?.rawEndInParagraph ?: 0,
+                estimatedDurationMs = dur,
+                cues = shiftedCues
+            )
+        }.getOrNull()
+    }
+
+    private fun saveToPool(
+        bookId: String,
+        poolKey: String,
+        bytes: ByteArray,
+        sha: String,
+        dur: Long,
+        relativeCues: List<ChapterAudioCueDto>
+    ) {
+        runCatching {
+            val poolDir = chunkPoolDir(bookId).apply { mkdirs() }
+            val audioFile = File(poolDir, "$poolKey.mp3")
+            val metaFile = File(poolDir, "$poolKey.meta.json")
+            val tmpAudio = File(poolDir, "$poolKey.mp3.tmp")
+            val tmpMeta = File(poolDir, "$poolKey.meta.json.tmp")
+            tmpAudio.writeBytes(bytes)
+            if (audioFile.exists()) audioFile.delete()
+            if (!tmpAudio.renameTo(audioFile)) {
+                tmpAudio.copyTo(audioFile, overwrite = true)
+                tmpAudio.delete()
+            }
+            val meta = PooledChunkMeta(
+                sha256 = sha,
+                byteLength = bytes.size.toLong(),
+                durationMs = dur,
+                cues = relativeCues
+            )
+            tmpMeta.writeText(poolGson.toJson(meta), Charsets.UTF_8)
+            if (metaFile.exists()) metaFile.delete()
+            if (!tmpMeta.renameTo(metaFile)) {
+                tmpMeta.copyTo(metaFile, overwrite = true)
+                tmpMeta.delete()
+            }
+        }
+    }
+
     fun setActivePlaybackPriority(active: Boolean) {
         _activePlaybackPriority.value = active
     }
@@ -421,51 +550,69 @@ class OfflineAudioManager(
                     }
                     existingEntry.copy(cues = shiftedCues)
                 } else {
-                    val synth = chunkSynthesizer(chunk, chunkVoice, prefs)
                     val fileName = "chunk_${chunk.chunkIndex}.mp3"
-                    val (writtenFile, sha) = OfflineAudioStorage.writeChunkAtomically(
-                        dir = pkgDir,
+                    val poolKey = chunkPoolKey(chunkVoice, prefs.ttsEngineType.name, prefs.edgeTtsPitchHz, prosodySig, chunk.text)
+                    val pooled = tryReuseFromPool(
+                        bookId = task.bookId,
+                        poolKey = poolKey,
+                        pkgDir = pkgDir,
                         fileName = fileName,
-                        bytes = synth.audioBytes,
-                        availableBytesProvider = availableBytesProvider
+                        globalOffsetMs = globalOffsetMs,
+                        chunk = chunk,
+                        chunkVoice = chunkVoice
                     )
-                    val dur = synth.durationMs.coerceAtLeast(100L)
-                    val chunkCues = if (synth.cues.isNotEmpty()) {
-                        synth.cues.map { c ->
-                            ChapterAudioCueDto(
-                                startMs = globalOffsetMs + c.startMs.coerceIn(0L, dur),
-                                endMs = globalOffsetMs + c.endMs.coerceIn(c.startMs + 20L, dur.coerceAtLeast(c.startMs + 20L)),
-                                text = c.text
+                    if (pooled != null) {
+                        pooled
+                    } else {
+                        val synth = chunkSynthesizer(chunk, chunkVoice, prefs)
+                        val (writtenFile, sha) = OfflineAudioStorage.writeChunkAtomically(
+                            dir = pkgDir,
+                            fileName = fileName,
+                            bytes = synth.audioBytes,
+                            availableBytesProvider = availableBytesProvider
+                        )
+                        val dur = synth.durationMs.coerceAtLeast(100L)
+                        val relCues = if (synth.cues.isNotEmpty()) {
+                            synth.cues.map { c ->
+                                ChapterAudioCueDto(
+                                    startMs = c.startMs.coerceIn(0L, dur),
+                                    endMs = c.endMs.coerceIn(c.startMs + 20L, dur.coerceAtLeast(c.startMs + 20L)),
+                                    text = c.text
+                                )
+                            }
+                        } else {
+                            val firstSeg = chunk.segments.firstOrNull()
+                            listOf(
+                                ChapterAudioCueDto(
+                                    startMs = 0L,
+                                    endMs = dur,
+                                    text = chunk.text,
+                                    paragraphIndex = firstSeg?.rawParagraphIndex ?: chunk.paragraphIndices.firstOrNull(),
+                                    charStart = firstSeg?.spokenStartInParagraph,
+                                    charEnd = chunk.segments.lastOrNull()?.spokenEndInParagraph
+                                )
                             )
                         }
-                    } else {
-                        val firstSeg = chunk.segments.firstOrNull()
-                        listOf(
-                            ChapterAudioCueDto(
-                                startMs = globalOffsetMs,
-                                endMs = globalOffsetMs + dur,
-                                text = chunk.text,
-                                paragraphIndex = firstSeg?.rawParagraphIndex ?: chunk.paragraphIndices.firstOrNull(),
-                                charStart = firstSeg?.spokenStartInParagraph,
-                                charEnd = chunk.segments.lastOrNull()?.spokenEndInParagraph
-                            )
+                        saveToPool(task.bookId, poolKey, synth.audioBytes, sha, dur, relCues)
+                        val chunkCues = relCues.map { c ->
+                            c.copy(startMs = globalOffsetMs + c.startMs, endMs = globalOffsetMs + c.endMs)
+                        }
+                        OfflineChunkManifest(
+                            chunkIndex = chunk.chunkIndex,
+                            fileName = writtenFile.name,
+                            byteLength = writtenFile.length(),
+                            sha256 = sha,
+                            text = chunk.text,
+                            voiceId = chunkVoice,
+                            paragraphIndices = chunk.paragraphIndices,
+                            spokenStartInParagraph = chunk.segments.firstOrNull()?.spokenStartInParagraph ?: 0,
+                            spokenEndInParagraph = chunk.segments.lastOrNull()?.spokenEndInParagraph ?: 0,
+                            rawStartInParagraph = chunk.segments.firstOrNull()?.rawStartInParagraph ?: 0,
+                            rawEndInParagraph = chunk.segments.lastOrNull()?.rawEndInParagraph ?: 0,
+                            estimatedDurationMs = dur,
+                            cues = chunkCues
                         )
                     }
-                    OfflineChunkManifest(
-                        chunkIndex = chunk.chunkIndex,
-                        fileName = writtenFile.name,
-                        byteLength = writtenFile.length(),
-                        sha256 = sha,
-                        text = chunk.text,
-                        voiceId = chunkVoice,
-                        paragraphIndices = chunk.paragraphIndices,
-                        spokenStartInParagraph = chunk.segments.firstOrNull()?.spokenStartInParagraph ?: 0,
-                        spokenEndInParagraph = chunk.segments.lastOrNull()?.spokenEndInParagraph ?: 0,
-                        rawStartInParagraph = chunk.segments.firstOrNull()?.rawStartInParagraph ?: 0,
-                        rawEndInParagraph = chunk.segments.lastOrNull()?.rawEndInParagraph ?: 0,
-                        estimatedDurationMs = dur,
-                        cues = chunkCues
-                    )
                 }
                 globalOffsetMs += entry.estimatedDurationMs
                 totalBytes += entry.byteLength
@@ -578,7 +725,7 @@ class OfflineAudioManager(
 
     /**
      * Resolves a verified READY offline package matching exact raw + spoken fingerprints,
-     * engine, voice, prosody, and planner version (never chapter index alone).
+     * engine, voice, prosody, multi-voice signature, and planner version (never chapter index alone).
      */
     suspend fun resolveReadyPackage(
         bookId: String,
@@ -586,51 +733,48 @@ class OfflineAudioManager(
         spokenContentHash: String,
         prefs: AppPreferences,
         isMultiVoice: Boolean = false,
-        multiVoiceSignature: String = ""
+        multiVoiceSignature: String = "",
+        chapterTitle: String = "",
+        chapterIndex: Int = -1
     ): ResolvedOfflineChapter? = withContext(Dispatchers.IO) {
         val rawHash = ChapterContentFingerprint.compute(rawContent).orEmpty()
         val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
         val plannerVer = plannerVersionFor(prefs, bookId)
         val prosodySig = prosodySignatureFor(prefs)
-        val entity = if (isMultiVoice && multiVoiceSignature.isEmpty()) {
-            database.offlineAudioDao().getPackagesForBook(bookId)
-                .filter {
-                    it.rawContentHash == rawHash &&
-                        it.spokenContentHash == spokenContentHash &&
-                        it.engineType == prefs.ttsEngineType.name &&
-                        it.voiceId == voiceId &&
-                        it.speechPitch == prefs.edgeTtsPitchHz &&
-                        it.prosodySignature == prosodySig &&
-                        it.plannerVersion == plannerVer &&
-                        it.status == OfflinePackageStatus.READY.name
-                }
-                .maxByOrNull { it.updatedAt }
+        val effectiveMvSig = if (!isMultiVoice) {
+            ""
+        } else if (multiVoiceSignature.isNotBlank()) {
+            multiVoiceSignature
         } else {
-            database.offlineAudioDao().findReadyPackage(
-                bookId = bookId,
-                rawHash = rawHash,
-                spokenHash = spokenContentHash,
-                engineType = prefs.ttsEngineType.name,
-                voiceId = voiceId,
-                speechPitch = prefs.edgeTtsPitchHz,
-                prosodySignature = prosodySig,
-                multiVoiceSignature = if (isMultiVoice) multiVoiceSignature else "",
-                plannerVersion = plannerVer
-            )
-        } ?: return@withContext null
+            val paras = rawContent.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+            multiVoiceSignatureProvider?.invoke(bookId, chapterIndex, chapterTitle, paras, prefs).orEmpty()
+        }
+        val entity = database.offlineAudioDao().findReadyPackage(
+            bookId = bookId,
+            rawHash = rawHash,
+            spokenHash = spokenContentHash,
+            engineType = prefs.ttsEngineType.name,
+            voiceId = voiceId,
+            speechPitch = prefs.edgeTtsPitchHz,
+            prosodySignature = prosodySig,
+            multiVoiceSignature = effectiveMvSig,
+            plannerVersion = plannerVer
+        ) ?: return@withContext null
 
         val dir = File(entity.directoryPath)
         val verification = OfflineAudioStorage.verifyPackage(dir, entity.chunkCount)
-        if (!verification.isComplete || verification.manifest == null) {
+        val manifest = verification.manifest
+        if (!verification.isComplete || manifest == null || manifest.bookId != bookId || manifest.rawContentHash != rawHash) {
             database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.PARTIAL.name)
             return@withContext null
         }
-        ResolvedOfflineChapter(entity, verification.manifest, dir)
+        ResolvedOfflineChapter(entity, manifest, dir)
     }
 
     /**
      * Resolves a verified READY offline package BEFORE loading remote chapter content or triggering
-     * silent remote pre-caching, guaranteeing true zero-network cold-start playback.
+     * silent remote pre-caching, guaranteeing true zero-network cold-start playback while strictly
+     * verifying local chapter hash and multi-voice signature.
      */
     suspend fun resolveReadyPackageByChapter(
         bookId: String,
@@ -639,57 +783,207 @@ class OfflineAudioManager(
         isMultiVoice: Boolean = false,
         multiVoiceSignature: String = ""
     ): ResolvedOfflineChapter? = withContext(Dispatchers.IO) {
+        val liveChapter = database.chapterDao().getChapter(bookId, chapterIndex) ?: return@withContext null
+        val liveBody = liveChapter.content
+        val liveRawHash = if (liveBody != null) ChapterContentFingerprint.compute(liveBody).orEmpty() else null
+
         val voiceId = prefs.neuralVoiceId.ifBlank { "zh-CN-XiaoxiaoNeural" } + (if (isMultiVoice) "|mv" else "")
         val plannerVer = plannerVersionFor(prefs, bookId)
         val prosodySig = prosodySignatureFor(prefs)
-        val entity = if (isMultiVoice && multiVoiceSignature.isEmpty()) {
-            database.offlineAudioDao().getPackagesForBook(bookId)
-                .filter {
-                    it.chapterIndex == chapterIndex &&
-                        it.engineType == prefs.ttsEngineType.name &&
-                        it.voiceId == voiceId &&
-                        it.speechPitch == prefs.edgeTtsPitchHz &&
-                        it.prosodySignature == prosodySig &&
-                        it.plannerVersion == plannerVer &&
-                        it.status == OfflinePackageStatus.READY.name
-                }
-                .maxByOrNull { it.updatedAt }
+        val effectiveMvSig = if (!isMultiVoice) {
+            ""
+        } else if (multiVoiceSignature.isNotBlank()) {
+            multiVoiceSignature
+        } else if (!liveBody.isNullOrBlank()) {
+            val paras = liveBody.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+            multiVoiceSignatureProvider?.invoke(bookId, chapterIndex, liveChapter.title, paras, prefs).orEmpty()
         } else {
-            database.offlineAudioDao().findReadyPackageByChapter(
-                bookId = bookId,
-                chapterIndex = chapterIndex,
-                engineType = prefs.ttsEngineType.name,
-                voiceId = voiceId,
-                speechPitch = prefs.edgeTtsPitchHz,
-                prosodySignature = prosodySig,
-                multiVoiceSignature = if (isMultiVoice) multiVoiceSignature else "",
-                plannerVersion = plannerVer
-            )
-        } ?: return@withContext null
+            ""
+        }
+
+        val entity = database.offlineAudioDao().findReadyPackageByChapter(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            engineType = prefs.ttsEngineType.name,
+            voiceId = voiceId,
+            speechPitch = prefs.edgeTtsPitchHz,
+            prosodySignature = prosodySig,
+            multiVoiceSignature = effectiveMvSig,
+            plannerVersion = plannerVer
+        ) ?: return@withContext null
+
+        // Verify live local chapter content hash matches offline package (prevents playing stale audio after re-import/edit)
+        if (liveRawHash != null && entity.rawContentHash != liveRawHash) {
+            database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.STALE.name)
+            return@withContext null
+        }
 
         val dir = File(entity.directoryPath)
         val verification = OfflineAudioStorage.verifyPackage(dir, entity.chunkCount)
-        if (!verification.isComplete || verification.manifest == null) {
+        val manifest = verification.manifest
+        if (!verification.isComplete || manifest == null) {
             database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.PARTIAL.name)
             return@withContext null
         }
-        ResolvedOfflineChapter(entity, verification.manifest, dir)
+        if (manifest.bookId != bookId || manifest.rawContentHash != entity.rawContentHash) {
+            database.offlineAudioDao().updatePackageStatus(entity.packageKey, OfflinePackageStatus.STALE.name)
+            return@withContext null
+        }
+        ResolvedOfflineChapter(entity, manifest, dir)
     }
 
-    suspend fun deleteOfflinePackage(packageKey: String) = withContext(Dispatchers.IO) {
-        val entity = database.offlineAudioDao().getPackage(packageKey) ?: return@withContext
+    private fun isPathProtected(path: String, extraProtected: Set<String>): Boolean {
+        val candidate = runCatching { File(path).canonicalPath }.getOrElse { File(path).absolutePath }
+        val allProtected = activeProtectedDirs + extraProtected
+        return allProtected.any { p ->
+            val prot = runCatching { File(p).canonicalPath }.getOrElse { File(p).absolutePath }
+            candidate == prot || candidate.startsWith(prot + File.separator) || prot.startsWith(candidate + File.separator)
+        }
+    }
+
+    suspend fun deleteOfflinePackage(packageKey: String, protectedPaths: Set<String> = emptySet()): Boolean = withContext(Dispatchers.IO) {
+        val entity = database.offlineAudioDao().getPackage(packageKey) ?: return@withContext false
+        if (isPathProtected(entity.directoryPath, protectedPaths)) {
+            _lastNotice.value = "该离线章节正在播放或生成中，已跳过删除"
+            return@withContext false
+        }
         File(entity.directoryPath).deleteRecursively()
         database.offlineAudioDao().deletePackage(packageKey)
+        true
     }
 
-    suspend fun deleteOfflineAudioForBook(bookId: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteOfflineAudioForBook(bookId: String, protectedPaths: Set<String> = emptySet()): Boolean = withContext(Dispatchers.IO) {
         val pkgs = database.offlineAudioDao().getPackagesForBook(bookId)
+        var skipped = false
         for (p in pkgs) {
-            File(p.directoryPath).deleteRecursively()
+            if (isPathProtected(p.directoryPath, protectedPaths)) {
+                skipped = true
+            } else {
+                File(p.directoryPath).deleteRecursively()
+                database.offlineAudioDao().deletePackage(p.packageKey)
+            }
         }
-        File(OfflineAudioStorage.rootDir(context), OfflineAudioStorage.sanitizeSegment(bookId)).deleteRecursively()
-        database.offlineAudioDao().deletePackagesForBook(bookId)
-        database.offlineAudioDao().deleteTasksForBook(bookId)
+        val bookDir = File(OfflineAudioStorage.rootDir(context), OfflineAudioStorage.sanitizeSegment(bookId))
+        if (!skipped && !isPathProtected(bookDir.absolutePath, protectedPaths)) {
+            bookDir.deleteRecursively()
+            database.offlineAudioDao().deleteTasksForBook(bookId)
+        } else if (skipped) {
+            _lastNotice.value = "存在正在播放或生成中的离线章节，已保护未删除"
+        }
+        !skipped
+    }
+
+    /**
+     * Copies an existing authorized local craft/cloud chapter audio file into persistent offline
+     * storage with SHA-256 manifest verification so it plays with zero network later.
+     */
+    suspend fun saveAuthorizedCraftAudioOffline(
+        bookId: String,
+        chapterIndex: Int,
+        prefs: AppPreferences
+    ): Result<OfflineAudioPackageEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val chapter = database.chapterDao().getChapter(bookId, chapterIndex)
+                ?: error("章节不存在")
+            val localPath = chapter.audioLocalPath?.takeIf { it.isNotBlank() }
+                ?: error("当前章节暂无已授权本地成品音频")
+            val sourceFile = File(localPath)
+            if (!sourceFile.exists() || sourceFile.length() == 0L) {
+                error("本地成品音频文件不存在或为空")
+            }
+            val body = chapter.content.orEmpty()
+            val rawParagraphs = body.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+            val rawHash = ChapterContentFingerprint.compute(body).orEmpty()
+            val prepared = pipeline.prepareChapter(
+                rawTitle = chapter.title,
+                rawParagraphs = rawParagraphs,
+                config = prefs.textCleanupConfig,
+                bookId = bookId,
+                pronunciationConfig = prefs.pronunciationConfig,
+                segmentationConfig = prefs.smartSegmentationConfig
+            )
+            val spokenHash = prepared.spokenContentFingerprint.orEmpty()
+            val voiceId = chapter.audioVoiceLabel?.ifBlank { null } ?: "craft_audio"
+            val plannerVer = plannerVersionFor(prefs, bookId)
+            val prosodySig = prosodySignatureFor(prefs)
+            val pkgKey = OfflineAudioStorage.buildPackageKey(
+                bookId = bookId,
+                rawContentHash = rawHash,
+                spokenContentHash = spokenHash,
+                engineType = "CRAFT_AUDIO",
+                voiceId = voiceId,
+                speechRate = prefs.ttsSpeechRate,
+                speechPitch = prefs.edgeTtsPitchHz,
+                plannerVersion = "$plannerVer|$prosodySig|craft"
+            )
+            val pkgDir = OfflineAudioStorage.packageDir(context, bookId, pkgKey)
+            val bytes = sourceFile.readBytes()
+            val (writtenFile, sha) = OfflineAudioStorage.writeChunkAtomically(
+                dir = pkgDir,
+                fileName = "chunk_0.mp3",
+                bytes = bytes,
+                availableBytesProvider = availableBytesProvider
+            )
+            val dur = chapter.audioDurationMs.coerceAtLeast(1000L)
+            val chunk = OfflineChunkManifest(
+                chunkIndex = 0,
+                fileName = writtenFile.name,
+                byteLength = writtenFile.length(),
+                sha256 = sha,
+                text = body.ifBlank { chapter.title },
+                voiceId = voiceId,
+                paragraphIndices = rawParagraphs.indices.toList(),
+                estimatedDurationMs = dur,
+                cues = listOf(
+                    ChapterAudioCueDto(
+                        startMs = 0L,
+                        endMs = dur,
+                        text = chapter.title,
+                        paragraphIndex = 0
+                    )
+                )
+            )
+            val manifest = OfflineAudioManifest(
+                packageKey = pkgKey,
+                bookId = bookId,
+                chapterIndex = chapterIndex,
+                chapterTitle = chapter.title,
+                rawContentHash = rawHash,
+                spokenContentHash = spokenHash,
+                engineType = "CRAFT_AUDIO",
+                voiceId = voiceId,
+                speechRate = prefs.ttsSpeechRate,
+                speechPitch = prefs.edgeTtsPitchHz,
+                plannerVersion = plannerVer,
+                chunks = listOf(chunk),
+                rawParagraphs = rawParagraphs,
+                rawContentText = body
+            )
+            val mFile = OfflineAudioStorage.writeManifestAtomically(pkgDir, manifest)
+            val entity = OfflineAudioPackageEntity(
+                packageKey = pkgKey,
+                bookId = bookId,
+                chapterIndex = chapterIndex,
+                chapterId = chapter.id,
+                chapterTitle = chapter.title,
+                rawContentHash = rawHash,
+                spokenContentHash = spokenHash,
+                engineType = "CRAFT_AUDIO",
+                voiceId = voiceId,
+                speechRate = prefs.ttsSpeechRate,
+                speechPitch = prefs.edgeTtsPitchHz,
+                prosodySignature = prosodySig,
+                multiVoiceSignature = "",
+                plannerVersion = plannerVer,
+                manifestPath = mFile.absolutePath,
+                directoryPath = pkgDir.absolutePath,
+                totalBytes = writtenFile.length(),
+                chunkCount = 1,
+                status = OfflinePackageStatus.READY.name
+            )
+            database.offlineAudioDao().upsertPackage(entity)
+            entity
+        }
     }
 
     suspend fun calculateOfflineBytes(): Long = withContext(Dispatchers.IO) {

@@ -126,6 +126,14 @@ class AiAudioBookApp : Application() {
                     MultiVoiceChapterPlanner.toOfflineHookPayload(mv.chunks, prefs.edgeTtsRatePercent)
                 }
             }
+            mgr.multiVoiceSignatureProvider = { bookId, _, rawTitle, rawParas, prefs ->
+                if (!prefs.multiVoiceConfig.isEnabledForBook(bookId)) {
+                    ""
+                } else {
+                    val hash = ChapterContentFingerprint.compute(rawParas.joinToString("\n")).orEmpty()
+                    multiVoiceOrchestrator.computeEffectiveMultiVoiceSignature(bookId, rawTitle, rawParas, hash, prefs)
+                }
+            }
         }
         playbackController.offlineAudioManager = offlineAudioManager
         playbackController.multiVoiceOrchestrator = multiVoiceOrchestrator

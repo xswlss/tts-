@@ -208,13 +208,23 @@ class MasterRegressionIntegrationTest {
         var zeroNetCalls = 0
         val db2 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath).allowMainThreadQueries().build()
         val repo2 = com.example.data.repository.BookRepository(context, db2, prefs, com.example.data.network.McpApiClient())
+        val orch2 = com.example.audio.multivoice.MultiVoiceOrchestrator(db2.multiVoiceDao())
         val mgr2 = com.example.audio.offline.OfflineAudioManager(
             context = context,
             database = db2,
             preferences = prefs,
             chunkSynthesizer = { _, _, _ -> zeroNetCalls++; error("OFFLINE") },
             wifiAvailableProvider = { false }
-        )
+        ).also { mgr ->
+            mgr.multiVoiceSignatureProvider = { bookId, _, title, rawParas, p ->
+                if (!p.multiVoiceConfig.isEnabledForBook(bookId)) {
+                    ""
+                } else {
+                    val h = com.example.data.local.ChapterContentFingerprint.compute(rawParas.joinToString("\n")).orEmpty()
+                    orch2.computeEffectiveMultiVoiceSignature(bookId, title, rawParas, h, p)
+                }
+            }
+        }
         val controller2 = TtsPlaybackController(context, repo2)
         controller2.offlineAudioManager = mgr2
         try {

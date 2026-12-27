@@ -150,6 +150,68 @@ class MultiVoiceOrchestrator(
         )
     }
 
+    /**
+     * Purely local, zero-AI multi-voice signature matching [OfflineAudioManager.multiVoicePlanHook]
+     * byte-for-byte. Used at playback lookup time so role voice changes immediately invalidate
+     * stale offline packages without triggering any AI or network call.
+     */
+    suspend fun computeEffectiveMultiVoiceSignature(
+        bookId: String,
+        rawTitle: String,
+        rawParagraphs: List<String>,
+        chapterHash: String,
+        prefs: AppPreferences,
+        maxChunkChars: Int = 360
+    ): String = withContext(Dispatchers.IO) {
+        val mvConfig = prefs.multiVoiceConfig
+        val segCfg = if (prefs.smartSegmentationConfig.enabled) {
+            prefs.smartSegmentationConfig
+        } else {
+            SmartSegmentationConfig(enabled = true)
+        }
+        val readablePrepared = pipeline.prepareChapter(
+            rawTitle = rawTitle,
+            rawParagraphs = rawParagraphs,
+            config = prefs.textCleanupConfig,
+            bookId = bookId,
+            pronunciationConfig = com.example.audio.cleanup.PronunciationConfig(enabled = false),
+            segmentationConfig = segCfg
+        )
+        val segments = readablePrepared.utteranceSegments
+        val existingRoles = getRolesForBook(bookId, mvConfig)
+
+        val overrideKey = sha256("mv_overrides|$bookId|$chapterHash").take(24)
+        val overrideEntry = multiVoiceDao.getChapterCache(bookId, overrideKey)
+        val manualOverrides = parseOverrides(overrideEntry?.manualOverridesJson)
+
+        val cacheKey = sha256("mv_cache|$bookId|$chapterHash|${mvConfig.configSignature(bookId)}").take(24)
+        val cachedEntry = multiVoiceDao.getChapterCache(bookId, cacheKey)
+        val aiAssignments = parseAiAssignments(cachedEntry?.assignmentsJson)
+
+        val attr = attributionEngine.attribute(
+            bookId = bookId,
+            segments = segments,
+            existingRoles = existingRoles,
+            config = mvConfig,
+            manualOverrides = manualOverrides,
+            aiAssignments = aiAssignments
+        )
+        val finalUtterances = if (prefs.pronunciationConfig.enabled) {
+            val pronEngine = com.example.audio.cleanup.NovelPronunciationEngine()
+            attr.utterances.map { utt ->
+                val pronRes = pronEngine.previewSentence(utt.segment.text, prefs.pronunciationConfig, bookId)
+                if (pronRes.spokenText == utt.segment.text) utt
+                else utt.copy(segment = utt.segment.copy(text = pronRes.spokenText))
+            }
+        } else {
+            attr.utterances
+        }
+        val chunks = MultiVoiceChapterPlanner.buildMultiVoicePlan(finalUtterances, maxChunkChars = maxChunkChars)
+        if (chunks.isEmpty()) return@withContext ""
+        val roleMapJson = MultiVoiceChapterPlanner.toOfflineHookPayload(chunks, prefs.edgeTtsRatePercent).third
+        sha256(roleMapJson).take(16)
+    }
+
     suspend fun synthesizeChunksWithGranularCache(
         chunks: List<MultiVoiceChunkPlan>,
         synthesizeFn: suspend (MultiVoiceChunkPlan) -> ByteArray

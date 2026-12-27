@@ -774,6 +774,15 @@ class BookImporter(
             }
 
             database.chapterDao().deleteChaptersForBook(bookId)
+            val existingOfflinePackages = database.offlineAudioDao().getPackagesForBook(bookId)
+            val offlineBuckets = LinkedHashMap<String, ArrayDeque<List<com.example.data.local.OfflineAudioPackageEntity>>>()
+            for ((hashKey, pkgs) in existingOfflinePackages.filter { it.rawContentHash.isNotBlank() }.groupBy { it.rawContentHash }) {
+                val byOldChapter = pkgs.groupBy { it.chapterIndex }.values.toList()
+                val queue = ArrayDeque<List<com.example.data.local.OfflineAudioPackageEntity>>()
+                byOldChapter.forEach { queue.addLast(it) }
+                offlineBuckets[hashKey] = queue
+            }
+            val reconciledPackageKeys = HashSet<String>()
             var retainedCloudAudioCount = 0
             var batchNumber = 0
             stagedChapters.forEachBatch(bookId = bookId, batchSize = 40) { batch ->
@@ -787,6 +796,24 @@ class BookImporter(
                     } else {
                         null
                     }
+                    if (!contentHash.isNullOrBlank()) {
+                        val matchedPkgs = offlineBuckets[contentHash]?.pollFirst()
+                        if (matchedPkgs != null) {
+                            for (pkg in matchedPkgs) {
+                                reconciledPackageKeys.add(pkg.packageKey)
+                                if (pkg.chapterIndex != chapter.chapterIndex || pkg.chapterId != chapter.id || pkg.chapterTitle != chapter.title) {
+                                    database.offlineAudioDao().upsertPackage(
+                                        pkg.copy(
+                                            chapterIndex = chapter.chapterIndex,
+                                            chapterId = chapter.id,
+                                            chapterTitle = chapter.title,
+                                            updatedAt = System.currentTimeMillis()
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (matched != null) {
                         if (matched.hasCloudAudio) retainedCloudAudioCount++
                         mergedBatch.add(applyAudioSnapshot(chapter, matched))
@@ -795,6 +822,14 @@ class BookImporter(
                     }
                 }
                 database.chapterDao().insertChapters(mergedBatch)
+            }
+            for (pkg in existingOfflinePackages) {
+                if (pkg.packageKey !in reconciledPackageKeys && pkg.status == com.example.audio.offline.OfflinePackageStatus.READY.name) {
+                    database.offlineAudioDao().updatePackageStatus(
+                        pkg.packageKey,
+                        com.example.audio.offline.OfflinePackageStatus.STALE.name
+                    )
+                }
             }
 
             val mergedBook = mergeBookPreservingProgress(
