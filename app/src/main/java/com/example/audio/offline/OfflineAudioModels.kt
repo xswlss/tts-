@@ -203,13 +203,23 @@ object OfflineAudioStorage {
                 manifest = manifest
             )
         }
+        val targetCount = expectedChunkCount ?: manifest.chunks.size
+        val seenIndices = HashSet<Int>()
+        val duplicateIndices = HashSet<Int>()
         val valid = ArrayList<Int>(manifest.chunks.size)
-        val bad = ArrayList<Int>()
+        val bad = linkedSetOf<Int>()
         for (chunk in manifest.chunks) {
+            if (!seenIndices.add(chunk.chunkIndex)) {
+                duplicateIndices.add(chunk.chunkIndex)
+                bad.add(chunk.chunkIndex)
+                continue
+            }
+            val cuesMonotonic = chunk.cues.all { it.endMs >= it.startMs }
             val f = File(dir, chunk.fileName)
             val ok = f.exists() &&
                 f.length() == chunk.byteLength &&
                 f.length() > 0L &&
+                cuesMonotonic &&
                 runCatching { sha256Hex(f) == chunk.sha256 }.getOrDefault(false)
             if (ok) {
                 valid.add(chunk.chunkIndex)
@@ -217,11 +227,17 @@ object OfflineAudioStorage {
                 bad.add(chunk.chunkIndex)
             }
         }
-        val countMismatch = expectedChunkCount != null && manifest.chunks.size != expectedChunkCount
+        // Require contiguous unique indices covering 0 until targetCount
+        for (expectedIdx in 0 until targetCount) {
+            if (expectedIdx !in seenIndices) {
+                bad.add(expectedIdx)
+            }
+        }
+        val countMismatch = manifest.chunks.size != targetCount
         return OfflineVerificationResult(
-            isComplete = bad.isEmpty() && !countMismatch,
+            isComplete = bad.isEmpty() && duplicateIndices.isEmpty() && !countMismatch,
             validChunks = valid,
-            missingOrCorruptChunks = bad,
+            missingOrCorruptChunks = bad.toList().sorted(),
             manifest = manifest
         )
     }

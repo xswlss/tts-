@@ -38,6 +38,76 @@ class MultiVoiceAttributionEngine {
         val discoveredRoles: List<VoiceRoleProfile>
     )
 
+    private fun expandMixedNarrationAndDialogue(segments: List<SpokenUtteranceSegment>): List<SpokenUtteranceSegment> {
+        val expanded = ArrayList<SpokenUtteranceSegment>(segments.size * 2)
+        for (seg in segments) {
+            val text = seg.text
+            if (text.isEmpty() || !containsQuoteSpan(text)) {
+                expanded.add(seg.copy(segmentIndex = expanded.size))
+                continue
+            }
+            // Split contiguous spans into strictly outside-quote narration vs inside-quote dialogue
+            var depth = 0
+            var spanStart = 0
+            var spanIsDialogue = false
+            val parts = ArrayList<Triple<Int, Int, Boolean>>()
+            for (i in text.indices) {
+                val ch = text[i]
+                val isOpen = ch == '“' || ch == '「' || ch == '『'
+                val isClose = ch == '”' || ch == '」' || ch == '』'
+                if (isOpen) {
+                    if (depth == 0 && i > spanStart) {
+                        parts.add(Triple(spanStart, i, false))
+                        spanStart = i
+                    }
+                    depth++
+                    spanIsDialogue = true
+                } else if (isClose) {
+                    depth = (depth - 1).coerceAtLeast(0)
+                    if (depth == 0) {
+                        parts.add(Triple(spanStart, i + 1, true))
+                        spanStart = i + 1
+                        spanIsDialogue = false
+                    }
+                }
+            }
+            if (spanStart < text.length) {
+                parts.add(Triple(spanStart, text.length, depth > 0 || spanIsDialogue))
+            }
+            if (parts.size <= 1) {
+                expanded.add(seg.copy(segmentIndex = expanded.size))
+                continue
+            }
+            val rawLen = (seg.rawEndInParagraph - seg.rawStartInParagraph).coerceAtLeast(0)
+            for ((ps, pe, isDiag) in parts) {
+                if (pe <= ps) continue
+                val subText = text.substring(ps, pe)
+                val relRawStart = if (text.isNotEmpty() && rawLen == text.length) {
+                    ps
+                } else if (text.isNotEmpty()) {
+                    ((ps.toDouble() / text.length) * rawLen).toInt().coerceIn(0, rawLen)
+                } else 0
+                val relRawEnd = if (text.isNotEmpty() && rawLen == text.length) {
+                    pe
+                } else if (text.isNotEmpty()) {
+                    ((pe.toDouble() / text.length) * rawLen).toInt().coerceIn(relRawStart, rawLen)
+                } else 0
+                expanded.add(
+                    seg.copy(
+                        segmentIndex = expanded.size,
+                        spokenStartInParagraph = seg.spokenStartInParagraph + ps,
+                        spokenEndInParagraph = seg.spokenStartInParagraph + pe,
+                        rawStartInParagraph = seg.rawStartInParagraph + relRawStart,
+                        rawEndInParagraph = seg.rawStartInParagraph + relRawEnd,
+                        text = subText,
+                        isDialogue = isDiag
+                    )
+                )
+            }
+        }
+        return expanded
+    }
+
     fun attribute(
         bookId: String,
         segments: List<SpokenUtteranceSegment>,
@@ -59,11 +129,13 @@ class MultiVoiceAttributionEngine {
             }
         }
 
+        val workingSegments = expandMixedNarrationAndDialogue(segments)
+
         // First pass: resolve dialogue vs narration & quote nesting across paragraphs
         var quoteDepth = 0
         var activeCrossParaSpeaker: VoiceRoleProfile? = null
         var lastParagraphIndex = -1
-        val out = ArrayList<MultiVoiceUtterance>(segments.size)
+        val out = ArrayList<MultiVoiceUtterance>(workingSegments.size)
 
         val defaultVoicePool = listOf(
             "zh-CN-YunyangNeural",
@@ -94,11 +166,11 @@ class MultiVoiceAttributionEngine {
         }
 
         // Pre-scan neighbor text by paragraph for attribution cues
-        val paraTextByIdx = segments.groupBy { it.rawParagraphIndex }
+        val paraTextByIdx = workingSegments.groupBy { it.rawParagraphIndex }
             .mapValues { (_, segs) -> segs.joinToString("") { it.text } }
 
-        for (i in segments.indices) {
-            val seg = segments[i]
+        for (i in workingSegments.indices) {
+            val seg = workingSegments[i]
             if (seg.rawParagraphIndex != lastParagraphIndex) {
                 lastParagraphIndex = seg.rawParagraphIndex
             }
@@ -144,7 +216,7 @@ class MultiVoiceAttributionEngine {
                 continue
             }
 
-            // 2. Non-dialogue narration
+            // 2. Non-dialogue narration (including action beats before/between quotes)
             if (!isDialogueSeg) {
                 out.add(
                     MultiVoiceUtterance(
@@ -192,9 +264,9 @@ class MultiVoiceAttributionEngine {
                 continue
             }
 
-            // 4. Local rule-based speaker detection (never blind alternating/gender guesses!)
-            val prevSegText = segments.getOrNull(i - 1)?.takeIf { it.rawParagraphIndex == seg.rawParagraphIndex }?.text.orEmpty()
-            val nextSegText = segments.getOrNull(i + 1)?.takeIf { it.rawParagraphIndex == seg.rawParagraphIndex }?.text.orEmpty()
+            // 4. Local rule-based speaker detection (strictly adjacent outside-quote narration in same paragraph!)
+            val prevSegText = workingSegments.getOrNull(i - 1)?.takeIf { it.rawParagraphIndex == seg.rawParagraphIndex && !it.isDialogue }?.text.orEmpty()
+            val nextSegText = workingSegments.getOrNull(i + 1)?.takeIf { it.rawParagraphIndex == seg.rawParagraphIndex && !it.isDialogue }?.text.orEmpty()
 
             val detectedName = detectSpeakerName(
                 segText = text,
@@ -261,22 +333,23 @@ class MultiVoiceAttributionEngine {
         val nextOutside = stripQuotedContent(nextSegText)
         val paraOutside = stripQuotedContent(paraText)
 
-        // Priority A: match known roles / aliases in the same segment outside quotes, then next/prev segment
-        for (outside in listOf(segOutside, nextOutside, prevOutside)) {
+        // Priority A: match known roles / aliases in the immediate adjacent narration FIRST
+        // (prevOutside before nextOutside so `林舟说：“走。”苏禾说：“等一下。”` stays accurate!)
+        for (outside in listOf(segOutside, prevOutside, nextOutside)) {
             if (outside.isBlank()) continue
             val matchedKnown = matchKnownRoleWithVerbOrLead(outside, knownRoles)
             if (matchedKnown != null) return matchedKnown
         }
 
         // Priority B: extract explicit Chinese speaker name before speech/action verb
-        for (outside in listOf(segOutside, nextOutside, prevOutside, paraOutside)) {
+        for (outside in listOf(segOutside, prevOutside, nextOutside, paraOutside)) {
             if (outside.isBlank()) continue
             val extracted = extractNameBeforeVerb(outside)
             if (extracted != null) return extracted
         }
 
         // Priority C: lone known role name outside quotes
-        for (outside in listOf(segOutside, nextOutside, prevOutside)) {
+        for (outside in listOf(segOutside, prevOutside, nextOutside)) {
             val match = knownRoles
                 .filter { !it.isNarrator && !it.isUnknownDialogue }
                 .firstOrNull { role ->

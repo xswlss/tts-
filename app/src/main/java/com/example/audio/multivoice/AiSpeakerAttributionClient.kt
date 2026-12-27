@@ -62,10 +62,33 @@ class AiSpeakerAttributionClient(
             return@withContext AiAttributionResponse(true, emptyMap())
         }
 
+        // Privacy & token budget: ONLY send candidate dialogue segments plus tight +/-2 adjacent context
+        // and cap total payload length; distant unrelated narration is NEVER transmitted.
+        val includedIndices = sortedSetOf<Int>()
+        for (idx in segments.indices) {
+            val s = segments[idx]
+            if (s.isDialogue || s.text.any { it == '“' || it == '”' || it == '「' || it == '」' || it == '『' || it == '』' }) {
+                val lo = (idx - 2).coerceAtLeast(0)
+                val hi = (idx + 2).coerceAtMost(segments.lastIndex)
+                for (k in lo..hi) includedIndices.add(k)
+            }
+        }
+        val scopedSegments = ArrayList<SpokenUtteranceSegment>()
+        var charBudget = 6000
+        for (idx in includedIndices) {
+            val s = segments[idx]
+            if (scopedSegments.isNotEmpty() && charBudget - s.text.length < 0) break
+            scopedSegments.add(s)
+            charBudget -= s.text.length
+        }
+        if (scopedSegments.isEmpty()) {
+            return@withContext AiAttributionResponse(true, emptyMap())
+        }
+
         val roleNames = knownRoles
             .filter { !it.isNarrator && !it.isUnknownDialogue }
             .map { r -> mapOf("roleId" to r.roleId, "name" to r.canonicalName, "aliases" to r.aliases) }
-        val segPayload = segments.map { s ->
+        val segPayload = scopedSegments.map { s ->
             mapOf("id" to s.segmentIndex, "text" to s.text)
         }
         val userPayload = gson.toJson(mapOf("knownRoles" to roleNames, "segments" to segPayload))
@@ -147,15 +170,31 @@ class AiSpeakerAttributionClient(
 
             val arr = contentObj.getAsJsonArray("assignments")
             val parsed = LinkedHashMap<Int, Pair<String, Float>>()
+            val seenIds = HashSet<Int>()
             for (el in arr) {
                 if (!el.isJsonObject) return AiAttributionResponse(false, fallbackReason = "AI 返回项非对象")
                 val obj = el.asJsonObject
                 if (!obj.has("id") || !obj.has("speaker")) {
                     return AiAttributionResponse(false, fallbackReason = "AI 返回项缺少 id/speaker")
                 }
-                val id = obj.get("id").asInt
+                val idEl = obj.get("id")
+                if (!idEl.isJsonPrimitive || !idEl.asJsonPrimitive.isNumber) {
+                    return AiAttributionResponse(false, fallbackReason = "AI 返回非法非数字 segmentId")
+                }
+                val bd = idEl.asJsonPrimitive.asBigDecimal.stripTrailingZeros()
+                if (bd.scale() > 0) {
+                    return AiAttributionResponse(false, fallbackReason = "AI 返回非整数 segmentId=$bd")
+                }
+                val id = try {
+                    bd.intValueExact()
+                } catch (_: ArithmeticException) {
+                    return AiAttributionResponse(false, fallbackReason = "AI 返回越界 segmentId=$bd")
+                }
                 if (id !in validIds) {
                     return AiAttributionResponse(false, fallbackReason = "AI 返回越界 segmentId=$id")
+                }
+                if (!seenIds.add(id)) {
+                    return AiAttributionResponse(false, fallbackReason = "AI 返回重复编号 id=$id")
                 }
                 // Reject any attempt to rewrite or substitute original spoken text
                 if (obj.has("text")) {
