@@ -36,21 +36,25 @@ class OfflineReimportAndReuseTest {
     private lateinit var prefsRepo: UserPreferencesRepository
 
     @Before
-    fun setup() = runBlocking {
-        context = ApplicationProvider.getApplicationContext()
-        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        prefsRepo = UserPreferencesRepository(context)
-        prefsRepo.updateMultiVoiceConfig(MultiVoiceConfig())
-        File(context.filesDir, OfflineAudioStorage.ROOT_DIR_NAME).deleteRecursively()
+    fun setup() {
+        runBlocking {
+            context = ApplicationProvider.getApplicationContext()
+            db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+                .allowMainThreadQueries()
+                .build()
+            prefsRepo = UserPreferencesRepository(context)
+            prefsRepo.updateMultiVoiceConfig(MultiVoiceConfig())
+            File(context.filesDir, OfflineAudioStorage.ROOT_DIR_NAME).deleteRecursively()
+        }
     }
 
     @After
-    fun teardown() = runBlocking {
-        prefsRepo.updateMultiVoiceConfig(MultiVoiceConfig())
-        db.close()
-        File(context.filesDir, OfflineAudioStorage.ROOT_DIR_NAME).deleteRecursively()
+    fun teardown() {
+        runBlocking {
+            prefsRepo.updateMultiVoiceConfig(MultiVoiceConfig())
+            db.close()
+            File(context.filesDir, OfflineAudioStorage.ROOT_DIR_NAME).deleteRecursively()
+        }
     }
 
     private suspend fun seedBookAndChapter(bookId: String, chapterIndex: Int, title: String, content: String) {

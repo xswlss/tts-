@@ -551,8 +551,9 @@ class OfflineAudioManager(
                     existingEntry.copy(cues = shiftedCues)
                 } else {
                     val fileName = "chunk_${chunk.chunkIndex}.mp3"
+                    val isCorruptRepair = existingEntry != null && chunk.chunkIndex !in validIndices
                     val poolKey = chunkPoolKey(chunkVoice, prefs.ttsEngineType.name, prefs.edgeTtsPitchHz, prosodySig, chunk.text)
-                    val pooled = tryReuseFromPool(
+                    val pooled = if (isCorruptRepair) null else tryReuseFromPool(
                         bookId = task.bookId,
                         poolKey = poolKey,
                         pkgDir = pkgDir,

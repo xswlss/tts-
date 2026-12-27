@@ -322,6 +322,7 @@ class MultiVoiceAudiobookUnitTest {
             .allowMainThreadQueries()
             .build()
         val repo2 = BookRepository(context, db2, prefs, McpApiClient())
+        val orch2 = MultiVoiceOrchestrator(db2.multiVoiceDao())
         val mgr2 = OfflineAudioManager(
             context = context,
             database = db2,
@@ -331,7 +332,16 @@ class MultiVoiceAudiobookUnitTest {
                 error("OFFLINE: must not call synth")
             },
             wifiAvailableProvider = { false }
-        )
+        ).also { mgr ->
+            mgr.multiVoiceSignatureProvider = { bookId, _, title, rawParas, p ->
+                if (!p.multiVoiceConfig.isEnabledForBook(bookId)) {
+                    ""
+                } else {
+                    val h = ChapterContentFingerprint.compute(rawParas.joinToString("\n")).orEmpty()
+                    orch2.computeEffectiveMultiVoiceSignature(bookId, title, rawParas, h, p)
+                }
+            }
+        }
         val controller2 = TtsPlaybackController(context, repo2)
         controller2.offlineAudioManager = mgr2
 

@@ -57,30 +57,34 @@ class Round2FullLifecycleAcceptanceTest {
     private lateinit var prefsRepo: UserPreferencesRepository
 
     @Before
-    fun setup() = runBlocking {
-        context = ApplicationProvider.getApplicationContext()
-        dbFile = File(context.cacheDir, "round2_lifecycle_${System.nanoTime()}.db")
-        prefsRepo = UserPreferencesRepository(context)
-        prefsRepo.resetTextCleanupConfig()
-        prefsRepo.resetPronunciationConfig()
-        prefsRepo.resetSmartSegmentationConfig()
-        prefsRepo.resetMultiVoiceConfig()
-        prefsRepo.updateTtsSettings(
-            engineType = TtsEngineType.EDGE_TTS_PROXY,
-            neuralVoiceId = "zh-CN-YunxiNeural",
-            edgeTtsPitchHz = 0
-        )
-        OfflineAudioStorage.rootDir(context).deleteRecursively()
+    fun setup() {
+        runBlocking {
+            context = ApplicationProvider.getApplicationContext()
+            dbFile = File(context.cacheDir, "round2_lifecycle_${System.nanoTime()}.db")
+            prefsRepo = UserPreferencesRepository(context)
+            prefsRepo.resetTextCleanupConfig()
+            prefsRepo.resetPronunciationConfig()
+            prefsRepo.resetSmartSegmentationConfig()
+            prefsRepo.resetMultiVoiceConfig()
+            prefsRepo.updateTtsSettings(
+                engineType = TtsEngineType.EDGE_TTS_PROXY,
+                neuralVoiceId = "zh-CN-YunxiNeural",
+                edgeTtsPitchHz = 0
+            )
+            OfflineAudioStorage.rootDir(context).deleteRecursively()
+        }
     }
 
     @After
-    fun teardown() = runBlocking {
-        prefsRepo.resetTextCleanupConfig()
-        prefsRepo.resetPronunciationConfig()
-        prefsRepo.resetSmartSegmentationConfig()
-        prefsRepo.resetMultiVoiceConfig()
-        dbFile.delete()
-        OfflineAudioStorage.rootDir(context).deleteRecursively()
+    fun teardown() {
+        runBlocking {
+            prefsRepo.resetTextCleanupConfig()
+            prefsRepo.resetPronunciationConfig()
+            prefsRepo.resetSmartSegmentationConfig()
+            prefsRepo.resetMultiVoiceConfig()
+            dbFile.delete()
+            OfflineAudioStorage.rootDir(context).deleteRecursively()
+        }
     }
 
     private suspend fun drainMainAndIo(ticks: Int = 40) {
