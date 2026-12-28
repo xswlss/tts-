@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -40,6 +41,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.example.BuildConfig
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.MainViewModel
 
@@ -50,9 +55,11 @@ fun AppSettingsScreen(
     onBack: () -> Unit,
     onOpenMcpSettings: () -> Unit,
     onOpenAgentSettings: () -> Unit,
-    onOpenImportSettings: () -> Unit
+    onOpenImportSettings: () -> Unit,
+    onRunPerfScenario: ((String) -> Unit)? = null
 ) {
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
+    var showPerfDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -119,10 +126,31 @@ fun AppSettingsScreen(
                             onClick = onOpenImportSettings,
                             testTag = "settings_open_import"
                         )
+
+                        if (BuildConfig.DEBUG && onRunPerfScenario != null) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                            )
+                            AppSettingsEntryRow(
+                                icon = Icons.Filled.Speed,
+                                title = "冷启动性能采集（Debug）",
+                                trailing = "FrameMetrics / JSON",
+                                onClick = { showPerfDialog = true },
+                                testTag = "settings_open_perf_benchmark"
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (BuildConfig.DEBUG && showPerfDialog && onRunPerfScenario != null) {
+        PerfBenchmarkDebugDialog(
+            onDismiss = { showPerfDialog = false },
+            onRunLocalScenario = onRunPerfScenario
+        )
     }
 }
 

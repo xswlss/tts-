@@ -17,14 +17,12 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,6 +50,7 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -299,31 +298,37 @@ fun SlidingSegmentedControl(
 ) {
     if (items.isEmpty()) return
     val clampedIndex = selectedIndex.coerceIn(0, items.lastIndex)
-    val outerShape = RoundedCornerShape(cornerRadius)
-    val innerShape = RoundedCornerShape((cornerRadius - outerPadding).coerceAtLeast(4.dp))
+    val outerShape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val innerShape = remember(cornerRadius, outerPadding) {
+        RoundedCornerShape((cornerRadius - outerPadding).coerceAtLeast(4.dp))
+    }
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val indicatorIndexState = animateFloatAsState(
+        targetValue = clampedIndex.toFloat(),
+        animationSpec = AppMotionSpec.SPRING_SNAPPY,
+        visibilityThreshold = 0.001f,
+        label = "segmented_indicator_index"
+    )
 
-    BoxWithConstraints(
+    Box(
         modifier = modifier
             .height(height)
             .clip(outerShape)
             .background(containerColor)
             .padding(outerPadding)
     ) {
-        val segmentWidth = maxWidth / items.size
-        val indicatorOffset by animateDpAsState(
-            targetValue = segmentWidth * clampedIndex,
-            animationSpec = AppMotionSpec.SPRING_DP_SNAPPY,
-            label = "segmented_indicator_offset"
-        )
-
         Surface(
             shape = innerShape,
             color = indicatorColor,
             shadowElevation = 1.dp,
             modifier = Modifier
-                .offset(x = indicatorOffset)
-                .width(segmentWidth)
+                .fillMaxWidth(1f / items.size)
                 .fillMaxHeight()
+                .graphicsLayer {
+                    val direction = if (isRtl) -1f else 1f
+                    translationX = direction * indicatorIndexState.value * size.width
+                }
+                .testTag("segmented_control_indicator")
         ) {}
 
         Row(modifier = Modifier.fillMaxSize()) {

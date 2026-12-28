@@ -91,6 +91,9 @@ class AiAudioBookApp : Application() {
             java.io.File("/proc/self/cmdline").readText().substringBefore(0.toChar())
         }.getOrNull()
         if (process == "$packageName:neural") return
+        if (BuildConfig.PERF_HARNESS_ENABLED) {
+            com.example.perf.ColdAnimPerfCollector.onProcessCreate(this)
+        }
         database = AppDatabase.getInstance(this)
         preferences = UserPreferencesRepository(this)
         mcpApiClient = McpApiClient()

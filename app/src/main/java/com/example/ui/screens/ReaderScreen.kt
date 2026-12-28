@@ -21,7 +21,6 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -101,8 +100,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextMeasurer
@@ -139,17 +141,142 @@ import kotlinx.coroutines.launch
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-private data class ReaderPageSegment(
+internal data class ReaderPageSegment(
     val paragraphIndex: Int,
     val text: String
 )
 
-private data class ReaderHorizontalPage(
+internal data class ReaderHorizontalPage(
     val startParagraphIndex: Int,
     val endParagraphIndex: Int,
     val showChapterTitle: Boolean,
     val segments: List<ReaderPageSegment>
 )
+
+internal data class ReaderAvailableViewportPx(
+    val hasMeasuredSize: Boolean,
+    val effectiveWidthPx: Int,
+    val effectiveHeightPx: Int,
+    val availableWidthPx: Int,
+    val availableHeightPx: Int
+)
+
+internal data class ReaderPositionRestoreKey(
+    val positionRestoreToken: Int,
+    val pageTurnMode: Any,
+    val horizontalLayoutKey: Any
+)
+
+internal data class ReaderPersistedPosition(
+    val positionRestoreToken: Int,
+    val paragraphIndex: Int,
+    val pageIndex: Int?,
+    val scrollOffset: Int
+)
+
+internal fun shouldEmitReaderPersistedPosition(
+    lastPersistedPosition: ReaderPersistedPosition?,
+    candidate: ReaderPersistedPosition
+): Boolean = lastPersistedPosition != candidate
+
+internal fun resolveReaderAvailableViewportPx(
+    containerSizePx: IntSize,
+    fallbackWidthPx: Int,
+    fallbackHeightPx: Int,
+    statusTopPx: Int,
+    navBottomPx: Int,
+    horizontalPadPx: Int,
+    topPadPx: Int,
+    bottomPadPx: Int,
+    safetyBufferPx: Int
+): ReaderAvailableViewportPx {
+    val hasMeasuredSize = containerSizePx.width > 0 && containerSizePx.height > 0
+    val effectiveWidthPx = if (hasMeasuredSize) {
+        containerSizePx.width
+    } else {
+        fallbackWidthPx.coerceAtLeast(64)
+    }
+    val effectiveHeightPx = if (hasMeasuredSize) {
+        containerSizePx.height
+    } else {
+        fallbackHeightPx.coerceAtLeast(64)
+    }
+    val systemBarDeductionPx = if (hasMeasuredSize) statusTopPx + navBottomPx else 0
+    return ReaderAvailableViewportPx(
+        hasMeasuredSize = hasMeasuredSize,
+        effectiveWidthPx = effectiveWidthPx,
+        effectiveHeightPx = effectiveHeightPx,
+        availableWidthPx = (effectiveWidthPx - horizontalPadPx * 2).coerceAtLeast(64),
+        availableHeightPx = (
+            effectiveHeightPx - systemBarDeductionPx - topPadPx - bottomPadPx - safetyBufferPx
+        ).coerceAtLeast(64)
+    )
+}
+
+internal fun buildReaderRestoreKey(
+    hasParagraphs: Boolean,
+    positionRestoreToken: Int,
+    pageTurnMode: Any,
+    isHorizontalPaged: Boolean,
+    horizontalPages: List<ReaderHorizontalPage>
+): ReaderPositionRestoreKey? {
+    if (!hasParagraphs || positionRestoreToken <= 0) return null
+    return ReaderPositionRestoreKey(
+        positionRestoreToken = positionRestoreToken,
+        pageTurnMode = pageTurnMode,
+        horizontalLayoutKey = if (isHorizontalPaged) horizontalPages else Unit
+    )
+}
+
+internal fun resolveHorizontalRestoreTargetPage(
+    horizontalPages: List<ReaderHorizontalPage>,
+    currentParagraphIndex: Int,
+    currentPageIndex: Int,
+    preferSavedPageIndex: Boolean
+): Int {
+    if (horizontalPages.isEmpty()) return 0
+    val pageByPara = horizontalPages.indexOfLast { it.startParagraphIndex <= currentParagraphIndex }
+        .coerceAtLeast(0)
+    val targetPage = if (preferSavedPageIndex && currentPageIndex in horizontalPages.indices) {
+        val pageEntry = horizontalPages[currentPageIndex]
+        if (currentParagraphIndex in pageEntry.startParagraphIndex..pageEntry.endParagraphIndex ||
+            pageEntry.segments.isEmpty()
+        ) {
+            currentPageIndex
+        } else {
+            pageByPara
+        }
+    } else {
+        pageByPara
+    }
+    return targetPage.coerceIn(0, horizontalPages.lastIndex)
+}
+
+internal fun shouldPersistReaderVerticalPosition(
+    isHorizontalPaged: Boolean,
+    hasMeasuredSize: Boolean,
+    hasParagraphs: Boolean,
+    currentRestoreKey: ReaderPositionRestoreKey?,
+    restoredKey: ReaderPositionRestoreKey?
+): Boolean = !isHorizontalPaged &&
+    hasMeasuredSize &&
+    hasParagraphs &&
+    currentRestoreKey != null &&
+    restoredKey == currentRestoreKey
+
+internal fun shouldPersistReaderHorizontalPage(
+    isHorizontalPaged: Boolean,
+    hasMeasuredSize: Boolean,
+    hasParagraphs: Boolean,
+    hasHorizontalPages: Boolean,
+    currentRestoreKey: ReaderPositionRestoreKey?,
+    restoredKey: ReaderPositionRestoreKey?
+): Boolean = isHorizontalPaged &&
+    hasMeasuredSize &&
+    hasParagraphs &&
+    hasHorizontalPages &&
+    currentRestoreKey != null &&
+    restoredKey == currentRestoreKey
 
 private val HORIZONTAL_PAGE_TOP_PADDING = 18.dp
 private val HORIZONTAL_PAGE_BOTTOM_PADDING = 42.dp
@@ -184,7 +311,7 @@ fun ReaderScreen(
     var showTocDrawer by remember { mutableStateOf(false) }
     var tocSelectedTab by remember { mutableIntStateOf(0) }
     var showDetailSheet by remember { mutableStateOf(false) }
-    var restoredToken by remember { mutableIntStateOf(-1) }
+    var restoredKey by remember { mutableStateOf<ReaderPositionRestoreKey?>(null) }
 
     // Auto-read mode state
     var isAutoReading by remember { mutableStateOf(false) }
@@ -259,11 +386,15 @@ fun ReaderScreen(
     val density = LocalDensity.current
     val textMeasurer = rememberTextMeasurer(cacheSize = 256)
     val baseTextStyle = LocalTextStyle.current
+    var containerSizePx by remember { mutableStateOf(IntSize.Zero) }
 
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(bgColor)
+            .onSizeChanged { newSize ->
+                if (containerSizePx != newSize) containerSizePx = newSize
+            }
     ) {
         // Subtle Canvas texture layer behind reading content
         ReaderBackgroundTextureCanvas(
@@ -271,6 +402,8 @@ fun ReaderScreen(
             isDark = theme.isDark
         )
 
+        val isHorizontalPaged = prefs.readerPageTurnMode.isHorizontalPaged
+        val configuration = LocalConfiguration.current
         val statusTopPx = WindowInsets.statusBars.getTop(density)
         val navBottomPx = WindowInsets.navigationBars.getBottom(density)
         val horizontalPadPx = with(density) { horizontalPaddingDp.roundToPx() }
@@ -279,11 +412,22 @@ fun ReaderScreen(
         val paraSpacingPx = with(density) { paragraphSpacingDp.roundToPx() }
         val titleBottomPadPx = with(density) { HORIZONTAL_TITLE_BOTTOM_PADDING.roundToPx() }
         val safetyBufferPx = with(density) { HORIZONTAL_SAFETY_BUFFER.roundToPx() }
-
-        val availableWidthPx = (constraints.maxWidth - horizontalPadPx * 2).coerceAtLeast(64)
-        val availableHeightPx = (
-            constraints.maxHeight - statusTopPx - navBottomPx - topPadPx - bottomPadPx - safetyBufferPx
-        ).coerceAtLeast(64)
+        val viewportPx = resolveReaderAvailableViewportPx(
+            containerSizePx = containerSizePx,
+            fallbackWidthPx = with(density) { configuration.screenWidthDp.dp.roundToPx() },
+            fallbackHeightPx = with(density) { configuration.screenHeightDp.dp.roundToPx() },
+            statusTopPx = statusTopPx,
+            navBottomPx = navBottomPx,
+            horizontalPadPx = horizontalPadPx,
+            topPadPx = topPadPx,
+            bottomPadPx = bottomPadPx,
+            safetyBufferPx = safetyBufferPx
+        )
+        val hasMeasuredSize = viewportPx.hasMeasuredSize
+        val effectiveWidthPx = viewportPx.effectiveWidthPx
+        val effectiveHeightPx = viewportPx.effectiveHeightPx
+        val availableWidthPx = viewportPx.availableWidthPx
+        val availableHeightPx = viewportPx.availableHeightPx
 
         val horizontalTitleStyle = remember(baseTextStyle, prefs.readerFontSizeSp, readerFontFamily) {
             baseTextStyle.merge(
@@ -310,8 +454,11 @@ fun ReaderScreen(
             )
         }
 
-        // Pixel-exact pagination using Compose TextMeasurer so bottom lines are never clipped
+        // Pixel-exact pagination using Compose TextMeasurer ONLY when horizontal paged mode is active.
+        // In horizontal mode, frame 0 uses effectiveWidthPx/effectiveHeightPx (seeded from window
+        // configuration until onSizeChanged reports exact size) so there is zero blank-page flash.
         val horizontalPages = remember(
+            isHorizontalPaged,
             uiState.paragraphs,
             uiState.currentChapterTitle,
             prefs.readerFirstLineIndent,
@@ -324,25 +471,37 @@ fun ReaderScreen(
             density.density,
             density.fontScale
         ) {
-            paginateHorizontalPages(
-                paragraphs = uiState.paragraphs,
-                chapterTitle = uiState.currentChapterTitle,
-                firstLineIndent = prefs.readerFirstLineIndent,
-                textMeasurer = textMeasurer,
-                titleStyle = horizontalTitleStyle,
-                bodyStyle = horizontalBodyStyle,
-                availableWidthPx = availableWidthPx,
-                availableHeightPx = availableHeightPx,
-                titleBottomPadPx = titleBottomPadPx,
-                paraSpacingPx = paraSpacingPx
-            )
+            if (!isHorizontalPaged) {
+                EMPTY_HORIZONTAL_PAGES
+            } else {
+                paginateHorizontalPages(
+                    paragraphs = uiState.paragraphs,
+                    chapterTitle = uiState.currentChapterTitle,
+                    firstLineIndent = prefs.readerFirstLineIndent,
+                    textMeasurer = textMeasurer,
+                    titleStyle = horizontalTitleStyle,
+                    bodyStyle = horizontalBodyStyle,
+                    availableWidthPx = availableWidthPx,
+                    availableHeightPx = availableHeightPx,
+                    titleBottomPadPx = titleBottomPadPx,
+                    paraSpacingPx = paraSpacingPx
+                )
+            }
         }
 
         val pagerState = rememberPagerState(pageCount = { horizontalPages.size })
+        val currentRestoreKey = buildReaderRestoreKey(
+            hasParagraphs = uiState.paragraphs.isNotEmpty(),
+            positionRestoreToken = uiState.positionRestoreToken,
+            pageTurnMode = prefs.readerPageTurnMode,
+            isHorizontalPaged = isHorizontalPaged,
+            horizontalPages = horizontalPages
+        )
+        var lastPersistedPosition by remember { mutableStateOf<ReaderPersistedPosition?>(null) }
 
         // Restore exact saved position (exact horizontal page OR exact vertical paragraph + pixel scroll offset)
-        LaunchedEffect(uiState.positionRestoreToken, prefs.readerPageTurnMode, horizontalPages.size) {
-            if (uiState.paragraphs.isEmpty() || uiState.positionRestoreToken <= 0) return@LaunchedEffect
+        LaunchedEffect(currentRestoreKey) {
+            val key = currentRestoreKey ?: return@LaunchedEffect
             if (!prefs.readerPageTurnMode.isHorizontalPaged) {
                 val targetItemIdx = if (uiState.currentParagraphIndex == 0 && uiState.savedScrollOffset == 0) {
                     0
@@ -351,57 +510,95 @@ fun ReaderScreen(
                 }
                 listState.scrollToItem(targetItemIdx, uiState.savedScrollOffset.coerceAtLeast(0))
             } else {
-                val savedPage = uiState.currentPageIndex
-                val pageByPara = horizontalPages.indexOfLast { it.startParagraphIndex <= uiState.currentParagraphIndex }
-                    .coerceAtLeast(0)
-                val targetPage = if (uiState.preferSavedPageIndex && savedPage in horizontalPages.indices) {
-                    val pageEntry = horizontalPages[savedPage]
-                    if (uiState.currentParagraphIndex in pageEntry.startParagraphIndex..pageEntry.endParagraphIndex ||
-                        pageEntry.segments.isEmpty()
-                    ) {
-                        savedPage
-                    } else {
-                        pageByPara
-                    }
-                } else {
-                    pageByPara
-                }
-                pagerState.scrollToPage(targetPage.coerceIn(0, horizontalPages.lastIndex))
+                if (horizontalPages.isEmpty()) return@LaunchedEffect
+                val targetPage = resolveHorizontalRestoreTargetPage(
+                    horizontalPages = horizontalPages,
+                    currentParagraphIndex = uiState.currentParagraphIndex,
+                    currentPageIndex = uiState.currentPageIndex,
+                    preferSavedPageIndex = uiState.preferSavedPageIndex
+                )
+                pagerState.scrollToPage(targetPage)
             }
-            restoredToken = uiState.positionRestoreToken
+            restoredKey = key
         }
 
-        // Persist exact vertical scroll position
-        LaunchedEffect(listState, prefs.readerPageTurnMode, horizontalPages) {
-            if (prefs.readerPageTurnMode.isHorizontalPaged) return@LaunchedEffect
+        // Persist exact vertical scroll position. Keyed on currentChapterIndex, hasMeasuredSize & currentRestoreKey
+        // so chapter/mode switches cancel any pending 300ms debounce immediately and never overwrite new chapter state.
+        LaunchedEffect(
+            listState,
+            prefs.readerPageTurnMode,
+            uiState.currentChapterIndex,
+            hasMeasuredSize,
+            currentRestoreKey
+        ) {
+            if (prefs.readerPageTurnMode.isHorizontalPaged || !hasMeasuredSize || currentRestoreKey == null) {
+                return@LaunchedEffect
+            }
             snapshotFlow {
                 Pair(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
             }.debounce(300).collect { (idx, offset) ->
-                if (uiState.paragraphs.isNotEmpty() && restoredToken == uiState.positionRestoreToken) {
+                if (shouldPersistReaderVerticalPosition(
+                        isHorizontalPaged = prefs.readerPageTurnMode.isHorizontalPaged,
+                        hasMeasuredSize = hasMeasuredSize,
+                        hasParagraphs = uiState.paragraphs.isNotEmpty(),
+                        currentRestoreKey = currentRestoreKey,
+                        restoredKey = restoredKey
+                    )
+                ) {
                     val paraIdx = (idx - 1).coerceIn(0, uiState.paragraphs.lastIndex)
-                    val estPage = horizontalPages.indexOfLast { it.startParagraphIndex <= paraIdx }.coerceAtLeast(0)
-                    viewModel.persistReadingPosition(
+                    val candidate = ReaderPersistedPosition(
+                        positionRestoreToken = currentRestoreKey.positionRestoreToken,
                         paragraphIndex = paraIdx,
-                        pageIndex = estPage,
+                        pageIndex = null,
                         scrollOffset = offset
                     )
+                    if (shouldEmitReaderPersistedPosition(lastPersistedPosition, candidate)) {
+                        lastPersistedPosition = candidate
+                        viewModel.persistReadingPosition(
+                            paragraphIndex = paraIdx,
+                            pageIndex = null,
+                            scrollOffset = offset
+                        )
+                    }
                 }
             }
         }
 
         // Persist exact horizontal page index + start paragraph for all 4 horizontal modes
-        LaunchedEffect(pagerState.currentPage, prefs.readerPageTurnMode, horizontalPages) {
-            if (prefs.readerPageTurnMode.isHorizontalPaged &&
-                uiState.paragraphs.isNotEmpty() &&
-                restoredToken == uiState.positionRestoreToken
+        LaunchedEffect(
+            pagerState.currentPage,
+            prefs.readerPageTurnMode,
+            horizontalPages,
+            hasMeasuredSize,
+            currentRestoreKey,
+            restoredKey
+        ) {
+            if (shouldPersistReaderHorizontalPage(
+                    isHorizontalPaged = prefs.readerPageTurnMode.isHorizontalPaged,
+                    hasMeasuredSize = hasMeasuredSize,
+                    hasParagraphs = uiState.paragraphs.isNotEmpty(),
+                    hasHorizontalPages = horizontalPages.isNotEmpty(),
+                    currentRestoreKey = currentRestoreKey,
+                    restoredKey = restoredKey
+                )
             ) {
+                val restoreKey = currentRestoreKey ?: return@LaunchedEffect
                 val page = pagerState.currentPage.coerceIn(0, horizontalPages.lastIndex)
                 val paraStart = horizontalPages.getOrNull(page)?.startParagraphIndex ?: 0
-                viewModel.persistReadingPosition(
+                val candidate = ReaderPersistedPosition(
+                    positionRestoreToken = restoreKey.positionRestoreToken,
                     paragraphIndex = paraStart,
                     pageIndex = page,
                     scrollOffset = 0
                 )
+                if (shouldEmitReaderPersistedPosition(lastPersistedPosition, candidate)) {
+                    lastPersistedPosition = candidate
+                    viewModel.persistReadingPosition(
+                        paragraphIndex = paraStart,
+                        pageIndex = page,
+                        scrollOffset = 0
+                    )
+                }
             }
         }
 
@@ -1530,6 +1727,15 @@ private fun ReaderTocDrawer(
         }
     }
 }
+
+private val EMPTY_HORIZONTAL_PAGES: List<ReaderHorizontalPage> = listOf(
+    ReaderHorizontalPage(
+        startParagraphIndex = 0,
+        endParagraphIndex = 0,
+        showChapterTitle = false,
+        segments = emptyList()
+    )
+)
 
 private fun paginateHorizontalPages(
     paragraphs: List<String>,

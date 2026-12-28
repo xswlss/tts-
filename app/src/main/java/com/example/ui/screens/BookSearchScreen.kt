@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,6 +90,11 @@ import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.BookCoverCard
 import com.example.ui.viewmodel.MainViewModel
 
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+
 private val QUICK_SEARCH_TAGS = listOf("末世", "玄幻", "悬疑", "仙侠", "科幻", "无限流", "纯爱", "甜宠")
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalSharedTransitionApi::class)
@@ -99,11 +105,17 @@ internal fun BookSearchScreen(
     onOpenAgentChat: () -> Unit,
     onOpenResearch: (ResearchDraft) -> Unit,
     bottomContentPadding: Dp = 0.dp,
-    onSelectSource: (DiscoveredBookItem, BookSourceOption) -> Unit = { _, _ -> onOpenAgentChat() }
+    onSelectSource: (DiscoveredBookItem, BookSourceOption) -> Unit = { _, _ -> onOpenAgentChat() },
+    searchInputFocusRequester: FocusRequester? = null,
+    onSearchActiveChanged: ((Boolean) -> Unit)? = null,
+    onSearchBackMorphProgressChanged: ((Float) -> Unit)? = null
 ) {
     val books by viewModel.books.collectAsStateWithLifecycle()
     val searchState by viewModel.bookSearchState.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val effectiveFocusRequester = searchInputFocusRequester ?: remember { FocusRequester() }
+    var searchFocused by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val travel = with(LocalDensity.current) { 18.dp.roundToPx() }
     var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
@@ -127,6 +139,19 @@ internal fun BookSearchScreen(
     var query by rememberSaveable { mutableStateOf(searchState.query) }
     var author by rememberSaveable { mutableStateOf(searchState.author) }
     var mode by rememberSaveable { mutableStateOf(searchState.mode) }
+    val searchInputActive = searchFocused || query.isNotEmpty()
+    LaunchedEffect(searchInputActive) {
+        onSearchActiveChanged?.invoke(searchInputActive)
+    }
+    BackHandler(enabled = selectedKey == null && searchInputActive) {
+        focusManager.clearFocus()
+        keyboard?.hide()
+        if (query.isNotEmpty() || author.isNotEmpty()) {
+            query = ""
+            author = ""
+            viewModel.clearBookSearch()
+        }
+    }
 
     val trimmed = query.trim()
     val authorFilter = if (mode == BookSearchMode.TITLE) normalizeBookName(author) else ""
@@ -258,7 +283,32 @@ internal fun BookSearchScreen(
                                     })
                                 },
                                 singleLine = true,
-                                leadingIcon = { MorphingIcon(MorphingSymbol.SEARCH_BACK, false, null, reducedMotion = surfaceMotionScale() < 1f) },
+                                leadingIcon = {
+                                    IconButton(
+                                        onClick = {
+                                            if (searchInputActive) {
+                                                focusManager.clearFocus()
+                                                keyboard?.hide()
+                                                if (query.isNotEmpty() || author.isNotEmpty()) {
+                                                    query = ""
+                                                    author = ""
+                                                    viewModel.clearBookSearch()
+                                                }
+                                            } else {
+                                                effectiveFocusRequester.requestFocus()
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("search_back_leading_button")
+                                    ) {
+                                        MorphingIcon(
+                                            MorphingSymbol.SEARCH_BACK,
+                                            searchInputActive,
+                                            if (searchInputActive) "退出搜索" else "聚焦搜索",
+                                            reducedMotion = surfaceMotionScale() < 1f,
+                                            onProgressChanged = onSearchBackMorphProgressChanged
+                                        )
+                                    }
+                                },
                                 trailingIcon = {
                                     if (query.isNotEmpty()) {
                                         IconButton(onClick = {
@@ -275,6 +325,8 @@ internal fun BookSearchScreen(
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .weight(1f)
+                                    .focusRequester(effectiveFocusRequester)
+                                    .onFocusChanged { searchFocused = it.isFocused }
                                     .testTag("search_book_input")
                             )
                             Button(

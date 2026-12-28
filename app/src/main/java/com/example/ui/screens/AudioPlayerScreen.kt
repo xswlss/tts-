@@ -140,6 +140,9 @@ import com.example.ui.theme.TomatoRed
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+private val PLAYER_MODE_ITEMS = listOf("封面", "跟读")
+private val PLAYER_MODE_TEST_TAGS = listOf("player_mode_cover", "player_mode_lyrics")
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun AudioPlayerScreen(
@@ -213,13 +216,15 @@ internal fun AudioPlayerScreen(
         }
     }
 
-    val backgroundBrush = Brush.verticalGradient(
-        colors = listOf(
-            adaptiveTheme.topColor,
-            adaptiveTheme.midColor,
-            adaptiveTheme.bottomColor
+    val backgroundBrush = remember(adaptiveTheme.topColor, adaptiveTheme.midColor, adaptiveTheme.bottomColor) {
+        Brush.verticalGradient(
+            colors = listOf(
+                adaptiveTheme.topColor,
+                adaptiveTheme.midColor,
+                adaptiveTheme.bottomColor
+            )
         )
-    )
+    }
 
     Box(
         modifier = Modifier
@@ -264,7 +269,7 @@ internal fun AudioPlayerScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         SlidingSegmentedControl(
-                            items = listOf("封面", "跟读"),
+                            items = PLAYER_MODE_ITEMS,
                             selectedIndex = if (showFollowAlongLyrics) 1 else 0,
                             onSelect = { if (topBarInteractive) showFollowAlongLyrics = (it == 1) },
                             height = 54.dp,
@@ -274,7 +279,7 @@ internal fun AudioPlayerScreen(
                             indicatorColor = Color.White.copy(alpha = 0.28f),
                             selectedTextColor = Color.White,
                             unselectedTextColor = Color.White.copy(alpha = 0.68f),
-                            itemTestTags = listOf("player_mode_cover", "player_mode_lyrics"),
+                            itemTestTags = PLAYER_MODE_TEST_TAGS,
                             exposeTabSelection = true,
                             modifier = Modifier
                                 .width(148.dp)

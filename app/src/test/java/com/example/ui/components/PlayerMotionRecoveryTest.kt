@@ -108,7 +108,12 @@ class PlayerMotionRecoveryTest {
     @Test
     fun capsuleTouchOpensRealPlayerAndBackKeepsLatestIdentityAndPosition() {
         val context = compose.activity.applicationContext
-        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val directExecutor = java.util.concurrent.Executor { it.run() }
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor(directExecutor)
+            .setTransactionExecutor(directExecutor)
+            .build()
         val controller = TtsPlaybackController(context, BookRepository(context, db, UserPreferencesRepository(context), McpApiClient()))
         var fontScale by mutableFloatStateOf(1f)
         try {

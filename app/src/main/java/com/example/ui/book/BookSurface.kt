@@ -8,7 +8,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -35,12 +34,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +60,7 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -216,13 +218,33 @@ internal fun BookSurface(
     val request = state.request ?: return
     val detailScroll = remember(request.session) { ScrollState(0) }
     var surfaceBounds by remember { mutableStateOf<Rect?>(null) }
+    var surfaceSizePx by remember { mutableStateOf(IntSize.Zero) }
     var detailCover by remember(request.session) { mutableStateOf<Rect?>(null) }
     var toolbarBounds by remember(request.session) { mutableStateOf<Rect?>(null) }
-    val turn = state.readerTurn.position
-    val detailVisible = turn < .999f || !state.reading
+    val clipOutlinePath = remember { Path() }
+
+    val detailVisible by remember(state) {
+        derivedStateOf { state.readerTurn.position < .999f || !state.reading }
+    }
+    val swipeEnabled by remember(state) {
+        derivedStateOf { state.readerTurn.position < .999f }
+    }
+    val turnActive by remember(state) {
+        derivedStateOf { state.readerTurn.position > 0f }
+    }
+    val turnInFlight by remember(state) {
+        derivedStateOf { state.readerTurn.position > 0f && state.readerTurn.position < .999f }
+    }
+    val readerInteractive by remember(state) {
+        derivedStateOf { state.readerInteractive }
+    }
+    val turnBlockingInput by remember(state) {
+        derivedStateOf { state.readerTurn.position > 0f && !state.readerInteractive }
+    }
+
     fun read() = state.read(detailCover, reducedMotion)
     fun listen() {
-        if (turn == MiniPose && !state.reading) onListen(request.book.id)
+        if (state.readerTurn.position == MiniPose && !state.reading) onListen(request.book.id)
     }
     BackHandler { state.back(reducedMotion) }
 
@@ -230,9 +252,13 @@ internal fun BookSurface(
     val liveShelfBounds = if (request.fromShelf) anchors[request.book.id] ?: request.coverBounds else request.coverBounds
     val shelfAnchorLocal = anchors.relativeCoverOrNull(liveShelfBounds, resolvedHost)
 
-    BoxWithConstraints(
+    Box(
         Modifier.fillMaxSize()
-            .onGloballyPositioned { surfaceBounds = it.boundsInRoot() }
+            .onGloballyPositioned { coords ->
+                val bounds = coords.boundsInRoot()
+                if (surfaceBounds != bounds) surfaceBounds = bounds
+                if (surfaceSizePx != coords.size) surfaceSizePx = coords.size
+            }
             .graphicsLayer {
                 if (shelfAnchorLocal == null) {
                     val progress = state.motion.position
@@ -248,26 +274,36 @@ internal fun BookSurface(
                 if (origin == null || progress >= 0.999f) {
                     drawContent()
                 } else {
-                    val outline = Path().apply {
-                        addRoundRect(
-                            RoundRect(
-                                lerp(origin.left, 0f, progress),
-                                lerp(origin.top, 0f, progress),
-                                lerp(origin.right, size.width, progress),
-                                lerp(origin.bottom, size.height, progress),
-                                CornerRadius(14.dp.toPx() * (1f - progress))
-                            )
+                    clipOutlinePath.reset()
+                    clipOutlinePath.addRoundRect(
+                        RoundRect(
+                            lerp(origin.left, 0f, progress),
+                            lerp(origin.top, 0f, progress),
+                            lerp(origin.right, size.width, progress),
+                            lerp(origin.bottom, size.height, progress),
+                            CornerRadius(14.dp.toPx() * (1f - progress))
                         )
-                    }
-                    clipPath(outline) { this@drawWithContent.drawContent() }
+                    )
+                    clipPath(clipOutlinePath) { this@drawWithContent.drawContent() }
                 }
             }.testTag("book_surface")
     ) {
         val density = LocalDensity.current
-        val viewport = with(density) { Size(maxWidth.toPx(), maxHeight.toPx()) }
+        val configuration = LocalConfiguration.current
+        val viewport = when {
+            surfaceSizePx.width > 0 && surfaceSizePx.height > 0 ->
+                Size(surfaceSizePx.width.toFloat(), surfaceSizePx.height.toFloat())
+            resolvedHost != null -> resolvedHost.size
+            else -> with(density) {
+                Size(
+                    configuration.screenWidthDp.dp.toPx().coerceAtLeast(1f),
+                    configuration.screenHeightDp.dp.toPx().coerceAtLeast(1f),
+                )
+            }
+        }
         val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val fallbackCoverTop = with(density) { (statusTop + 60.dp).toPx() }
-        val coverWidth = with(density) { 144.dp.toPx() }.coerceAtMost(viewport.width)
+        val coverWidth = with(density) { 144.dp.toPx() }.coerceAtMost(viewport.width.coerceAtLeast(1f))
         val fallback = Rect(
             (viewport.width - coverWidth) / 2f,
             fallbackCoverTop,
@@ -302,14 +338,14 @@ internal fun BookSurface(
                     .bookDetailSwipes(
                         toolbarBottom = localToolbarBottom,
                         coverZone = visibleCoverZone,
-                        enabled = turn < .999f,
+                        enabled = swipeEnabled,
                     ) { swipe ->
                         when (swipe) {
                             BookSwipe.Read -> read()
                             BookSwipe.Listen -> listen()
                         }
                     }
-                    .then(if (turn > 0f) Modifier.clearAndSetSemantics {} else Modifier)
+                    .then(if (turnActive) Modifier.clearAndSetSemantics {} else Modifier)
                     .statusBarsPadding().navigationBarsPadding().padding(bottom = bottomReserved)
             ) {
                 Row(
@@ -332,7 +368,7 @@ internal fun BookSurface(
                         request.book.title, request.book.author, request.book.coverUrl, request.book.coverColorSeed,
                         Modifier.width(144.dp)
                             .onGloballyPositioned {
-                                if (turn == 0f || detailCover == null) detailCover = it.boundsInRoot()
+                                if (state.readerTurn.position == 0f || detailCover == null) detailCover = it.boundsInRoot()
                             }
                             .testTag("book_surface_cover")
                             .graphicsLayer {
@@ -373,7 +409,7 @@ internal fun BookSurface(
         if (state.readerMounted) {
             val pageColor = MaterialTheme.colorScheme.surface
             Box(
-                Modifier.fillMaxSize().zIndex(if (turn == 0f) -1f else 0f).graphicsLayer {
+                Modifier.fillMaxSize().zIndex(if (!turnActive) -1f else 0f).graphicsLayer {
                     val pose = bookTurnPose(state.readerTurn.position)
                     val sx = lerp(turnFrom.width / size.width.coerceAtLeast(1f), 1f, pose.travel).coerceAtLeast(0.05f)
                     val sy = lerp(turnFrom.height / size.height.coerceAtLeast(1f), 1f, pose.travel).coerceAtLeast(0.05f)
@@ -406,13 +442,13 @@ internal fun BookSurface(
                         )
                     }
                 }.padding(bottom = bottomReserved)
-                    .then(if (state.readerInteractive) Modifier else Modifier.clearAndSetSemantics {})
+                    .then(if (readerInteractive) Modifier else Modifier.clearAndSetSemantics {})
             ) {
                 reader(request) { state.back(reducedMotion) }
             }
         }
 
-        if (turn > 0f && turn < .999f) {
+        if (turnInFlight) {
             val coverSize = with(density) { turnFrom.width.toDp() to turnFrom.height.toDp() }
             Box(
                 Modifier.align(AbsoluteAlignment.TopLeft).requiredSize(coverSize.first, coverSize.second)
@@ -464,7 +500,7 @@ internal fun BookSurface(
         }
         // Reader stays mounted. During a turn prevent taps from reaching either page,
         // while Back can always reverse from the current angle.
-        if (turn > 0f && !state.readerInteractive) {
+        if (turnBlockingInput) {
             Box(
                 Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, indication = null) {}
                     .clearAndSetSemantics {}

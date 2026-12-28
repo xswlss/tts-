@@ -227,13 +227,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     fun persistReadingPosition(
         paragraphIndex: Int,
-        pageIndex: Int,
+        pageIndex: Int? = null,
         scrollOffset: Int
     ) {
         val bookId = activeBookId ?: return
         val s = _uiState.value
         val safePara = paragraphIndex.coerceIn(0, (s.paragraphs.size - 1).coerceAtLeast(0))
-        val safePage = pageIndex.coerceAtLeast(0)
+        val safePage = (pageIndex ?: s.currentPageIndex).coerceAtLeast(0)
         val safeOffset = scrollOffset.coerceAtLeast(0)
         if (safePara == s.currentParagraphIndex &&
             safePage == s.currentPageIndex &&

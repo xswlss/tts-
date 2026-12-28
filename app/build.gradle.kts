@@ -25,6 +25,7 @@ android {
     }
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    buildConfigField("boolean", "PERF_HARNESS_ENABLED", "false")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -60,9 +61,19 @@ android {
         versionNameSuffix = "-neural-preview"
         manifestPlaceholders["appLabel"] = "听书 · 语音测试"
       }
+      buildConfigField("boolean", "PERF_HARNESS_ENABLED", "true")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
+    }
+    create("benchmark") {
+      initWith(getByName("release"))
+      matchingFallbacks += listOf("release")
+      isDebuggable = false
+      isMinifyEnabled = true
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      signingConfig = signingConfigs.getByName("debugConfig")
+      buildConfigField("boolean", "PERF_HARNESS_ENABLED", "true")
     }
   }
   compileOptions {

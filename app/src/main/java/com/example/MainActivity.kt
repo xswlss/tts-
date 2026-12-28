@@ -1,9 +1,11 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -66,13 +68,17 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.compose.ui.focus.FocusRequester
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -123,9 +129,11 @@ import com.example.ui.screens.TextCleanupSettingsScreen
 import com.example.ui.screens.TtsSettingsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.TomatoRed
+import com.example.perf.ColdAnimPerfCollector
 import com.example.ui.viewmodel.AgentViewModel
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.ReaderViewModel
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private const val ROUTE_HOME = "home"
@@ -151,18 +159,46 @@ private data class BottomTabItem(
 )
 
 class MainActivity : ComponentActivity() {
+    private val perfLaunchState = mutableStateOf<ColdAnimPerfCollector.IntentLaunchConfig?>(null)
+    private val perfLaunchNonce = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val openPlayerOnLaunch = intent?.getBooleanExtra("open_player", false) == true
+        if (BuildConfig.PERF_HARNESS_ENABLED) {
+            ColdAnimPerfCollector.parseLaunchIntent(intent)?.let { cfg ->
+                ColdAnimPerfCollector.beginTrial(this, cfg, fromActivityOnCreate = true)
+                perfLaunchState.value = cfg
+                perfLaunchNonce.intValue += 1
+            }
+        }
         setContent {
             val mainViewModel: MainViewModel = viewModel()
             val prefs by mainViewModel.prefs.collectAsStateWithLifecycle()
 
             MyApplicationTheme(darkTheme = prefs.darkMode) {
                 Box(Modifier.fillMaxSize()) {
-                    AiFreeAudioBookRoot(this@MainActivity, mainViewModel, openPlayerOnLaunch)
+                    AiFreeAudioBookRoot(
+                        lifecycleOwner = this@MainActivity,
+                        mainViewModel = mainViewModel,
+                        openPlayerOnLaunch = openPlayerOnLaunch,
+                        perfLaunchConfig = perfLaunchState.value,
+                        perfLaunchNonce = perfLaunchNonce.intValue
+                    )
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (BuildConfig.PERF_HARNESS_ENABLED) {
+            ColdAnimPerfCollector.parseLaunchIntent(intent)?.let { cfg ->
+                ColdAnimPerfCollector.beginTrial(this, cfg, fromActivityOnCreate = false)
+                perfLaunchState.value = cfg
+                perfLaunchNonce.intValue += 1
             }
         }
     }
@@ -172,10 +208,14 @@ class MainActivity : ComponentActivity() {
 private fun AiFreeAudioBookRoot(
     lifecycleOwner: LifecycleOwner,
     mainViewModel: MainViewModel,
-    openPlayerOnLaunch: Boolean
+    openPlayerOnLaunch: Boolean,
+    perfLaunchConfig: ColdAnimPerfCollector.IntentLaunchConfig? = null,
+    perfLaunchNonce: Int = 0
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val rootViewModelStoreOwner = checkNotNull(LocalViewModelStoreOwner.current)
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarMessage by mainViewModel.snackbarMessage.collectAsStateWithLifecycle()
     val audioState by mainViewModel.audioState.collectAsStateWithLifecycle()
@@ -210,8 +250,22 @@ private fun AiFreeAudioBookRoot(
     val homeRoute = navEntry?.destination?.route == ROUTE_HOME
     var homeDockInset by remember { mutableStateOf(0.dp) }
     var notificationLaunchHandled by rememberSaveable { mutableStateOf(false) }
+    val searchInputFocusRequester = remember { FocusRequester() }
+    var searchInputActive by remember { mutableStateOf(false) }
+    var searchBackMorphProgress by remember { mutableStateOf(0f) }
+    var activePerfRequest by remember(perfLaunchConfig, perfLaunchNonce) { mutableStateOf(perfLaunchConfig) }
+    var activePerfRunNonce by remember(perfLaunchNonce) { mutableIntStateOf(perfLaunchNonce) }
+    var launchReadyReported by remember { mutableStateOf(false) }
     val readerViewModel: ReaderViewModel = viewModel()
-    val agentViewModel: AgentViewModel = viewModel()
+
+    // Report launch readiness (and Android reportFullyDrawn for ART/Baseline Profiles) ONLY after real books render
+    LaunchedEffect(allBooks.isNotEmpty()) {
+        if (!launchReadyReported && allBooks.isNotEmpty()) {
+            launchReadyReported = true
+            androidx.compose.runtime.withFrameNanos { }
+            (context as? ComponentActivity)?.let { ColdAnimPerfCollector.markLaunchReady(it) }
+        }
+    }
 
     // Auto-sync & live SSE stream while app is in foreground
     DisposableEffect(lifecycleOwner) {
@@ -289,6 +343,282 @@ private fun AiFreeAudioBookRoot(
         snackbarMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             mainViewModel.consumeSnackbar()
+        }
+    }
+
+    if (BuildConfig.PERF_HARNESS_ENABLED) {
+        LaunchedEffect(activePerfRequest, activePerfRunNonce) {
+            val req = activePerfRequest ?: return@LaunchedEffect
+            if (!req.autoTrigger) return@LaunchedEffect
+            val activity = context as? ComponentActivity ?: return@LaunchedEffect
+
+            // Wait until the requested built-in fixture book is loaded (up to 4s); never fall back to personal user books
+            val requestedBookId = req.fixtureBookId?.trim()?.takeIf { it.isNotEmpty() }
+            fun resolveFixtureBook() = if (requestedBookId != null) {
+                allBooks.firstOrNull { it.id == requestedBookId && it.id.startsWith("builtin_") }
+            } else {
+                allBooks.filter { it.id.startsWith("builtin_") }.minByOrNull { it.id }
+            }
+            var waited = 0L
+            while (req.scenario != "search_back" && resolveFixtureBook() == null && waited < 4000L) {
+                delay(40L)
+                waited += 40L
+            }
+            val fixtureBook = resolveFixtureBook()
+
+            // Attach if not already attached in Activity.onCreate / onNewIntent (e.g. manual debug preview)
+            if (!ColdAnimPerfCollector.hasActiveSessionFor(req.scenario, req.trialId)) {
+                if (!ColdAnimPerfCollector.beginTrial(activity, req, fromActivityOnCreate = false)) {
+                    activePerfRequest = null
+                    return@LaunchedEffect
+                }
+            }
+
+            if (req.scenario != "search_back" && fixtureBook == null) {
+                ColdAnimPerfCollector.failTrial("missing_builtin_fixture_book")
+                activePerfRequest = null
+                return@LaunchedEffect
+            }
+
+            // Reset shared UI surfaces before every trial and fail closed if warm state cannot be cleared
+            bookshelfManageMode = false
+            navController.popBackStack(ROUTE_HOME, inclusive = false)
+            focusManager.clearFocus(force = true)
+            if (audioState.isActive) mainViewModel.playbackController.stopAndDismiss()
+            playbackMotion.settle(MiniPose, immediate = true)
+            var inactiveWait = 0L
+            while (audioState.isActive && inactiveWait < 600L) {
+                delay(16L)
+                inactiveWait += 16L
+            }
+            if (audioState.isActive) {
+                ColdAnimPerfCollector.failTrial("setup_player_still_active")
+                activePerfRequest = null
+                return@LaunchedEffect
+            }
+            var playbackResetWait = 0L
+            while ((playbackMotion.destination != MiniPose || playbackMotion.position > 0.005f) && playbackResetWait < 600L) {
+                delay(16L)
+                playbackResetWait += 16L
+            }
+            if (playbackMotion.destination != MiniPose || playbackMotion.position > 0.005f) {
+                ColdAnimPerfCollector.failTrial("setup_playback_not_collapsed")
+                activePerfRequest = null
+                return@LaunchedEffect
+            }
+
+            var surfaceResetAttempts = 0
+            while ((bookSurface.visible || bookSurface.motion.position > 0.005f || bookSurface.readerTurn.position > 0.005f) && surfaceResetAttempts < 4) {
+                val hadReaderOpen = bookSurface.readerTurn.position > 0.005f
+                val hadDetailOpen = bookSurface.motion.position > 0.005f
+                bookSurface.back(reduced = true)
+                var surfaceResetWait = 0L
+                while (surfaceResetWait < 600L) {
+                    delay(16L)
+                    surfaceResetWait += 16L
+                    val readerClosed = bookSurface.readerTurn.position <= 0.005f
+                    val detailClosed = bookSurface.motion.position <= 0.005f
+                    if (readerClosed && detailClosed && !bookSurface.visible) break
+                    if (hadReaderOpen && readerClosed && hadDetailOpen) break
+                }
+                surfaceResetAttempts += 1
+            }
+            if (bookSurface.visible || bookSurface.motion.position > 0.005f || bookSurface.readerTurn.position > 0.005f) {
+                ColdAnimPerfCollector.failTrial("setup_book_surface_not_reset")
+                activePerfRequest = null
+                return@LaunchedEffect
+            }
+
+            var transitionCompleted = false
+            var completionVerification = "observed_state"
+            var gestureWallStartMs = 0L
+
+            when (req.scenario) {
+                "book_detail" -> {
+                    val book = fixtureBook!!
+                    selectedTab = 0
+                    repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+                    gestureWallStartMs = SystemClock.elapsedRealtime()
+                    ColdAnimPerfCollector.markGestureTriggered()
+                    openBookSurface(book, fromShelf = true)
+                    var t = 0L
+                    while (bookSurface.motion.position < 0.995f && t < 1600L) {
+                        delay(16L)
+                        t += 16L
+                    }
+                    transitionCompleted = bookSurface.motion.position >= 0.995f
+                }
+                "read_3d" -> {
+                    val book = fixtureBook!!
+                    selectedTab = 0
+                    openBookSurface(book, fromShelf = true)
+                    var openWait = 0L
+                    while (bookSurface.motion.position < 0.995f && openWait < 1600L) {
+                        delay(16L)
+                        openWait += 16L
+                    }
+                    if (bookSurface.motion.position < 0.995f) {
+                        ColdAnimPerfCollector.failTrial("setup_book_detail_timeout")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    if (bookSurface.readerTurn.position > 0.005f) {
+                        ColdAnimPerfCollector.failTrial("setup_reader_turn_not_reset")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+                    gestureWallStartMs = SystemClock.elapsedRealtime()
+                    ColdAnimPerfCollector.markGestureTriggered()
+                    bookSurface.read(anchor = null, reduced = false)
+                    var turnWait = 0L
+                    while (bookSurface.readerTurn.position < 0.995f && turnWait < 2200L) {
+                        delay(16L)
+                        turnWait += 16L
+                    }
+                    transitionCompleted = bookSurface.readerTurn.position >= 0.995f
+                }
+                "listen_swipe" -> {
+                    val book = fixtureBook!!
+                    selectedTab = 0
+                    openBookSurface(book, fromShelf = true)
+                    var openWait = 0L
+                    while (bookSurface.motion.position < 0.995f && openWait < 1600L) {
+                        delay(16L)
+                        openWait += 16L
+                    }
+                    if (bookSurface.motion.position < 0.995f) {
+                        ColdAnimPerfCollector.failTrial("setup_book_detail_timeout")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    if (playbackMotion.destination != MiniPose || playbackMotion.position > 0.005f) {
+                        ColdAnimPerfCollector.failTrial("setup_playback_not_collapsed")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+                    gestureWallStartMs = SystemClock.elapsedRealtime()
+                    ColdAnimPerfCollector.markGestureTriggered()
+                    mainViewModel.playbackController.startBookPlayback(book.id, null, null)
+                    playbackMotion.settle(FullPose, immediate = false)
+                    var playerObservedDuringExpand = false
+                    var expandWait = 0L
+                    while (playbackMotion.position < 0.995f && expandWait < 1800L) {
+                        val onHomeNow = navEntry?.destination?.route == ROUTE_HOME
+                        if (audioState.isActive && !(onHomeNow && selectedTab == 0 && bookshelfManageMode)) {
+                            playerObservedDuringExpand = true
+                        }
+                        delay(16L)
+                        expandWait += 16L
+                    }
+                    val onHomeAfter = navEntry?.destination?.route == ROUTE_HOME
+                    val playerVisibleAfter = audioState.isActive && !(onHomeAfter && selectedTab == 0 && bookshelfManageMode)
+                    if (!audioState.isActive || !playerVisibleAfter || !playerObservedDuringExpand) {
+                        ColdAnimPerfCollector.failTrial("player_not_active_or_visible")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    transitionCompleted = playbackMotion.position >= 0.995f && audioState.isActive && playerVisibleAfter
+                }
+                "search_back" -> {
+                    selectedTab = 1
+                    focusManager.clearFocus(force = true)
+                    var clearWait = 0L
+                    while (searchInputActive && clearWait < 400L) {
+                        delay(16L)
+                        clearWait += 16L
+                    }
+                    if (searchInputActive) {
+                        ColdAnimPerfCollector.failTrial("setup_search_still_active")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+                    var resetWait = 0L
+                    while (searchBackMorphProgress > 0f && resetWait < 600L) {
+                        delay(16L)
+                        resetWait += 16L
+                    }
+                    if (searchBackMorphProgress > 0f) {
+                        ColdAnimPerfCollector.failTrial("setup_search_morph_not_reset")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    searchBackMorphProgress = 0f
+                    repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+                    gestureWallStartMs = SystemClock.elapsedRealtime()
+                    ColdAnimPerfCollector.markGestureTriggered()
+                    val focused = runCatching {
+                        searchInputFocusRequester.requestFocus()
+                        true
+                    }.getOrDefault(false)
+                    var morphWait = 0L
+                    while ((!searchInputActive || searchBackMorphProgress < 1f) && morphWait < 1200L) {
+                        delay(16L)
+                        morphWait += 16L
+                    }
+                    transitionCompleted = focused && searchInputActive && searchBackMorphProgress >= 1f
+                }
+                "player_expand" -> {
+                    val book = fixtureBook!!
+                    selectedTab = 0
+                    if (!audioState.isActive) {
+                        mainViewModel.playbackController.startBookPlayback(book.id, null, null)
+                    }
+                    playbackMotion.settle(MiniPose, immediate = true)
+                    var readyWait = 0L
+                    while (readyWait < 2000L) {
+                        val onHomeNow = navEntry?.destination?.route == ROUTE_HOME
+                        val visibleNow = audioState.isActive && !(onHomeNow && selectedTab == 0 && bookshelfManageMode)
+                        if (visibleNow && playbackMotion.destination == MiniPose && playbackMotion.position <= 0.005f) {
+                            break
+                        }
+                        delay(16L)
+                        readyWait += 16L
+                    }
+                    val onHomeReady = navEntry?.destination?.route == ROUTE_HOME
+                    val playerReady = audioState.isActive && !(onHomeReady && selectedTab == 0 && bookshelfManageMode)
+                    if (!playerReady) {
+                        ColdAnimPerfCollector.failTrial("setup_player_not_active")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    if (playbackMotion.destination != MiniPose || playbackMotion.position > 0.005f) {
+                        ColdAnimPerfCollector.failTrial("setup_playback_not_collapsed")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+                    gestureWallStartMs = SystemClock.elapsedRealtime()
+                    ColdAnimPerfCollector.markGestureTriggered()
+                    playbackMotion.settle(FullPose, immediate = false)
+                    var expandWait = 0L
+                    while (playbackMotion.position < 0.995f && expandWait < 1800L) {
+                        delay(16L)
+                        expandWait += 16L
+                    }
+                    val onHomeAfter = navEntry?.destination?.route == ROUTE_HOME
+                    val playerVisibleAfter = audioState.isActive && !(onHomeAfter && selectedTab == 0 && bookshelfManageMode)
+                    if (!audioState.isActive || !playerVisibleAfter) {
+                        ColdAnimPerfCollector.failTrial("player_inactive_during_expand")
+                        activePerfRequest = null
+                        return@LaunchedEffect
+                    }
+                    transitionCompleted = playbackMotion.position >= 0.995f && audioState.isActive && playerVisibleAfter
+                }
+            }
+
+            val actualDurationMs = (SystemClock.elapsedRealtime() - gestureWallStartMs).toDouble()
+            // Capture 4 trailing settle frames before completing the trial
+            repeat(4) { androidx.compose.runtime.withFrameNanos { } }
+            ColdAnimPerfCollector.finishTrial(
+                transitionCompleted = transitionCompleted,
+                actualAnimationDurationMs = actualDurationMs,
+                fixtureBookId = if (req.scenario == "search_back") null else fixtureBook?.id,
+                completionVerification = completionVerification,
+            )
+            activePerfRequest = null
         }
     }
 
@@ -488,9 +818,17 @@ private fun AiFreeAudioBookRoot(
                                         bottomContentPadding = extraBottom,
                                         onSelectSource = { book, source ->
                                             buildBookSourceAgentDraft(book, source)?.let { draft ->
-                                                agentViewModel.setPendingDraft(draft)
+                                                ViewModelProvider(rootViewModelStoreOwner)[AgentViewModel::class.java]
+                                                    .setPendingDraft(draft)
                                                 navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
                                             }
+                                        },
+                                        searchInputFocusRequester = searchInputFocusRequester,
+                                        onSearchActiveChanged = { searchInputActive = it },
+                                        onSearchBackMorphProgressChanged = if (activePerfRequest != null) {
+                                            { searchBackMorphProgress = it }
+                                        } else {
+                                            null
                                         }
                                     )
                                     2 -> MeScreen(
@@ -687,7 +1025,20 @@ private fun AiFreeAudioBookRoot(
                 },
                 onOpenImportSettings = {
                     navController.navigate(ROUTE_IMPORT_SETTINGS) { launchSingleTop = true }
-                }
+                },
+                onRunPerfScenario = if (BuildConfig.DEBUG) { scenario ->
+                    navController.popBackStack(ROUTE_HOME, inclusive = false)
+                    activePerfRequest = ColdAnimPerfCollector.IntentLaunchConfig(
+                        scenario = scenario,
+                        trialId = "",
+                        launchMode = "warm",
+                        autoTrigger = true,
+                        runId = "local-debug-preview",
+                        environmentTier = "proxy",
+                        externalAdb = false
+                    )
+                    activePerfRunNonce += 1
+                } else null
             )
         }
 
@@ -699,6 +1050,7 @@ private fun AiFreeAudioBookRoot(
         }
 
         composable(ROUTE_AGENT_CHAT) {
+            val agentViewModel: AgentViewModel = viewModel(viewModelStoreOwner = rootViewModelStoreOwner)
             AgentChatScreen(
                 viewModel = agentViewModel,
                 onBack = { navController.popBackStack() },
@@ -724,6 +1076,7 @@ private fun AiFreeAudioBookRoot(
         }
 
         composable(ROUTE_AGENT_SETTINGS) {
+            val agentViewModel: AgentViewModel = viewModel(viewModelStoreOwner = rootViewModelStoreOwner)
             AgentSettingsScreen(
                 viewModel = agentViewModel,
                 onBack = { navController.popBackStack() }
@@ -737,14 +1090,15 @@ private fun AiFreeAudioBookRoot(
     }
     if (playerVisible) {
         val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val animatedDockInset = if (homeRoute) {
-            androidx.compose.ui.unit.lerp(homeDockInset, navInset, bookSurface.motion.position.coerceIn(0f, 1f))
-        } else {
-            navInset
-        }
         PlaybackSurface(
             motion = playbackMotion,
-            dockInset = animatedDockInset
+            dockInsetProvider = {
+                if (homeRoute) {
+                    androidx.compose.ui.unit.lerp(homeDockInset, navInset, bookSurface.motion.position.coerceIn(0f, 1f))
+                } else {
+                    navInset
+                }
+            }
         ) { position, expand, handle ->
             AudioPlayerScreen(
                 controller = mainViewModel.playbackController,

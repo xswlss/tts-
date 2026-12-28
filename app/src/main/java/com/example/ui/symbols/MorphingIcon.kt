@@ -6,8 +6,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.LocalContentColor
+import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -74,6 +75,9 @@ internal data class IconGeometry(
     val paths: List<IconPathGeometry>,
 )
 
+@VisibleForTesting
+internal var morphingIconCompositionProbe: ((MorphingSymbol) -> Unit)? = null
+
 @Composable
 fun MorphingIcon(
     symbol: MorphingSymbol,
@@ -84,7 +88,9 @@ fun MorphingIcon(
     reducedMotion: Boolean = false,
     gestureProgress: Float? = null,
     taskProgress: Float? = null,
+    onProgressChanged: ((Float) -> Unit)? = null,
 ) {
+    morphingIconCompositionProbe?.invoke(symbol)
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val hasFiniteGesture = gestureProgress != null && gestureProgress.isFinite()
     val targetProgress = if (hasFiniteGesture) {
@@ -95,7 +101,7 @@ fun MorphingIcon(
         0f
     }
 
-    val animatedProgress by animateFloatAsState(
+    val animatedProgressState = animateFloatAsState(
         targetValue = targetProgress,
         animationSpec = tween(
             durationMillis = if (reducedMotion || hasFiniteGesture) 0 else DEFAULT_MORPH_DURATION_MS,
@@ -104,19 +110,25 @@ fun MorphingIcon(
         label = "MorphingIconProgress",
     )
 
-    val resolvedProgress = resolveMorphProgress(
-        active = active,
-        animatedProgress = animatedProgress,
-        reducedMotion = reducedMotion,
-        gestureProgress = gestureProgress,
-    )
+    if (onProgressChanged != null) {
+        val currentOnProgressChanged = androidx.compose.runtime.rememberUpdatedState(onProgressChanged)
+        val currentActive = androidx.compose.runtime.rememberUpdatedState(active)
+        val currentReducedMotion = androidx.compose.runtime.rememberUpdatedState(reducedMotion)
+        val currentGestureProgress = androidx.compose.runtime.rememberUpdatedState(gestureProgress)
+        androidx.compose.runtime.LaunchedEffect(Unit) {
+            androidx.compose.runtime.snapshotFlow {
+                resolveMorphProgress(
+                    active = currentActive.value,
+                    animatedProgress = animatedProgressState.value,
+                    reducedMotion = currentReducedMotion.value,
+                    gestureProgress = currentGestureProgress.value,
+                )
+            }.collect { currentOnProgressChanged.value(it) }
+        }
+    }
 
-    val geometry = computeSymbolGeometry(
-        symbol = symbol,
-        progress = resolvedProgress,
-        taskProgress = taskProgress,
-        mirrorHorizontally = shouldMirrorSymbol(symbol, isRtl),
-    )
+    val mirrorHorizontally = shouldMirrorSymbol(symbol, isRtl)
+    val scratchPath = remember { Path() }
 
     val semanticsModifier = if (contentDescription != null) {
         Modifier.semantics {
@@ -132,13 +144,102 @@ fun MorphingIcon(
             .then(semanticsModifier)
             .size(24.dp),
     ) {
-        drawIconGeometry(geometry = geometry, tint = tint)
+        val resolvedProgress = resolveMorphProgress(
+            active = active,
+            animatedProgress = animatedProgressState.value,
+            reducedMotion = reducedMotion,
+            gestureProgress = gestureProgress,
+        )
+        if (symbol == MorphingSymbol.SEARCH_BACK) {
+            drawSearchBackDirect(
+                progress = resolvedProgress,
+                tint = tint,
+                mirrorHorizontally = mirrorHorizontally,
+                scratchPath = scratchPath,
+            )
+        } else {
+            val geometry = computeSymbolGeometry(
+                symbol = symbol,
+                progress = resolvedProgress,
+                taskProgress = taskProgress,
+                mirrorHorizontally = mirrorHorizontally,
+            )
+            drawIconGeometry(geometry = geometry, tint = tint, scratchPath = scratchPath)
+        }
+    }
+}
+
+internal fun DrawScope.drawSearchBackDirect(
+    progress: Float,
+    tint: Color,
+    mirrorHorizontally: Boolean = false,
+    scratchPath: Path = Path(),
+) {
+    val p = sanitizeProgress(progress)
+    val scaleX = size.width / ICON_VIEWPORT_SIZE
+    val scaleY = size.height / ICON_VIEWPORT_SIZE
+    val strokeScale = minOf(scaleX, scaleY)
+    val stroke = Stroke(
+        width = searchBackStrokeWidth(p) * strokeScale,
+        cap = StrokeCap.Round,
+        join = StrokeJoin.Round,
+    )
+
+    val poses = SearchCrescentFoldPoses
+    var nextIdx = 1
+    while (nextIdx < poses.size && poses[nextIdx].progress < p) {
+        nextIdx++
+    }
+    if (nextIdx >= poses.size) nextIdx = poses.size - 1
+    val startPose = poses[nextIdx - 1]
+    val endPose = poses[nextIdx]
+    val span = endPose.progress - startPose.progress
+    val fraction = if (span > 0f) ((p - startPose.progress) / span).coerceIn(0f, 1f) else 1f
+
+    val pathCount = startPose.paths.size
+    for (pathIdx in 0 until pathCount) {
+        val a = startPose.paths[pathIdx]
+        val b = endPose.paths[pathIdx]
+        scratchPath.reset()
+        val sx = a.start.x + (b.start.x - a.start.x) * fraction
+        val sy = a.start.y + (b.start.y - a.start.y) * fraction
+        val startX = if (mirrorHorizontally) ICON_VIEWPORT_SIZE - sx else sx
+        scratchPath.moveTo(startX * scaleX, sy * scaleY)
+
+        val segCount = a.cubics.size
+        for (segIdx in 0 until segCount) {
+            val segA = a.cubics[segIdx]
+            val segB = b.cubics[segIdx]
+            val c1xRaw = segA.control1.x + (segB.control1.x - segA.control1.x) * fraction
+            val c1y = segA.control1.y + (segB.control1.y - segA.control1.y) * fraction
+            val c2xRaw = segA.control2.x + (segB.control2.x - segA.control2.x) * fraction
+            val c2y = segA.control2.y + (segB.control2.y - segA.control2.y) * fraction
+            val exRaw = segA.end.x + (segB.end.x - segA.end.x) * fraction
+            val ey = segA.end.y + (segB.end.y - segA.end.y) * fraction
+            val c1x = if (mirrorHorizontally) ICON_VIEWPORT_SIZE - c1xRaw else c1xRaw
+            val c2x = if (mirrorHorizontally) ICON_VIEWPORT_SIZE - c2xRaw else c2xRaw
+            val ex = if (mirrorHorizontally) ICON_VIEWPORT_SIZE - exRaw else exRaw
+            scratchPath.cubicTo(
+                c1x * scaleX,
+                c1y * scaleY,
+                c2x * scaleX,
+                c2y * scaleY,
+                ex * scaleX,
+                ey * scaleY,
+            )
+        }
+        drawPath(
+            path = scratchPath,
+            color = tint,
+            style = stroke,
+        )
     }
 }
 
 internal fun DrawScope.drawIconGeometry(
     geometry: IconGeometry,
     tint: Color,
+    scratchPath: Path = Path(),
 ) {
     val scaleX = size.width / ICON_VIEWPORT_SIZE
     val scaleY = size.height / ICON_VIEWPORT_SIZE
@@ -146,38 +247,37 @@ internal fun DrawScope.drawIconGeometry(
 
     for (iconPath in geometry.paths) {
         if (iconPath.points.isEmpty()) continue
-        val path = Path().apply {
-            val first = iconPath.points.first()
-            moveTo(first.x * scaleX, first.y * scaleY)
-            if (iconPath.cubics.isNotEmpty()) {
-                for (segment in iconPath.cubics) {
-                    cubicTo(
-                        segment.control1.x * scaleX,
-                        segment.control1.y * scaleY,
-                        segment.control2.x * scaleX,
-                        segment.control2.y * scaleY,
-                        segment.end.x * scaleX,
-                        segment.end.y * scaleY,
-                    )
-                }
-            } else {
-                for (index in 1 until iconPath.points.size) {
-                    val point = iconPath.points[index]
-                    lineTo(point.x * scaleX, point.y * scaleY)
-                }
+        scratchPath.reset()
+        val first = iconPath.points.first()
+        scratchPath.moveTo(first.x * scaleX, first.y * scaleY)
+        if (iconPath.cubics.isNotEmpty()) {
+            for (segment in iconPath.cubics) {
+                scratchPath.cubicTo(
+                    segment.control1.x * scaleX,
+                    segment.control1.y * scaleY,
+                    segment.control2.x * scaleX,
+                    segment.control2.y * scaleY,
+                    segment.end.x * scaleX,
+                    segment.end.y * scaleY,
+                )
             }
-            if (iconPath.closed) {
-                close()
+        } else {
+            for (index in 1 until iconPath.points.size) {
+                val point = iconPath.points[index]
+                scratchPath.lineTo(point.x * scaleX, point.y * scaleY)
             }
+        }
+        if (iconPath.closed) {
+            scratchPath.close()
         }
         when (iconPath.style) {
             IconPathStyle.FILL -> drawPath(
-                path = path,
+                path = scratchPath,
                 color = tint,
                 style = Fill,
             )
             IconPathStyle.STROKE -> drawPath(
-                path = path,
+                path = scratchPath,
                 color = tint,
                 style = Stroke(
                     width = iconPath.strokeWidth * strokeScale,
@@ -433,7 +533,8 @@ private fun interpolateCubicPaths(
     val next = poses.indexOfFirst { it.progress >= p }.coerceAtLeast(1)
     val startPose = poses[next - 1]
     val endPose = poses[next]
-    val fraction = ((p - startPose.progress) / (endPose.progress - startPose.progress)).coerceIn(0f, 1f)
+    val span = endPose.progress - startPose.progress
+    val fraction = if (span > 0f) ((p - startPose.progress) / span).coerceIn(0f, 1f) else 1f
     return startPose.paths.zip(endPose.paths) { a, b ->
         require(a.cubics.size == b.cubics.size) {
             "Cubic morph endpoints must have equal segment counts (${a.cubics.size} vs ${b.cubics.size})"

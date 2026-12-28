@@ -35,11 +35,13 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     private val domainHealthStore = app.domainHealthStore
     private val harness = app.deepSeekAgentHarness
 
-    private val sourceImportClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val sourceImportClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     val config: StateFlow<DeepSeekAgentConfig> = configStore.config
     val bookSources: StateFlow<List<LegadoBookSource>> = bookSourceStore.sources

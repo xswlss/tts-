@@ -2,9 +2,11 @@ package com.example.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.util.LruCache
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -14,14 +16,35 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.drawable.toBitmap
-import coil.ImageLoader
+import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.example.ui.theme.CoverPalettePairs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.abs
 
+private val coverDominantColorCache = LruCache<String, Int>(32)
+
+fun invalidateCoverColorCache(coverUrl: String? = null) {
+    if (coverUrl == null) {
+        coverDominantColorCache.evictAll()
+    } else {
+        coverDominantColorCache.remove(coverUrl)
+    }
+}
+
+private fun isLocalCoverPath(url: String): Boolean =
+    url.startsWith("/") || url.startsWith("file://")
+
+private fun resolveLocalCacheKey(url: String): String {
+    val path = url.removePrefix("file://")
+    val mtime = runCatching { File(path).lastModified() }.getOrDefault(0L)
+    return "$url#mtime=$mtime"
+}
+
+@Immutable
 data class CoverAdaptiveTheme(
     val topColor: Color,
     val midColor: Color,
@@ -41,16 +64,33 @@ fun rememberCoverAdaptiveTheme(
         buildAtmosphericThemeFromSeedColor(pair.first)
     }
 
-    var targetTheme by remember(colorSeed) { mutableStateOf(fallbackTheme) }
+    var targetTheme by remember(coverUrl, colorSeed) {
+        val syncCached = if (!coverUrl.isNullOrBlank() && !isLocalCoverPath(coverUrl)) {
+            coverDominantColorCache.get(coverUrl)?.let { buildAtmosphericThemeFromSeedColor(Color(it)) }
+        } else {
+            null
+        }
+        mutableStateOf(syncCached ?: fallbackTheme)
+    }
 
     LaunchedEffect(coverUrl, colorSeed) {
         if (coverUrl.isNullOrBlank()) {
             targetTheme = fallbackTheme
             return@LaunchedEffect
         }
+        val cacheKey = if (isLocalCoverPath(coverUrl)) {
+            withContext(Dispatchers.IO) { resolveLocalCacheKey(coverUrl) }
+        } else {
+            coverUrl
+        }
+        val cachedArgb = coverDominantColorCache.get(cacheKey)
+        if (cachedArgb != null) {
+            targetTheme = buildAtmosphericThemeFromSeedColor(Color(cachedArgb))
+            return@LaunchedEffect
+        }
         val extracted = withContext(Dispatchers.IO) {
             runCatching {
-                val loader = ImageLoader(context)
+                val loader = context.imageLoader
                 val request = ImageRequest.Builder(context)
                     .data(coverUrl)
                     .size(48)
@@ -66,6 +106,7 @@ fun rememberCoverAdaptiveTheme(
             }.getOrNull()
         }
         targetTheme = if (extracted != null) {
+            coverDominantColorCache.put(cacheKey, extracted.toArgb())
             buildAtmosphericThemeFromSeedColor(extracted)
         } else {
             fallbackTheme
