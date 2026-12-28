@@ -1090,6 +1090,19 @@ private fun AiFreeAudioBookRoot(
     }
     if (playerVisible) {
         val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val positionProvider = remember(playbackMotion) { { playbackMotion.position } }
+        val latestOnCollapse = androidx.compose.runtime.rememberUpdatedState<() -> Unit> {
+            playbackMotion.settle(MiniPose, reducedMotion)
+        }
+        val onCollapse = remember(latestOnCollapse) { { latestOnCollapse.value() } }
+        val latestOnViewOriginalText = androidx.compose.runtime.rememberUpdatedState<(String, Int, Int) -> Unit> { id, chapter, paragraph ->
+            allBooks.firstOrNull { it.id == id }?.let { book ->
+                selectedTab = 0
+                navController.popBackStack(ROUTE_HOME, inclusive = false)
+                openBookSurface(book, chapter = chapter, para = paragraph)
+                playbackMotion.settle(MiniPose, reducedMotion)
+            }
+        }
         PlaybackSurface(
             motion = playbackMotion,
             dockInsetProvider = {
@@ -1099,21 +1112,16 @@ private fun AiFreeAudioBookRoot(
                     navInset
                 }
             }
-        ) { position, expand, handle ->
+        ) { _, expand, handle ->
             AudioPlayerScreen(
                 controller = mainViewModel.playbackController,
-                position = position,
+                positionProvider = positionProvider,
                 onExpand = expand,
                 dragHandle = handle,
-                onCollapse = { playbackMotion.settle(MiniPose, reducedMotion) },
-                onQuickSynthAudio = { id, chapter -> quickSynthTarget = id to chapter },
-                onViewOriginalText = { id, chapter, paragraph ->
-                    allBooks.firstOrNull { it.id == id }?.let { book ->
-                        selectedTab = 0
-                        navController.popBackStack(ROUTE_HOME, inclusive = false)
-                        openBookSurface(book, chapter = chapter, para = paragraph)
-                        playbackMotion.settle(MiniPose, reducedMotion)
-                    }
+                onCollapse = onCollapse,
+                onQuickSynthAudio = remember { { id: String, chapter: Int -> quickSynthTarget = id to chapter } },
+                onViewOriginalText = remember(latestOnViewOriginalText) {
+                    { id: String, chapter: Int, paragraph: Int -> latestOnViewOriginalText.value(id, chapter, paragraph) }
                 }
             )
         }

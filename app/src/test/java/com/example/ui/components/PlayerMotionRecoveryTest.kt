@@ -115,6 +115,8 @@ class PlayerMotionRecoveryTest {
             .setTransactionExecutor(directExecutor)
             .build()
         val controller = TtsPlaybackController(context, BookRepository(context, db, UserPreferencesRepository(context), McpApiClient()))
+        val progressJobs = java.util.concurrent.CopyOnWriteArrayList<kotlinx.coroutines.Job>()
+        controller.setProgressWriteJobObserverForTest { progressJobs.add(it) }
         var fontScale by mutableFloatStateOf(1f)
         try {
             controller.setStateForTest { state }
@@ -178,6 +180,11 @@ class PlayerMotionRecoveryTest {
             surface.assertDoesNotExist()
         } finally {
             compose.runOnUiThread { controller.stopAndDismiss() }
+            compose.waitUntil(timeoutMillis = 10_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                progressJobs.all { it.isCompleted }
+            }
+            controller.setProgressWriteJobObserverForTest(null)
             db.close()
         }
     }

@@ -152,33 +152,132 @@ internal fun AudioPlayerScreen(
     onExpand: (() -> Unit)? = null,
     dragHandle: Modifier = Modifier,
     onQuickSynthAudio: ((bookId: String, chapterIndex: Int) -> Unit)? = null,
+    positionProvider: (() -> Float)? = null,
+    compositionProbe: (() -> Unit)? = null,
     onViewOriginalText: (bookId: String, chapterIndex: Int, paragraphIndex: Int) -> Unit
 ) {
+    if (compositionProbe != null) {
+        androidx.compose.runtime.SideEffect(compositionProbe)
+    }
     val state by controller.state.collectAsStateWithLifecycle()
     val adaptiveTheme = rememberCoverAdaptiveTheme(state.coverUrl, state.coverColorSeed)
     val motionScale = surfaceMotionScale()
     val coroutineScope = rememberCoroutineScope()
     val embedded = onExpand != null
-    val clampedPosition = position.coerceIn(0f, 1f)
-    val controlsHeightFraction = if (embedded) playerSmoothRamp(clampedPosition, 0.08f, 0.44f) else 1f
-    val controlsAlpha = if (embedded) playerSmoothRamp(clampedPosition, 0.14f, 0.38f) else 1f
-    val controlsInteractive = !embedded || clampedPosition >= 0.36f
+    val latestPositionState = androidx.compose.runtime.rememberUpdatedState(position)
+    val latestPositionProviderState = androidx.compose.runtime.rememberUpdatedState(positionProvider)
+    val clampedPositionProvider: () -> Float = remember {
+        { (latestPositionProviderState.value?.invoke() ?: latestPositionState.value).coerceIn(0f, 1f) }
+    }
+    val controlsHeightFraction: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { playerSmoothRamp(clampedPositionProvider(), 0.08f, 0.44f) }
+        } else {
+            { 1f }
+        }
+    }
+    val controlsAlpha: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { playerSmoothRamp(clampedPositionProvider(), 0.14f, 0.38f) }
+        } else {
+            { 1f }
+        }
+    }
+    val controlsInteractive by remember(embedded, clampedPositionProvider) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+            !embedded || clampedPositionProvider() >= 0.36f
+        }
+    }
 
-    val topBarHeightFraction = if (embedded) playerSmoothRamp(clampedPosition, 0.54f, 0.92f) else 1f
-    val topBarAlpha = if (embedded) playerSmoothRamp(clampedPosition, 0.64f, 0.92f) else 1f
-    val topBarInteractive = !embedded || clampedPosition >= 0.84f
+    val topBarHeightFraction: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { playerSmoothRamp(clampedPositionProvider(), 0.54f, 0.92f) }
+        } else {
+            { 1f }
+        }
+    }
+    val topBarAlpha: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { playerSmoothRamp(clampedPositionProvider(), 0.64f, 0.92f) }
+        } else {
+            { 1f }
+        }
+    }
+    val topBarInteractive by remember(embedded, clampedPositionProvider) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+            !embedded || clampedPositionProvider() >= 0.84f
+        }
+    }
 
-    val utilityHeightFraction = if (embedded) playerSmoothRamp(clampedPosition, 0.54f, 0.92f) else 1f
-    val utilityAlpha = if (embedded) playerSmoothRamp(clampedPosition, 0.64f, 0.92f) else 1f
-    val utilityInteractive = !embedded || clampedPosition >= 0.84f
+    val utilityHeightFraction: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { playerSmoothRamp(clampedPositionProvider(), 0.54f, 0.92f) }
+        } else {
+            { 1f }
+        }
+    }
+    val utilityAlpha: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { playerSmoothRamp(clampedPositionProvider(), 0.64f, 0.92f) }
+        } else {
+            { 1f }
+        }
+    }
+    val utilityInteractive by remember(embedded, clampedPositionProvider) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+            !embedded || clampedPositionProvider() >= 0.84f
+        }
+    }
 
-    val expandSlotFraction = if (onExpand != null) 1f - playerSmoothRamp(clampedPosition, 0.62f, 0.96f) else 0f
-    val expandSlotAlpha = if (onExpand != null) 1f - playerSmoothRamp(clampedPosition, 0.62f, 0.86f) else 0f
-    val expandInteractive = onExpand != null && clampedPosition < 0.66f
+    val expandSlotFraction: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { 1f - playerSmoothRamp(clampedPositionProvider(), 0.62f, 0.96f) }
+        } else {
+            { 0f }
+        }
+    }
+    val expandSlotAlpha: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { 1f - playerSmoothRamp(clampedPositionProvider(), 0.62f, 0.86f) }
+        } else {
+            { 0f }
+        }
+    }
+    val expandInteractive by remember(embedded, clampedPositionProvider) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+            embedded && clampedPositionProvider() < 0.66f
+        }
+    }
 
-    val centerStageAlpha = if (embedded) playerSmoothRamp(clampedPosition, 0.66f, 0.94f) else 1f
-    val centerStageInteractive = !embedded || clampedPosition >= 0.84f
-    val miniProgressAlpha = if (embedded) 1f - playerSmoothRamp(clampedPosition, 0.04f, 0.24f) else 0f
+    val centerStageAlpha: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { playerSmoothRamp(clampedPositionProvider(), 0.66f, 0.94f) }
+        } else {
+            { 1f }
+        }
+    }
+    val centerStageInteractive by remember(embedded, clampedPositionProvider) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+            !embedded || clampedPositionProvider() >= 0.84f
+        }
+    }
+    val showCenterStage by remember(centerStageAlpha) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+            centerStageAlpha() > 0.001f
+        }
+    }
+    val miniProgressAlpha: () -> Float = remember(embedded, clampedPositionProvider) {
+        if (embedded) {
+            { 1f - playerSmoothRamp(clampedPositionProvider(), 0.04f, 0.24f) }
+        } else {
+            { 0f }
+        }
+    }
+    val showMiniProgress by remember(miniProgressAlpha) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+            miniProgressAlpha() > 0.001f
+        }
+    }
 
     val isChapterAudio = state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && state.audioDurationMs > 0L
     val duration = state.audioDurationMs.coerceAtLeast(1L).toFloat()
@@ -253,13 +352,12 @@ internal fun AudioPlayerScreen(
                         modifier = Modifier
                             .testTag("player_collapse_button")
                     ) {
-                        MorphingIcon(
-                            MorphingSymbol.EXPAND_COLLAPSE,
-                            true,
-                            "收起播放器",
+                        DeferredExpandCollapseIcon(
+                            active = true,
+                            contentDescription = "收起播放器",
                             tint = Color.White,
                             reducedMotion = motionScale < 1f,
-                            gestureProgress = clampedPosition
+                            positionProvider = clampedPositionProvider
                         )
                     }
 
@@ -329,7 +427,7 @@ internal fun AudioPlayerScreen(
                     PlayerIdentity(
                         state = state,
                         lyrics = showFollowAlongLyrics,
-                        expansion = clampedPosition,
+                        expansion = clampedPositionProvider,
                         onExpand = onExpand.takeUnless { topBarInteractive },
                         modifier = Modifier.weight(1f)
                     )
@@ -344,25 +442,24 @@ internal fun AudioPlayerScreen(
                                 onClick = { if (expandInteractive) onExpand() },
                                 modifier = Modifier.size(48.dp).testTag("playback_expand")
                             ) {
-                                MorphingIcon(
-                                    MorphingSymbol.EXPAND_COLLAPSE,
-                                    false,
-                                    "展开播放器",
+                                DeferredExpandCollapseIcon(
+                                    active = false,
+                                    contentDescription = "展开播放器",
                                     tint = Color.White,
                                     reducedMotion = motionScale < 1f,
-                                    gestureProgress = clampedPosition
+                                    positionProvider = clampedPositionProvider
                                 )
                             }
                         }
                     }
                 }
-                if (centerStageAlpha > 0.001f) {
+                if (showCenterStage) {
                     Box(
                         Modifier
                             .weight(1f)
                             .fillMaxWidth()
                             .clipToBounds()
-                            .graphicsLayer { alpha = centerStageAlpha }
+                            .graphicsLayer { alpha = centerStageAlpha() }
                             .then(if (centerStageInteractive) Modifier else Modifier.clearAndSetSemantics {})
                     ) {
                         if (showFollowAlongLyrics) {
@@ -726,7 +823,7 @@ internal fun AudioPlayerScreen(
         }
 
         // Mini-mode bottom hairline progress bar overlaid cleanly so fading it out never shifts Column layout
-        if (miniProgressAlpha > 0.001f) {
+        if (showMiniProgress) {
             val fraction = if (isChapterAudio) state.audioPositionMs / duration
             else state.currentParagraphIndex.toFloat() / (totalParas - 1).coerceAtLeast(1)
             LinearProgressIndicator(
@@ -736,7 +833,7 @@ internal fun AudioPlayerScreen(
                     .fillMaxWidth()
                     .padding(bottom = 6.dp)
                     .height(3.dp)
-                    .graphicsLayer { alpha = miniProgressAlpha },
+                    .graphicsLayer { alpha = miniProgressAlpha() },
                 color = Color.White,
                 trackColor = Color.White.copy(alpha = 0.24f)
             )
@@ -895,7 +992,7 @@ private fun PlaybackButton(state: AudioPlaybackState, motionScale: Float, onClic
 private fun PlayerIdentity(
     state: AudioPlaybackState,
     lyrics: Boolean,
-    expansion: Float,
+    expansion: () -> Float,
     onExpand: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
@@ -933,7 +1030,7 @@ private fun PlayerIdentity(
             )
         }
     ) { children, constraints ->
-        val progress = 1f - expansion * (1f - fraction.value)
+        val progress = 1f - expansion() * (1f - fraction.value)
         val width = constraints.maxWidth
         val height = constraints.maxHeight
         val thumbnail = minOf(42.dp.roundToPx(), width, (height * 0.75f).roundToInt()).coerceAtLeast(1)
@@ -967,8 +1064,8 @@ private fun playerSmoothRamp(value: Float, start: Float, end: Float): Float =
 
 @Composable
 private fun CollapsibleSlot(
-    fraction: Float,
-    alpha: Float,
+    fraction: () -> Float,
+    alpha: () -> Float,
     interactive: Boolean,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
@@ -977,16 +1074,17 @@ private fun CollapsibleSlot(
         content = content,
         modifier = modifier
             .clipToBounds()
-            .graphicsLayer { this.alpha = alpha.coerceIn(0f, 1f) }
+            .graphicsLayer { this.alpha = alpha().coerceIn(0f, 1f) }
             .then(if (interactive) Modifier else Modifier.clearAndSetSemantics {})
     ) { measurables, constraints ->
-        if (fraction <= 0.001f || measurables.isEmpty()) {
+        val currentFraction = fraction()
+        if (currentFraction <= 0.001f || measurables.isEmpty()) {
             layout(constraints.maxWidth, 0) {}
         } else {
             val loose = constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
             val placeables = measurables.map { it.measure(loose) }
             val naturalHeight = placeables.maxOfOrNull { it.height } ?: 0
-            val visibleHeight = (naturalHeight * fraction.coerceIn(0f, 1f))
+            val visibleHeight = (naturalHeight * currentFraction.coerceIn(0f, 1f))
                 .roundToInt()
                 .coerceIn(0, constraints.maxHeight)
             layout(constraints.maxWidth, visibleHeight) {
@@ -998,8 +1096,8 @@ private fun CollapsibleSlot(
 
 @Composable
 private fun HorizontalCollapsibleSlot(
-    fraction: Float,
-    alpha: Float,
+    fraction: () -> Float,
+    alpha: () -> Float,
     interactive: Boolean,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
@@ -1008,17 +1106,18 @@ private fun HorizontalCollapsibleSlot(
         content = content,
         modifier = modifier
             .clipToBounds()
-            .graphicsLayer { this.alpha = alpha.coerceIn(0f, 1f) }
+            .graphicsLayer { this.alpha = alpha().coerceIn(0f, 1f) }
             .then(if (interactive) Modifier else Modifier.clearAndSetSemantics {})
     ) { measurables, constraints ->
-        if (fraction <= 0.001f || measurables.isEmpty()) {
+        val currentFraction = fraction()
+        if (currentFraction <= 0.001f || measurables.isEmpty()) {
             layout(0, 0) {}
         } else {
             val loose = constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0)
             val placeables = measurables.map { it.measure(loose) }
             val naturalWidth = placeables.maxOfOrNull { it.width } ?: 0
             val naturalHeight = placeables.maxOfOrNull { it.height } ?: 0
-            val visibleWidth = (naturalWidth * fraction.coerceIn(0f, 1f))
+            val visibleWidth = (naturalWidth * currentFraction.coerceIn(0f, 1f))
                 .roundToInt()
                 .coerceIn(0, constraints.maxWidth)
             layout(visibleWidth, naturalHeight.coerceAtMost(constraints.maxHeight)) {
@@ -1026,6 +1125,24 @@ private fun HorizontalCollapsibleSlot(
             }
         }
     }
+}
+
+@Composable
+private fun DeferredExpandCollapseIcon(
+    active: Boolean,
+    contentDescription: String?,
+    tint: Color,
+    reducedMotion: Boolean,
+    positionProvider: () -> Float
+) {
+    MorphingIcon(
+        symbol = MorphingSymbol.EXPAND_COLLAPSE,
+        active = active,
+        contentDescription = contentDescription,
+        tint = tint,
+        reducedMotion = reducedMotion,
+        gestureProgress = positionProvider()
+    )
 }
 
 @Composable

@@ -96,6 +96,8 @@ class V4ContinuityAndGestureRegressionTest {
             context,
             BookRepository(context, db, UserPreferencesRepository(context), McpApiClient())
         )
+        val progressJobs = java.util.concurrent.CopyOnWriteArrayList<kotlinx.coroutines.Job>()
+        controller.setProgressWriteJobObserverForTest { progressJobs.add(it) }
         lateinit var motionRef: SurfaceMotion
         try {
             controller.setStateForTest { basePlaybackState }
@@ -201,6 +203,11 @@ class V4ContinuityAndGestureRegressionTest {
             }
         } finally {
             compose.runOnUiThread { controller.stopAndDismiss() }
+            compose.waitUntil(timeoutMillis = 10_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                progressJobs.all { it.isCompleted }
+            }
+            controller.setProgressWriteJobObserverForTest(null)
             db.close()
         }
     }

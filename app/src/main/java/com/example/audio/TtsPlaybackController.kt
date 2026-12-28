@@ -268,6 +268,13 @@ class TtsPlaybackController(
 
     internal fun getActiveTimelineIdentityForTest(): String? = activeTimelineIdentity
 
+    @Volatile
+    private var progressWriteJobObserverForTest: ((kotlinx.coroutines.Job) -> Unit)? = null
+
+    internal fun setProgressWriteJobObserverForTest(observer: ((kotlinx.coroutines.Job) -> Unit)?) {
+        progressWriteJobObserverForTest = observer
+    }
+
     internal fun setStateForTest(transform: (AudioPlaybackState) -> AudioPlaybackState) {
         _state.update(transform)
     }
@@ -788,7 +795,7 @@ class TtsPlaybackController(
             spokenContentHash = activeSpokenContentHash,
             playbackSource = sourceKey
         )
-        scope.launch {
+        val writeJob = scope.launch {
             repository.saveChapterAudioProgress(
                 bookId = s.bookId,
                 chapterIndex = s.chapterIndex,
@@ -797,6 +804,7 @@ class TtsPlaybackController(
                 sourceIdentity = sourceKey
             )
         }
+        progressWriteJobObserverForTest?.invoke(writeJob)
     }
 
     private fun cancelChapterLoad() {
