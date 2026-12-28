@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -32,6 +33,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bedtime
@@ -40,15 +43,12 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DownloadDone
-import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HourglassEmpty
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -78,17 +79,21 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.Layout
@@ -123,8 +128,9 @@ import kotlin.math.roundToInt
 import com.example.ui.components.AnimatedAudioWave
 import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.BookCoverCard
-import com.example.ui.components.PlayerSharedElements
-import com.example.ui.components.playerMotionScale
+import com.example.ui.motion.surfaceMotionScale
+import com.example.ui.symbols.MorphingIcon
+import com.example.ui.symbols.MorphingSymbol
 import com.example.ui.components.SlidingSegmentedControl
 import com.example.ui.components.pressScaleFeedback
 import com.example.ui.components.rememberCoverAdaptiveTheme
@@ -139,16 +145,47 @@ import java.util.Locale
 internal fun AudioPlayerScreen(
     controller: TtsPlaybackController,
     onCollapse: () -> Unit,
-    sharedElements: PlayerSharedElements? = null,
+    position: Float = 1f,
+    onExpand: (() -> Unit)? = null,
+    dragHandle: Modifier = Modifier,
     onQuickSynthAudio: ((bookId: String, chapterIndex: Int) -> Unit)? = null,
     onViewOriginalText: (bookId: String, chapterIndex: Int, paragraphIndex: Int) -> Unit
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val adaptiveTheme = rememberCoverAdaptiveTheme(state.coverUrl, state.coverColorSeed)
-    val motionScale = playerMotionScale()
+    val motionScale = surfaceMotionScale()
     val coroutineScope = rememberCoroutineScope()
+    val embedded = onExpand != null
+    val clampedPosition = position.coerceIn(0f, 1f)
+    val controlsHeightFraction = if (embedded) playerSmoothRamp(clampedPosition, 0.08f, 0.44f) else 1f
+    val controlsAlpha = if (embedded) playerSmoothRamp(clampedPosition, 0.14f, 0.38f) else 1f
+    val controlsInteractive = !embedded || clampedPosition >= 0.36f
+
+    val topBarHeightFraction = if (embedded) playerSmoothRamp(clampedPosition, 0.54f, 0.92f) else 1f
+    val topBarAlpha = if (embedded) playerSmoothRamp(clampedPosition, 0.64f, 0.92f) else 1f
+    val topBarInteractive = !embedded || clampedPosition >= 0.84f
+
+    val utilityHeightFraction = if (embedded) playerSmoothRamp(clampedPosition, 0.54f, 0.92f) else 1f
+    val utilityAlpha = if (embedded) playerSmoothRamp(clampedPosition, 0.64f, 0.92f) else 1f
+    val utilityInteractive = !embedded || clampedPosition >= 0.84f
+
+    val expandSlotFraction = if (onExpand != null) 1f - playerSmoothRamp(clampedPosition, 0.62f, 0.96f) else 0f
+    val expandSlotAlpha = if (onExpand != null) 1f - playerSmoothRamp(clampedPosition, 0.62f, 0.86f) else 0f
+    val expandInteractive = onExpand != null && clampedPosition < 0.66f
+
+    val centerStageAlpha = if (embedded) playerSmoothRamp(clampedPosition, 0.66f, 0.94f) else 1f
+    val centerStageInteractive = !embedded || clampedPosition >= 0.84f
+    val miniProgressAlpha = if (embedded) 1f - playerSmoothRamp(clampedPosition, 0.04f, 0.24f) else 0f
+
+    val isChapterAudio = state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && state.audioDurationMs > 0L
+    val duration = state.audioDurationMs.coerceAtLeast(1L).toFloat()
+    val totalParas = state.paragraphs.size.coerceAtLeast(1)
 
     var showFollowAlongLyrics by rememberSaveable(state.bookId) { mutableStateOf(false) }
+    val followScroll = key(state.bookId) { rememberSaveableStateHolder() }
+    BackHandler(enabled = embedded && topBarInteractive && showFollowAlongLyrics) {
+        showFollowAlongLyrics = false
+    }
     var showVoiceSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showTimerSheet by remember { mutableStateOf(false) }
@@ -184,450 +221,519 @@ internal fun AudioPlayerScreen(
         )
     )
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(backgroundBrush)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp)
+            .then(if (embedded) Modifier else Modifier.statusBarsPadding().navigationBarsPadding())
+            .padding(horizontal = if (embedded) 12.dp else 20.dp)
             .testTag("tomato_audio_player_screen")
     ) {
-        // 1. Tomato-Style Top Bar: Collapse | Mode/Progress Pill | View Original + Stop
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = onCollapse,
-                modifier = Modifier
-                    .testTag("player_collapse_button")
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. Top Bar: smoothly expands into reserved height across 54%..92% with zero jump at 84%
+            CollapsibleSlot(
+                fraction = topBarHeightFraction,
+                alpha = topBarAlpha,
+                interactive = topBarInteractive,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(
-                    imageVector = Icons.Filled.KeyboardArrowDown,
-                    contentDescription = "收起播放器",
-                    tint = Color.White,
-                    modifier = Modifier.size(30.dp)
-                )
-            }
-
-            // Center Mode Switch Pill (Cover <-> Lyrics)
-            Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                SlidingSegmentedControl(
-                    items = listOf("封面", "跟读"),
-                    selectedIndex = if (showFollowAlongLyrics) 1 else 0,
-                    onSelect = { showFollowAlongLyrics = (it == 1) },
-                    height = 54.dp,
-                    outerPadding = 3.dp,
-                    cornerRadius = 18.dp,
-                    containerColor = Color.White.copy(alpha = 0.14f),
-                    indicatorColor = Color.White.copy(alpha = 0.28f),
-                    selectedTextColor = Color.White,
-                    unselectedTextColor = Color.White.copy(alpha = 0.68f),
-                    itemTestTags = listOf("player_mode_cover", "player_mode_lyrics"),
-                    exposeTabSelection = true,
+                Row(
                     modifier = Modifier
-                        .width(148.dp)
-                )
-            }
-
-            if (onQuickSynthAudio != null && state.bookId.isNotBlank() && !state.bookId.startsWith("builtin_")) {
-                IconButton(
-                    onClick = { onQuickSynthAudio(state.bookId, state.chapterIndex) },
-                    modifier = Modifier
-                        .testTag("player_quick_synth_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.AutoAwesome,
-                        contentDescription = "压制本章喵音",
-                        tint = MewcpBellGold,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = {
-                    controller.stopAndDismiss()
-                    onCollapse()
-                },
-                modifier = Modifier
-                    .testTag("player_stop_dismiss_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = "停止并关闭听书",
-                    tint = Color.White.copy(alpha = 0.8f),
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-        }
-
-        Column(Modifier.weight(1f).fillMaxWidth()) {
-            PlayerIdentity(
-                state = state,
-                lyrics = showFollowAlongLyrics,
-                sharedElements = sharedElements
-            )
-            if (showFollowAlongLyrics) {
-                TomatoFollowAlongLyricsStage(
-                    state = state,
-                    accentColor = adaptiveTheme.accentColor,
-                    onJumpParagraph = { controller.jumpToParagraph(it) },
-                    onBackToCover = { showFollowAlongLyrics = false },
-                    reducedMotion = motionScale < 1f
-                )
-            } else {
-                TomatoCoverCenterStage(
-                    state = state,
-                    accentColor = adaptiveTheme.accentColor,
-                    onOpenVoicePicker = { showVoiceSheet = true },
-                    onOpenLyrics = { showFollowAlongLyrics = true },
-                    reducedMotion = motionScale < 1f
-                )
-            }
-        }
-
-        // Current speaker indicator & one-tap single-voice switch when multi-voice is active
-        if (state.multiVoiceActive && !state.activeSpeakerName.isNullOrBlank()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color.White.copy(alpha = 0.14f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp)
-                    .testTag("player_multivoice_speaker_badge")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        .fillMaxWidth()
+                        .padding(top = 6.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "当前角色：${state.activeSpeakerName}",
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = {
-                            controller.switchToSingleVoice()
-                        }
+                    IconButton(
+                        onClick = { if (topBarInteractive) onCollapse() },
+                        modifier = Modifier
+                            .testTag("player_collapse_button")
                     ) {
-                        Text("切回单音色", color = MewcpBellGold, fontWeight = FontWeight.Bold)
+                        MorphingIcon(
+                            MorphingSymbol.EXPAND_COLLAPSE,
+                            true,
+                            "收起播放器",
+                            tint = Color.White,
+                            reducedMotion = motionScale < 1f,
+                            gestureProgress = clampedPosition
+                        )
                     }
-                }
-            }
-        }
 
-        // Notice banner when cloud craft audio cannot be cleaned directly
-        state.cloudAudioCleanupNotice?.let { notice ->
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color.White.copy(alpha = 0.14f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp)
-                    .border(1.dp, MewcpBellGold.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                    .testTag("player_cloud_cleanup_notice")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = notice,
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = { controller.switchToRealtimeCleanupPlayback() }
+                    // Center Mode Switch Pill (Cover <-> Lyrics)
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text("切实时净化", color = MewcpBellGold, fontWeight = FontWeight.Bold)
+                        SlidingSegmentedControl(
+                            items = listOf("封面", "跟读"),
+                            selectedIndex = if (showFollowAlongLyrics) 1 else 0,
+                            onSelect = { if (topBarInteractive) showFollowAlongLyrics = (it == 1) },
+                            height = 54.dp,
+                            outerPadding = 3.dp,
+                            cornerRadius = 18.dp,
+                            containerColor = Color.White.copy(alpha = 0.14f),
+                            indicatorColor = Color.White.copy(alpha = 0.28f),
+                            selectedTextColor = Color.White,
+                            unselectedTextColor = Color.White.copy(alpha = 0.68f),
+                            itemTestTags = listOf("player_mode_cover", "player_mode_lyrics"),
+                            exposeTabSelection = true,
+                            modifier = Modifier
+                                .width(148.dp)
+                        )
                     }
-                }
-            }
-        }
 
-        // Error banner with quick System TTS fallback
-        state.errorMessage?.let { err ->
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = TomatoRed.copy(alpha = 0.25f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp)
-                    .border(1.dp, TomatoRed.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = err,
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (state.engineType != TtsEngineType.SYSTEM_TTS) {
-                        TextButton(
-                            onClick = { controller.switchEngineAndReplay(TtsEngineType.SYSTEM_TTS) }
+                    if (onQuickSynthAudio != null && state.bookId.isNotBlank() && !state.bookId.startsWith("builtin_")) {
+                        IconButton(
+                            onClick = { if (topBarInteractive) onQuickSynthAudio(state.bookId, state.chapterIndex) },
+                            modifier = Modifier
+                                .testTag("player_quick_synth_button")
                         ) {
-                            Text("切系统TTS", color = Color.White, fontWeight = FontWeight.Bold)
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = "压制本章喵音",
+                                tint = MewcpBellGold,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
                     }
-                }
-            }
-        }
 
-        // 3. Tomato-Style Progress Slider (Real-time second-level timeline for both Cloud Chapter Audio & Gapless Edge-TTS)
-        val isChapterAudio = state.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && state.audioDurationMs > 0L
-        val totalParas = state.paragraphs.size.coerceAtLeast(1)
-        var draggingAudioPosMs by remember(state.bookId, state.chapterIndex) { mutableStateOf<Float?>(null) }
-        Column(modifier = Modifier.fillMaxWidth()) {
-            if (isChapterAudio) {
-                val maxMs = state.audioDurationMs.coerceAtLeast(1000L).toFloat()
-                val displayedPosMs = (draggingAudioPosMs ?: state.audioPositionMs.toFloat()).coerceIn(0f, maxMs)
-                Slider(
-                    value = displayedPosMs,
-                    onValueChange = { draggingAudioPosMs = it },
-                    onValueChangeFinished = {
-                        val target = draggingAudioPosMs?.toLong()
-                        draggingAudioPosMs = null
-                        if (target != null) {
-                            controller.seekAudioPosition(target)
-                        }
-                    },
-                    valueRange = 0f..maxMs,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.24f)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("player_audio_time_slider")
-                )
-            } else {
-                Slider(
-                    value = state.currentParagraphIndex.toFloat().coerceIn(0f, (totalParas - 1).toFloat()),
-                    onValueChange = { controller.jumpToParagraph(it.toInt()) },
-                    valueRange = 0f..(totalParas - 1).coerceAtLeast(1).toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.24f)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("player_paragraph_slider")
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (isChapterAudio) {
-                        val shownMs = draggingAudioPosMs?.toLong() ?: state.audioPositionMs
-                        "${formatDurationMs(shownMs)} / ${formatDurationMs(state.audioDurationMs)}"
-                    } else {
-                        "第 ${state.currentParagraphIndex + 1} / $totalParas 段"
-                    },
-                    color = Color.White.copy(alpha = 0.72f),
-                    style = MaterialTheme.typography.labelSmall
-                )
-                val chapterDisplay = if (state.totalChapters > 0) {
-                    "第 ${state.chapterIndex + 1} / ${state.totalChapters} 章"
-                } else {
-                    "第 ${state.chapterIndex + 1} 章"
-                }
-                Text(
-                    text = chapterDisplay,
-                    color = Color.White.copy(alpha = 0.72f),
-                    style = MaterialTheme.typography.labelSmall
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // 4. Primary Transport Controls
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = { controller.previousChapter() },
-                modifier = Modifier
-                    .testTag("player_prev_chapter")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.SkipPrevious,
-                    contentDescription = "上一章",
-                    tint = Color.White,
-                    modifier = Modifier.size(32.dp)
-                )
-            }
-
-            IconButton(
-                onClick = {
-                    if (isChapterAudio) controller.stepAudioSeconds(-15)
-                    else controller.stepParagraph(-1)
-                },
-                modifier = Modifier
-                    .testTag("player_prev_para")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Replay10,
-                    contentDescription = if (isChapterAudio) "后退 15 秒" else "回退一段",
-                    tint = Color.White.copy(alpha = 0.92f),
-                    modifier = Modifier.size(28.dp)
-                )
-            }
-
-            // Iconic High-Contrast Tomato Circular Play/Pause Button
-            Surface(
-                onClick = { controller.togglePlayPause() },
-                shape = CircleShape,
-                color = Color.White,
-                shadowElevation = 10.dp,
-                modifier = Modifier
-                    .size(68.dp)
-                    .semantics {
-                        contentDescription = if (state.isPlaying) "暂停朗读" else "开始朗读"
-                        if (state.isBuffering) stateDescription = "正在缓冲"
-                    }
-                    .testTag("player_play_pause_button")
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (state.isBuffering && motionScale >= 1f) {
-                        CircularProgressIndicator(
-                            color = adaptiveTheme.topColor,
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(28.dp).clearAndSetSemantics {}
-                        )
-                    } else {
+                    IconButton(
+                        onClick = {
+                            if (topBarInteractive) {
+                                controller.stopAndDismiss()
+                                onCollapse()
+                            }
+                        },
+                        modifier = Modifier
+                            .testTag("player_stop_dismiss_button")
+                    ) {
                         Icon(
-                            imageVector = when {
-                                state.isBuffering -> Icons.Filled.HourglassEmpty
-                                state.isPlaying -> Icons.Filled.Pause
-                                else -> Icons.Filled.PlayArrow
-                            },
-                            contentDescription = null,
-                            tint = adaptiveTheme.bottomColor,
-                            modifier = Modifier.size(36.dp)
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "停止并关闭听书",
+                            tint = Color.White.copy(alpha = 0.8f),
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
             }
 
-            IconButton(
-                onClick = {
-                    if (isChapterAudio) controller.stepAudioSeconds(15)
-                    else controller.stepParagraph(1)
-                },
-                modifier = Modifier
-                    .testTag("player_next_para")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Forward10,
-                    contentDescription = if (isChapterAudio) "快进 15 秒" else "快进一段",
-                    tint = Color.White.copy(alpha = 0.92f),
-                    modifier = Modifier.size(28.dp)
-                )
+            Column(Modifier.weight(1f).fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth().then(dragHandle),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PlayerIdentity(
+                        state = state,
+                        lyrics = showFollowAlongLyrics,
+                        expansion = clampedPosition,
+                        onExpand = onExpand.takeUnless { topBarInteractive },
+                        modifier = Modifier.weight(1f)
+                    )
+                    PlaybackButton(state, motionScale) { controller.togglePlayPause() }
+                    if (onExpand != null) {
+                        HorizontalCollapsibleSlot(
+                            fraction = expandSlotFraction,
+                            alpha = expandSlotAlpha,
+                            interactive = expandInteractive,
+                        ) {
+                            IconButton(
+                                onClick = { if (expandInteractive) onExpand() },
+                                modifier = Modifier.size(48.dp).testTag("playback_expand")
+                            ) {
+                                MorphingIcon(
+                                    MorphingSymbol.EXPAND_COLLAPSE,
+                                    false,
+                                    "展开播放器",
+                                    tint = Color.White,
+                                    reducedMotion = motionScale < 1f,
+                                    gestureProgress = clampedPosition
+                                )
+                            }
+                        }
+                    }
+                }
+                if (centerStageAlpha > 0.001f) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clipToBounds()
+                            .graphicsLayer { alpha = centerStageAlpha }
+                            .then(if (centerStageInteractive) Modifier else Modifier.clearAndSetSemantics {})
+                    ) {
+                        if (showFollowAlongLyrics) {
+                            followScroll.SaveableStateProvider("follow") {
+                                TomatoFollowAlongLyricsStage(
+                                    state = state,
+                                    accentColor = adaptiveTheme.accentColor,
+                                    onJumpParagraph = { if (centerStageInteractive) controller.jumpToParagraph(it) },
+                                    onBackToCover = { if (centerStageInteractive) showFollowAlongLyrics = false },
+                                    reducedMotion = motionScale < 1f
+                                )
+                            }
+                        } else {
+                            TomatoCoverCenterStage(
+                                state = state,
+                                accentColor = adaptiveTheme.accentColor,
+                                onOpenVoicePicker = { if (centerStageInteractive) showVoiceSheet = true },
+                                onOpenLyrics = { if (centerStageInteractive) showFollowAlongLyrics = true },
+                                reducedMotion = motionScale < 1f
+                            )
+                        }
+                    }
+                }
             }
 
-            IconButton(
-                onClick = { controller.nextChapter() },
-                modifier = Modifier
-                    .testTag("player_next_chapter")
+            // Optional status banners smoothly expand with utility ramp so active banners never jump at 84%
+            val hasAnyBanner = (state.multiVoiceActive && !state.activeSpeakerName.isNullOrBlank()) ||
+                state.cloudAudioCleanupNotice != null ||
+                state.errorMessage != null
+            if (hasAnyBanner) {
+                CollapsibleSlot(
+                    fraction = utilityHeightFraction,
+                    alpha = utilityAlpha,
+                    interactive = utilityInteractive,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (state.multiVoiceActive && !state.activeSpeakerName.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.White.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .testTag("player_multivoice_speaker_badge")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "当前角色：${state.activeSpeakerName}",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = { if (utilityInteractive) controller.switchToSingleVoice() }
+                                    ) {
+                                        Text("切回单音色", color = MewcpBellGold, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
+                        state.cloudAudioCleanupNotice?.let { notice ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.White.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .border(1.dp, MewcpBellGold.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                    .testTag("player_cloud_cleanup_notice")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = notice,
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = { if (utilityInteractive) controller.switchToRealtimeCleanupPlayback() }
+                                    ) {
+                                        Text("切实时净化", color = MewcpBellGold, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
+                        state.errorMessage?.let { err ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = TomatoRed.copy(alpha = 0.25f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .border(1.dp, TomatoRed.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = err,
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (state.engineType != TtsEngineType.SYSTEM_TTS) {
+                                        TextButton(
+                                            onClick = { if (utilityInteractive) controller.switchEngineAndReplay(TtsEngineType.SYSTEM_TTS) }
+                                        ) {
+                                            Text("切系统TTS", color = Color.White, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3 & 4. Progress Slider + Primary Transport Controls: smoothly expand across 8%..44% with zero jump at 32%
+            var draggingAudioPosMs by remember(state.bookId, state.chapterIndex, state.playbackMode) { mutableStateOf<Float?>(null) }
+            var previewParagraph by remember(state.bookId, state.chapterIndex, state.playbackMode, totalParas) { mutableStateOf<Int?>(null) }
+            CollapsibleSlot(
+                fraction = controlsHeightFraction,
+                alpha = controlsAlpha,
+                interactive = controlsInteractive,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(
-                    imageVector = Icons.Filled.SkipNext,
-                    contentDescription = "下一章",
-                    tint = Color.White,
-                    modifier = Modifier.size(32.dp)
-                )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (isChapterAudio) {
+                        val maxMs = duration
+                        val displayedPosMs = (draggingAudioPosMs ?: state.audioPositionMs.toFloat()).coerceIn(0f, maxMs)
+                        Slider(
+                            value = displayedPosMs,
+                            enabled = controlsInteractive,
+                            onValueChange = { if (controlsInteractive) draggingAudioPosMs = it },
+                            onValueChangeFinished = {
+                                val target = draggingAudioPosMs?.toLong()
+                                draggingAudioPosMs = null
+                                if (controlsInteractive && target != null) {
+                                    controller.seekAudioPosition(target)
+                                }
+                            },
+                            valueRange = 0f..maxMs,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color.White,
+                                activeTrackColor = Color.White,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.24f)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("player_audio_time_slider")
+                        )
+                    } else {
+                        Slider(
+                            value = (previewParagraph ?: state.currentParagraphIndex).toFloat().coerceIn(0f, (totalParas - 1).toFloat()),
+                            enabled = controlsInteractive && totalParas > 1,
+                            onValueChange = { if (controlsInteractive) previewParagraph = it.roundToInt().coerceIn(0, totalParas - 1) },
+                            onValueChangeFinished = {
+                                if (controlsInteractive) previewParagraph?.let(controller::jumpToParagraph)
+                                previewParagraph = null
+                            },
+                            valueRange = 0f..(totalParas - 1).coerceAtLeast(1).toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color.White,
+                                activeTrackColor = Color.White,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.24f)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("player_paragraph_slider")
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isChapterAudio) {
+                                val shownMs = draggingAudioPosMs?.toLong() ?: state.audioPositionMs
+                                "${formatDurationMs(shownMs)} / ${formatDurationMs(state.audioDurationMs)}"
+                            } else {
+                                "第 ${(previewParagraph ?: state.currentParagraphIndex) + 1} / $totalParas 段"
+                            },
+                            color = Color.White.copy(alpha = 0.72f),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        val chapterDisplay = if (state.totalChapters > 0) {
+                            "第 ${state.chapterIndex + 1} / ${state.totalChapters} 章"
+                        } else {
+                            "第 ${state.chapterIndex + 1} 章"
+                        }
+                        Text(
+                            text = chapterDisplay,
+                            color = Color.White.copy(alpha = 0.72f),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = { if (controlsInteractive) controller.previousChapter() },
+                            modifier = Modifier
+                                .testTag("player_prev_chapter")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SkipPrevious,
+                                contentDescription = "上一章",
+                                tint = Color.White,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                if (controlsInteractive) {
+                                    if (isChapterAudio) controller.stepAudioSeconds(-15)
+                                    else controller.stepParagraph(-1)
+                                }
+                            },
+                            modifier = Modifier
+                                .testTag("player_prev_para")
+                        ) {
+                            if (isChapterAudio) {
+                                Text("−15", color = Color.White, modifier = Modifier.clearAndSetSemantics {
+                                    contentDescription = "后退 15 秒"
+                                })
+                            } else {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "回退一段", tint = Color.White)
+                            }
+                        }
+
+                        IconButton(
+                            onClick = {
+                                if (controlsInteractive) {
+                                    if (isChapterAudio) controller.stepAudioSeconds(15)
+                                    else controller.stepParagraph(1)
+                                }
+                            },
+                            modifier = Modifier
+                                .testTag("player_next_para")
+                        ) {
+                            if (isChapterAudio) {
+                                Text("+15", color = Color.White, modifier = Modifier.clearAndSetSemantics {
+                                    contentDescription = "快进 15 秒"
+                                })
+                            } else {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "快进一段", tint = Color.White)
+                            }
+                        }
+
+                        IconButton(
+                            onClick = { if (controlsInteractive) controller.nextChapter() },
+                            modifier = Modifier
+                                .testTag("player_next_chapter")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SkipNext,
+                                contentDescription = "下一章",
+                                tint = Color.White,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+                }
+            }
+
+            // 5. Bottom 5-Action Utility Bar: smoothly expands across 54%..92% with zero jump at 84%
+            CollapsibleSlot(
+                fraction = utilityHeightFraction,
+                alpha = utilityAlpha,
+                interactive = utilityInteractive,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TomatoUtilityButton(
+                        icon = Icons.AutoMirrored.Filled.FormatListBulleted,
+                        label = "目录",
+                        highlighted = false,
+                        accentColor = adaptiveTheme.accentColor,
+                        onClick = { if (utilityInteractive) showChapterSheet = true },
+                        testTag = "player_toc_button",
+                    )
+                    TomatoUtilityButton(
+                        icon = Icons.Filled.Speed,
+                        label = String.format(Locale.US, "%.1fx", state.speechRate),
+                        highlighted = state.speechRate != 1.0f,
+                        accentColor = adaptiveTheme.accentColor,
+                        onClick = { if (utilityInteractive) showSpeedSheet = true },
+                        testTag = "player_speed_button",
+                    )
+                    TomatoUtilityButton(
+                        icon = Icons.Filled.RecordVoiceOver,
+                        label = "音色",
+                        highlighted = false,
+                        accentColor = adaptiveTheme.accentColor,
+                        onClick = { if (utilityInteractive) showVoiceSheet = true },
+                        testTag = "player_voice_button",
+                    )
+                    val timerLabel = when {
+                        state.sleepTimerMode == SleepTimerMode.END_OF_CHAPTER -> "播完本章"
+                        state.sleepRemainingSeconds > 0 -> {
+                            val m = state.sleepRemainingSeconds / 60
+                            val s = state.sleepRemainingSeconds % 60
+                            String.format(Locale.US, "%02d:%02d", m, s)
+                        }
+                        else -> "定时"
+                    }
+                    TomatoUtilityButton(
+                        icon = Icons.Filled.Bedtime,
+                        label = timerLabel,
+                        highlighted = state.sleepTimerMode != SleepTimerMode.OFF,
+                        accentColor = adaptiveTheme.accentColor,
+                        onClick = { if (utilityInteractive) showTimerSheet = true },
+                        testTag = "player_timer_button",
+                    )
+                    TomatoUtilityButton(
+                        icon = Icons.AutoMirrored.Filled.MenuBook,
+                        label = "原文",
+                        highlighted = false,
+                        accentColor = adaptiveTheme.accentColor,
+                        onClick = {
+                            if (utilityInteractive && state.bookId.isNotBlank()) {
+                                onViewOriginalText(state.bookId, state.chapterIndex, state.currentParagraphIndex)
+                            }
+                        },
+                        testTag = "player_view_original_button",
+                    )
+                }
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-
-        // 5. Tomato Bottom 5-Action Utility Bar: 目录 | 倍速 | 音色 | 定时 | 原文
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TomatoUtilityButton(
-                icon = Icons.AutoMirrored.Filled.FormatListBulleted,
-                label = "目录",
-                highlighted = false,
-                accentColor = adaptiveTheme.accentColor,
-                onClick = { showChapterSheet = true },
-                testTag = "player_toc_button",
-            )
-            TomatoUtilityButton(
-                icon = Icons.Filled.Speed,
-                label = String.format(Locale.US, "%.1fx", state.speechRate),
-                highlighted = state.speechRate != 1.0f,
-                accentColor = adaptiveTheme.accentColor,
-                onClick = { showSpeedSheet = true },
-                testTag = "player_speed_button",
-            )
-            TomatoUtilityButton(
-                icon = Icons.Filled.RecordVoiceOver,
-                label = "音色",
-                highlighted = false,
-                accentColor = adaptiveTheme.accentColor,
-                onClick = { showVoiceSheet = true },
-                testTag = "player_voice_button",
-            )
-            val timerLabel = when {
-                state.sleepTimerMode == SleepTimerMode.END_OF_CHAPTER -> "播完本章"
-                state.sleepRemainingSeconds > 0 -> {
-                    val m = state.sleepRemainingSeconds / 60
-                    val s = state.sleepRemainingSeconds % 60
-                    String.format(Locale.US, "%02d:%02d", m, s)
-                }
-                else -> "定时"
-            }
-            TomatoUtilityButton(
-                icon = Icons.Filled.Bedtime,
-                label = timerLabel,
-                highlighted = state.sleepTimerMode != SleepTimerMode.OFF,
-                accentColor = adaptiveTheme.accentColor,
-                onClick = { showTimerSheet = true },
-                testTag = "player_timer_button",
-            )
-            TomatoUtilityButton(
-                icon = Icons.AutoMirrored.Filled.MenuBook,
-                label = "原文",
-                highlighted = false,
-                accentColor = adaptiveTheme.accentColor,
-                onClick = {
-                    if (state.bookId.isNotBlank()) {
-                        onViewOriginalText(state.bookId, state.chapterIndex, state.currentParagraphIndex)
-                    }
-                },
-                testTag = "player_view_original_button",
+        // Mini-mode bottom hairline progress bar overlaid cleanly so fading it out never shifts Column layout
+        if (miniProgressAlpha > 0.001f) {
+            val fraction = if (isChapterAudio) state.audioPositionMs / duration
+            else state.currentParagraphIndex.toFloat() / (totalParas - 1).coerceAtLeast(1)
+            LinearProgressIndicator(
+                progress = { fraction.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp)
+                    .height(3.dp)
+                    .graphicsLayer { alpha = miniProgressAlpha },
+                color = Color.White,
+                trackColor = Color.White.copy(alpha = 0.24f)
             )
         }
     }
@@ -757,37 +863,62 @@ internal fun AudioPlayerScreen(
     }
 }
 
+@Composable
+private fun PlaybackButton(state: AudioPlaybackState, motionScale: Float, onClick: () -> Unit) {
+    IconButton(
+        onClick,
+        Modifier.size(48.dp).semantics {
+            contentDescription = if (state.isPlaying) "暂停朗读" else "开始朗读"
+            if (state.isBuffering) stateDescription = "正在缓冲"
+        }.testTag("player_play_pause_button")
+    ) {
+        if (state.isBuffering && motionScale >= 1f) {
+            CircularProgressIndicator(Modifier.size(23.dp).clearAndSetSemantics {}, color = Color.White, strokeWidth = 2.dp)
+        } else {
+            if (state.isBuffering) {
+                Icon(Icons.Filled.HourglassEmpty, null, tint = Color.White)
+            } else {
+                MorphingIcon(MorphingSymbol.PLAY_PAUSE, state.isPlaying, null,
+                    tint = Color.White, modifier = Modifier.size(28.dp), reducedMotion = motionScale < 1f)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PlayerIdentity(
     state: AudioPlaybackState,
     lyrics: Boolean,
-    sharedElements: PlayerSharedElements?
+    expansion: Float,
+    onExpand: (() -> Unit)?,
+    modifier: Modifier = Modifier
 ) {
     val fraction = animateFloatAsState(
         if (lyrics) 1f else 0f,
         tween(250, easing = AppMotionSpec.STANDARD_EASING),
         label = "player identity"
     )
-    val image = sharedElements?.cover(Modifier, state.bookId) ?: Modifier
-    val title = sharedElements?.title(Modifier, state.bookId) ?: Modifier
-    val allowMarquee = playerMotionScale() >= 1f
+    val allowMarquee = surfaceMotionScale() >= 1f
     Layout(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().then(
+            if (onExpand != null) Modifier.clickable(onClickLabel = "展开播放器", onClick = onExpand)
+                .testTag("playback_open_player") else Modifier
+        ),
         content = {
             BookCoverCard(
                 state.bookTitle.ifBlank { "喵CP阅读" },
                 state.bookAuthor,
                 state.coverUrl,
                 state.coverColorSeed,
-                modifier = image.testTag("player_book_artwork").clearAndSetSemantics {},
+                modifier = Modifier.testTag("player_book_artwork").clearAndSetSemantics {},
                 showShadow = false,
                 cornerRadius = 12.dp,
                 preserveAspectRatio = false
             )
             Text(
                 state.bookTitle.ifBlank { "未在播放" },
-                modifier = title.then(if (allowMarquee) Modifier.basicMarquee(initialDelayMillis = 1200) else Modifier)
+                modifier = Modifier.then(if (allowMarquee) Modifier.basicMarquee(initialDelayMillis = 1200) else Modifier)
                     .testTag("player_book_title"),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
@@ -797,13 +928,17 @@ private fun PlayerIdentity(
             )
         }
     ) { children, constraints ->
-        val progress = fraction.value
+        val progress = 1f - expansion * (1f - fraction.value)
         val width = constraints.maxWidth
         val height = constraints.maxHeight
-        val hero = minOf(184.dp.roundToPx(), width, ((height - minOf(height / 2, 138.dp.roundToPx())) * 0.66f).roundToInt())
-        val thumbnail = minOf(42.dp.roundToPx(), width, (height * 0.75f).roundToInt())
-        val artWidth = lerp(hero, thumbnail, progress)
-        val artHeight = (artWidth / 0.75f).roundToInt().coerceAtMost(height)
+        val thumbnail = minOf(42.dp.roundToPx(), width, (height * 0.75f).roundToInt()).coerceAtLeast(1)
+        val hero = minOf(
+            184.dp.roundToPx(),
+            width,
+            ((height - minOf(height / 2, 138.dp.roundToPx())) * 0.66f).roundToInt()
+        ).coerceAtLeast(thumbnail)
+        val artWidth = lerp(hero, thumbnail, progress).coerceAtLeast(1)
+        val artHeight = (artWidth / 0.75f).roundToInt().coerceAtMost(height).coerceAtLeast(1)
         val art = children[0].measure(Constraints.fixed(artWidth, artHeight))
         val compactX = thumbnail + 10.dp.roundToPx()
         val name = children[1].measure(
@@ -811,13 +946,79 @@ private fun PlayerIdentity(
         )
         val heroTitleY = (hero / 0.75f).roundToInt() + 8.dp.roundToPx()
         val compactHeight = maxOf((thumbnail / 0.75f).roundToInt(), name.height)
-        val headerHeight = lerp(heroTitleY + name.height + 4.dp.roundToPx(), compactHeight, progress).coerceAtMost(height)
+        val headerHeight = lerp(heroTitleY + name.height + 4.dp.roundToPx(), compactHeight, progress).coerceIn(constraints.minHeight, height)
         layout(width, headerHeight) {
             art.placeRelative(lerp((width - hero) / 2, 0, progress), 0)
             name.placeRelative(
                 lerp((width - name.width) / 2, compactX, progress),
                 lerp(heroTitleY, (compactHeight - name.height) / 2, progress)
             )
+        }
+    }
+}
+
+private fun playerSmoothRamp(value: Float, start: Float, end: Float): Float =
+    ((value - start) / (end - start)).coerceIn(0f, 1f)
+
+@Composable
+private fun CollapsibleSlot(
+    fraction: Float,
+    alpha: Float,
+    interactive: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    Layout(
+        content = content,
+        modifier = modifier
+            .clipToBounds()
+            .graphicsLayer { this.alpha = alpha.coerceIn(0f, 1f) }
+            .then(if (interactive) Modifier else Modifier.clearAndSetSemantics {})
+    ) { measurables, constraints ->
+        if (fraction <= 0.001f || measurables.isEmpty()) {
+            layout(constraints.maxWidth, 0) {}
+        } else {
+            val loose = constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+            val placeables = measurables.map { it.measure(loose) }
+            val naturalHeight = placeables.maxOfOrNull { it.height } ?: 0
+            val visibleHeight = (naturalHeight * fraction.coerceIn(0f, 1f))
+                .roundToInt()
+                .coerceIn(0, constraints.maxHeight)
+            layout(constraints.maxWidth, visibleHeight) {
+                placeables.forEach { it.placeRelative(0, 0) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HorizontalCollapsibleSlot(
+    fraction: Float,
+    alpha: Float,
+    interactive: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    Layout(
+        content = content,
+        modifier = modifier
+            .clipToBounds()
+            .graphicsLayer { this.alpha = alpha.coerceIn(0f, 1f) }
+            .then(if (interactive) Modifier else Modifier.clearAndSetSemantics {})
+    ) { measurables, constraints ->
+        if (fraction <= 0.001f || measurables.isEmpty()) {
+            layout(0, 0) {}
+        } else {
+            val loose = constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0)
+            val placeables = measurables.map { it.measure(loose) }
+            val naturalWidth = placeables.maxOfOrNull { it.width } ?: 0
+            val naturalHeight = placeables.maxOfOrNull { it.height } ?: 0
+            val visibleWidth = (naturalWidth * fraction.coerceIn(0f, 1f))
+                .roundToInt()
+                .coerceIn(0, constraints.maxWidth)
+            layout(visibleWidth, naturalHeight.coerceAtMost(constraints.maxHeight)) {
+                placeables.forEach { it.placeRelative(0, 0) }
+            }
         }
     }
 }
@@ -995,10 +1196,13 @@ private fun TomatoFollowAlongLyricsStage(
         initialFirstVisibleItemIndex = (state.currentParagraphIndex - 2).coerceIn(0, state.paragraphs.lastIndex.coerceAtLeast(0))
     )
 
-    LaunchedEffect(state.bookId, state.currentParagraphIndex, state.chapterIndex, state.paragraphs.size, reducedMotion) {
-        if (state.paragraphs.isNotEmpty()) {
+    var lastAnchor by rememberSaveable { mutableStateOf<String?>(null) }
+    val anchor = "${state.chapterIndex}:${state.currentParagraphIndex}:${state.paragraphs.size}"
+    LaunchedEffect(anchor, reducedMotion) {
+        if (state.paragraphs.isNotEmpty() && lastAnchor != anchor) {
             val target = (state.currentParagraphIndex - 2).coerceIn(0, state.paragraphs.lastIndex)
             if (reducedMotion) listState.scrollToItem(target) else listState.animateScrollToItem(target)
+            lastAnchor = anchor
         }
     }
 

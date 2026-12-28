@@ -167,10 +167,17 @@ fun AgentChatScreen(
         }
     }
 
-    var inputText by rememberSaveable(activeSessionId) { mutableStateOf("") }
-    LaunchedEffect(pendingDraft) {
+    var drafts by rememberSaveable { mutableStateOf(hashMapOf<String, String>()) }
+    val draftKey = activeSessionId.orEmpty()
+    val inputText = drafts[draftKey].orEmpty()
+    fun updateDraft(value: String) {
+        drafts = HashMap(drafts).apply {
+            if (value.isEmpty()) remove(draftKey) else put(draftKey, value)
+        }
+    }
+    LaunchedEffect(pendingDraft, draftKey) {
         val draft = pendingDraft ?: return@LaunchedEffect
-        inputText = if (inputText.isBlank()) draft else "$inputText\n\n$draft"
+        updateDraft(if (inputText.isBlank()) draft else "$inputText\n\n$draft")
         viewModel.consumePendingDraft(draft)
     }
     var showSessionsDialog by remember { mutableStateOf(false) }
@@ -342,7 +349,7 @@ fun AgentChatScreen(
                 ) {
                     OutlinedTextField(
                         value = inputText,
-                        onValueChange = { inputText = it },
+                        onValueChange = ::updateDraft,
                         placeholder = { Text("输入书名、作者或想核对的来源") },
                         minLines = 1,
                         maxLines = 5,
@@ -357,7 +364,7 @@ fun AgentChatScreen(
                                 viewModel.stopRunning()
                             } else if (canSend) {
                                 val toSend = inputText
-                                inputText = ""
+                                updateDraft("")
                                 viewModel.sendMessage(toSend)
                             }
                         },
@@ -554,7 +561,7 @@ fun AgentChatScreen(
                                 quickPrompts.forEach { prompt ->
                                     Surface(
                                         onClick = {
-                                            inputText = if (inputText.isBlank()) prompt else "$inputText\n\n$prompt"
+                                            updateDraft(if (inputText.isBlank()) prompt else "$inputText\n\n$prompt")
                                         },
                                         shape = RoundedCornerShape(14.dp),
                                         color = MaterialTheme.colorScheme.surface,

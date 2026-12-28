@@ -11,11 +11,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.ExperimentalSharedTransitionApi
-import androidx.compose.animation.SharedTransitionLayout
-import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -61,6 +56,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,15 +80,28 @@ import androidx.navigation.compose.rememberNavController
 import com.example.agent.buildBookSourceAgentDraft
 import com.example.data.local.BookEntity
 import com.example.ui.components.AppMotionSpec
-import com.example.ui.components.BookTransitionOverlay
 import com.example.ui.components.ExpandableReadingAnalyticsOverlay
-import com.example.ui.components.FloatingAudioOrbOverlay
-import com.example.ui.components.PlayerSharedElements
 import com.example.ui.components.QuickAudioSynthBottomSheet
-import com.example.ui.components.rememberBookTransitionController
 import com.example.ui.screens.AgentChatScreen
 import com.example.ui.screens.AgentSettingsScreen
 import com.example.ui.screens.AudioPlayerScreen
+import com.example.ui.book.BookAnchors
+import com.example.ui.book.BookSurface
+import com.example.ui.book.rememberBookSurfaceState
+import com.example.ui.motion.surfaceMotionScale
+import com.example.ui.motion.FullPose
+import com.example.ui.motion.MiniPose
+import com.example.ui.motion.PreviewPose
+import com.example.ui.motion.SurfaceMotion
+import com.example.ui.player.PlaybackDockHeight
+import com.example.ui.player.PlaybackSurface
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.navigation.compose.currentBackStackEntryAsState
 import com.example.ui.screens.AudioSynthStudioScreen
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Search
@@ -120,7 +129,6 @@ import com.example.ui.viewmodel.ReaderViewModel
 import kotlin.math.roundToInt
 
 private const val ROUTE_HOME = "home"
-private const val ROUTE_PLAYER = "player"
 private const val ROUTE_TTS_SETTINGS = "settings/tts"
 private const val ROUTE_TEXT_CLEANUP_SETTINGS = "settings/tts/cleanup"
 private const val ROUTE_PRONUNCIATION_SETTINGS = "settings/tts/pronunciation"
@@ -143,7 +151,6 @@ private data class BottomTabItem(
 )
 
 class MainActivity : ComponentActivity() {
-    @OptIn(ExperimentalSharedTransitionApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -153,21 +160,19 @@ class MainActivity : ComponentActivity() {
             val prefs by mainViewModel.prefs.collectAsStateWithLifecycle()
 
             MyApplicationTheme(darkTheme = prefs.darkMode) {
-                SharedTransitionLayout {
-                    AiFreeAudioBookRoot(this@MainActivity, mainViewModel, openPlayerOnLaunch, this)
+                Box(Modifier.fillMaxSize()) {
+                    AiFreeAudioBookRoot(this@MainActivity, mainViewModel, openPlayerOnLaunch)
                 }
             }
         }
     }
 }
 
-@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun AiFreeAudioBookRoot(
     lifecycleOwner: LifecycleOwner,
     mainViewModel: MainViewModel,
-    openPlayerOnLaunch: Boolean,
-    playerSharedScope: SharedTransitionScope
+    openPlayerOnLaunch: Boolean
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
@@ -189,13 +194,22 @@ private fun AiFreeAudioBookRoot(
     var showAnalyticsOverlay by remember { mutableStateOf(false) }
     var analyticsOriginBounds by remember { mutableStateOf<Rect?>(null) }
     var analyticsInitialBookId by remember { mutableStateOf<String?>(null) }
-    var playerOriginBookId by remember { mutableStateOf<String?>(null) }
     var quickSynthTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
 
-    // 3D Hardcover Flip Shared-Element Transition state (keeps Bookshelf mounted & stationary underneath)
-    val bookTransitionController = rememberBookTransitionController()
-    val coverBoundsRegistry = remember { mutableMapOf<String, Rect>() }
-    var rootBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
+    val surfaceScope = rememberCoroutineScope()
+    var savedPlaybackPose by rememberSaveable { mutableStateOf(MiniPose) }
+    val playbackMotion = remember(surfaceScope) { SurfaceMotion(surfaceScope, savedPlaybackPose) }
+    LaunchedEffect(playbackMotion.destination) {
+        val pose = playbackMotion.destination
+        if (pose == MiniPose || pose == PreviewPose || pose == FullPose) savedPlaybackPose = pose
+    }
+    val bookSurface = rememberBookSurfaceState(allBooks)
+    val bookAnchors = remember { BookAnchors() }
+    val reducedMotion = surfaceMotionScale() == 0f
+    val navEntry by navController.currentBackStackEntryAsState()
+    val homeRoute = navEntry?.destination?.route == ROUTE_HOME
+    var homeDockInset by remember { mutableStateOf(0.dp) }
+    var notificationLaunchHandled by rememberSaveable { mutableStateOf(false) }
     val readerViewModel: ReaderViewModel = viewModel()
     val agentViewModel: AgentViewModel = viewModel()
 
@@ -227,10 +241,14 @@ private fun AiFreeAudioBookRoot(
         chapterIndex: Int? = null,
         paragraphIndex: Int? = null
     ) {
+        if (pendingListenAction != null) return
+        if (audioState.isActive && audioState.bookId == bookId && chapterIndex == null && paragraphIndex == null) {
+            playbackMotion.settle(FullPose, reducedMotion)
+            return
+        }
         val startAction = {
-            playerOriginBookId = null
             mainViewModel.playbackController.startBookPlayback(bookId, chapterIndex, paragraphIndex)
-            navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
+            playbackMotion.settle(FullPose, reducedMotion)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -248,26 +266,22 @@ private fun AiFreeAudioBookRoot(
         }
     }
 
-    fun openBookWith3DTransition(
+    fun openBookSurface(
         book: BookEntity,
         originBoundsInRoot: Rect? = null,
         chapter: Int? = null,
         para: Int? = null,
-        showCoverBadges: Boolean = true
+        showCoverBadges: Boolean = true,
+        fromShelf: Boolean = true
     ) {
-        val resolvedOrigin = originBoundsInRoot ?: coverBoundsRegistry[book.id]
-        bookTransitionController.openBook(
-            book = book,
-            originBoundsInRoot = resolvedOrigin,
-            overrideChapter = chapter,
-            overrideParagraph = para,
-            showCoverBadges = showCoverBadges
-        )
+        val anchor = if (fromShelf) originBoundsInRoot ?: bookAnchors[book.id] else originBoundsInRoot
+        bookSurface.open(book, anchor, chapter, para, showCoverBadges, reducedMotion, fromShelf = fromShelf)
     }
 
-    LaunchedEffect(openPlayerOnLaunch) {
-        if (openPlayerOnLaunch && audioState.isActive) {
-            navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
+    LaunchedEffect(openPlayerOnLaunch, audioState.isActive) {
+        if (openPlayerOnLaunch && audioState.isActive && !notificationLaunchHandled) {
+            notificationLaunchHandled = true
+            playbackMotion.settle(FullPose, reducedMotion)
         }
     }
 
@@ -278,6 +292,7 @@ private fun AiFreeAudioBookRoot(
         }
     }
 
+    val homeTabState = rememberSaveableStateHolder()
     val tabs = remember {
         listOf(
             BottomTabItem("书架", Icons.Filled.LibraryBooks, Icons.Outlined.LibraryBooks, "tab_bookshelf"),
@@ -289,7 +304,9 @@ private fun AiFreeAudioBookRoot(
     NavHost(
         navController = navController,
         startDestination = ROUTE_HOME,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().padding(bottom = if (!homeRoute && audioState.isActive) PlaybackDockHeight else 0.dp).then(
+            if (audioState.isActive && playbackMotion.destination > MiniPose) Modifier.clearAndSetSemantics {} else Modifier
+        ),
         enterTransition = {
             slideInHorizontally(
                 animationSpec = tween(AppMotionSpec.NAV_ENTER_MS, easing = AppMotionSpec.EMPHASIZED_DECEL),
@@ -315,16 +332,7 @@ private fun AiFreeAudioBookRoot(
             ) + fadeOut(tween(180))
         }
     ) {
-        composable(
-            route = ROUTE_HOME,
-            exitTransition = {
-                if (targetState.destination.route == ROUTE_PLAYER) ExitTransition.KeepUntilTransitionsFinished else null
-            },
-            popEnterTransition = {
-                if (initialState.destination.route == ROUTE_PLAYER) EnterTransition.None else null
-            }
-        ) {
-            val homeVisibility = this
+        composable(ROUTE_HOME) {
             val isBookshelfPureSelect = selectedTab == 0 && bookshelfManageMode
             val navBarAlpha by animateFloatAsState(
                 targetValue = if (isBookshelfPureSelect) 0f else 1f,
@@ -348,7 +356,7 @@ private fun AiFreeAudioBookRoot(
                 modifier = Modifier
                     .fillMaxSize()
                     .onGloballyPositioned { coords ->
-                        rootBoundsInRoot = coords.boundsInRoot()
+                        bookAnchors.hostBounds = coords.boundsInRoot()
                     }
             ) {
                 // Layer 1: Stationary Bookshelf & Main Tab Shell (never scaled or translated during transition)
@@ -393,12 +401,13 @@ private fun AiFreeAudioBookRoot(
                     }
                 ) { innerPadding ->
                     val bottomBarHeight = innerPadding.calculateBottomPadding()
+                    SideEffect { homeDockInset = bottomBarHeight }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(bottom = bottomBarHeight)
                     ) {
-                        val extraBottom = if (audioState.isActive && !isBookshelfPureSelect) 72.dp else 0.dp
+                        val extraBottom = if (audioState.isActive && !isBookshelfPureSelect) PlaybackDockHeight else 0.dp
                         AnimatedContent(
                             targetState = selectedTab,
                             transitionSpec = {
@@ -414,126 +423,112 @@ private fun AiFreeAudioBookRoot(
                             },
                             label = "home_tab_transition"
                         ) { tab ->
-                            when (tab) {
-                                0 -> BookshelfScreen(
-                                    viewModel = mainViewModel,
-                                    onOpenReader = { book, originBounds, showBadges ->
-                                        openBookWith3DTransition(
-                                            book = book,
-                                            originBoundsInRoot = originBounds,
-                                            showCoverBadges = showBadges
-                                        )
-                                    },
-                                    onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
-                                    onQuickSynthAudio = { bookId, chapterIdx ->
-                                        quickSynthTarget = bookId to chapterIdx
-                                    },
-                                    onNavigateToMcp = {
-                                        navController.navigate(ROUTE_MCP_SETTINGS) { launchSingleTop = true }
-                                    },
-                                    onOpenAgentChat = {
-                                        navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
-                                    },
-                                    hiddenBookId = bookTransitionController.hiddenShelfBookId,
-                                    isTransitionBusy = bookTransitionController.isAnimating,
-                                    onReportCoverBounds = { id, rect ->
-                                        coverBoundsRegistry[id] = rect
-                                    },
-                                    onClearCoverBounds = { id, lastBounds ->
-                                        if (lastBounds != null && coverBoundsRegistry[id] == lastBounds) {
-                                            coverBoundsRegistry.remove(id)
-                                        }
-                                    },
-                                    bottomContentPadding = extraBottom,
-                                    manageMode = bookshelfManageMode,
-                                    selectedIds = bookshelfSelectedIds,
-                                    onManageModeChange = { enabled ->
-                                        bookshelfManageMode = enabled
-                                        if (!enabled) bookshelfSelectedIds = emptySet()
-                                    },
-                                    onSelectedIdsChange = { ids -> bookshelfSelectedIds = ids },
-                                    onVisibleBookIdsChange = { ids -> bookshelfVisibleIds = ids },
-                                    moveGroupTrigger = bookshelfMoveGroupTrigger,
-                                    createGroupTrigger = bookshelfCreateGroupTrigger
-                                )
-                                1 -> BookSearchScreen(
-                                    viewModel = mainViewModel,
-                                    onOpenLocalBook = { book, origin ->
-                                        openBookWith3DTransition(
-                                            book = book,
-                                            originBoundsInRoot = origin,
-                                            showCoverBadges = false
-                                        )
-                                    },
-                                    onOpenAgentChat = {
-                                        navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
-                                    },
-                                    onOpenResearch = { draft ->
-                                        navController.navigate(ROUTE_RESEARCH) { launchSingleTop = true }
-                                        navController.currentBackStackEntry?.savedStateHandle?.apply {
-                                            set("research_title", draft.title)
-                                            set("research_author", draft.author)
-                                            set("research_tags", draft.tags)
-                                        }
-                                    },
-                                    bottomContentPadding = extraBottom,
-                                    onSelectSource = { book, source ->
-                                        buildBookSourceAgentDraft(book, source)?.let { draft ->
-                                            agentViewModel.setPendingDraft(draft)
+                            homeTabState.SaveableStateProvider(tab) {
+                                when (tab) {
+                                    0 -> BookshelfScreen(
+                                        viewModel = mainViewModel,
+                                        onOpenReader = { book, originBounds, showBadges ->
+                                            openBookSurface(
+                                                book = book,
+                                                originBoundsInRoot = originBounds,
+                                                showCoverBadges = showBadges
+                                            )
+                                        },
+                                        onStartListening = { bookId -> requestListenWithNotificationPermission(bookId) },
+                                        onQuickSynthAudio = { bookId, chapterIdx ->
+                                            quickSynthTarget = bookId to chapterIdx
+                                        },
+                                        onNavigateToMcp = {
+                                            navController.navigate(ROUTE_MCP_SETTINGS) { launchSingleTop = true }
+                                        },
+                                        onOpenAgentChat = {
                                             navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                        },
+                                        hiddenBookId = bookSurface.request?.takeIf { bookSurface.visible && it.fromShelf }?.book?.id,
+                                        isTransitionBusy = false,
+                                        onReportCoverBounds = { id, rect ->
+                                            bookAnchors.update(id, rect)
+                                        },
+                                        onClearCoverBounds = { id, lastBounds ->
+                                            bookAnchors.remove(id, lastBounds)
+                                        },
+                                        bottomContentPadding = extraBottom,
+                                        manageMode = bookshelfManageMode,
+                                        selectedIds = bookshelfSelectedIds,
+                                        onManageModeChange = { enabled ->
+                                            bookshelfManageMode = enabled
+                                            if (!enabled) bookshelfSelectedIds = emptySet()
+                                        },
+                                        onSelectedIdsChange = { ids -> bookshelfSelectedIds = ids },
+                                        onVisibleBookIdsChange = { ids -> bookshelfVisibleIds = ids },
+                                        moveGroupTrigger = bookshelfMoveGroupTrigger,
+                                        createGroupTrigger = bookshelfCreateGroupTrigger
+                                    )
+                                    1 -> BookSearchScreen(
+                                        viewModel = mainViewModel,
+                                        onOpenLocalBook = { book, origin ->
+                                            openBookSurface(
+                                                book = book,
+                                                originBoundsInRoot = origin,
+                                                showCoverBadges = false,
+                                                fromShelf = false
+                                            )
+                                        },
+                                        onOpenAgentChat = {
+                                            navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                        },
+                                        onOpenResearch = { draft ->
+                                            navController.navigate(ROUTE_RESEARCH) { launchSingleTop = true }
+                                            navController.currentBackStackEntry?.savedStateHandle?.apply {
+                                                set("research_title", draft.title)
+                                                set("research_author", draft.author)
+                                                set("research_tags", draft.tags)
+                                            }
+                                        },
+                                        bottomContentPadding = extraBottom,
+                                        onSelectSource = { book, source ->
+                                            buildBookSourceAgentDraft(book, source)?.let { draft ->
+                                                agentViewModel.setPendingDraft(draft)
+                                                navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                            }
                                         }
-                                    }
-                                )
-                                2 -> MeScreen(
-                                    viewModel = mainViewModel,
-                                    onOpenAgentChat = {
-                                        navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
-                                    },
-                                    onOpenAgentSettings = {
-                                        navController.navigate(ROUTE_AGENT_SETTINGS) { launchSingleTop = true }
-                                    },
-                                    onOpenAudioStudio = {
-                                        navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
-                                    },
-                                    onOpenOfflineAudio = {
-                                        navController.navigate(ROUTE_OFFLINE_AUDIO) { launchSingleTop = true }
-                                    },
-                                    onOpenMultiVoice = {
-                                        navController.navigate(ROUTE_MULTI_VOICE_SETTINGS) { launchSingleTop = true }
-                                    },
-                                    onOpenAppSettings = {
-                                        navController.navigate(ROUTE_APP_SETTINGS) { launchSingleTop = true }
-                                    },
-                                    onOpenTtsSettings = {
-                                        navController.navigate(ROUTE_TTS_SETTINGS) { launchSingleTop = true }
-                                    },
-                                    onOpenImportSettings = {
-                                        navController.navigate(ROUTE_IMPORT_SETTINGS) { launchSingleTop = true }
-                                    },
-                                    onOpenAnalytics = { bounds ->
-                                        analyticsOriginBounds = bounds
-                                        analyticsInitialBookId = null
-                                        showAnalyticsOverlay = true
-                                    },
-                                    bottomContentPadding = extraBottom
-                                )
+                                    )
+                                    2 -> MeScreen(
+                                        viewModel = mainViewModel,
+                                        onOpenAgentChat = {
+                                            navController.navigate(ROUTE_AGENT_CHAT) { launchSingleTop = true }
+                                        },
+                                        onOpenAgentSettings = {
+                                            navController.navigate(ROUTE_AGENT_SETTINGS) { launchSingleTop = true }
+                                        },
+                                        onOpenAudioStudio = {
+                                            navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
+                                        },
+                                        onOpenOfflineAudio = {
+                                            navController.navigate(ROUTE_OFFLINE_AUDIO) { launchSingleTop = true }
+                                        },
+                                        onOpenMultiVoice = {
+                                            navController.navigate(ROUTE_MULTI_VOICE_SETTINGS) { launchSingleTop = true }
+                                        },
+                                        onOpenAppSettings = {
+                                            navController.navigate(ROUTE_APP_SETTINGS) { launchSingleTop = true }
+                                        },
+                                        onOpenTtsSettings = {
+                                            navController.navigate(ROUTE_TTS_SETTINGS) { launchSingleTop = true }
+                                        },
+                                        onOpenImportSettings = {
+                                            navController.navigate(ROUTE_IMPORT_SETTINGS) { launchSingleTop = true }
+                                        },
+                                        onOpenAnalytics = { bounds ->
+                                            analyticsOriginBounds = bounds
+                                            analyticsInitialBookId = null
+                                            showAnalyticsOverlay = true
+                                        },
+                                        bottomContentPadding = extraBottom
+                                    )
+                                }
                             }
                         }
-                    }
-
-                    // Tomato-style draggable & expandable floating audiobook orb with marquee full title
-                    if (!isBookshelfPureSelect) {
-                        FloatingAudioOrbOverlay(
-                            state = audioState,
-                            bottomReservedHeight = bottomBarHeight + 8.dp,
-                            onOpenPlayer = {
-                                playerOriginBookId = audioState.bookId
-                                navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
-                            },
-                            sharedElements = PlayerSharedElements(playerSharedScope, homeVisibility, playerOriginBookId),
-                            onTogglePlayPause = { mainViewModel.playbackController.togglePlayPause() },
-                            onClose = { mainViewModel.playbackController.stopAndDismiss() }
-                        )
                     }
                 }
 
@@ -588,18 +583,20 @@ private fun AiFreeAudioBookRoot(
                     onDismiss = { showAnalyticsOverlay = false }
                 )
 
-                // Layers 2, 3 & 4: Dim Scrim + Flat 2D Reader + Rigid 3D Hardcover Flip Cover
-                BookTransitionOverlay(
-                    controller = bookTransitionController,
-                    rootBoundsInRoot = rootBoundsInRoot,
-                    latestBoundsProvider = { id -> if (selectedTab == 1) null else coverBoundsRegistry[id] }
+                BookSurface(
+                    state = bookSurface,
+                    anchors = bookAnchors,
+                    reducedMotion = reducedMotion,
+                    bottomReserved = if (audioState.isActive) PlaybackDockHeight else 0.dp,
+                    onListen = { requestListenWithNotificationPermission(it) }
                 ) { request, onRequestClose ->
-                    key(request.sessionToken) {
+                    key(request.session) {
                         ReaderScreen(
                             bookId = request.book.id,
-                            initialChapter = request.overrideChapter,
-                            initialParagraph = request.overrideParagraph,
+                            initialChapter = request.chapter,
+                            initialParagraph = request.paragraph,
                             viewModel = readerViewModel,
+                            interactionEnabled = bookSurface.readerInteractive,
                             onBack = onRequestClose,
                             onStartListening = { id, chapterIdx, paraIdx ->
                                 requestListenWithNotificationPermission(id, chapterIdx, paraIdx)
@@ -608,38 +605,6 @@ private fun AiFreeAudioBookRoot(
                     }
                 }
             }
-        }
-
-        composable(
-            route = ROUTE_PLAYER,
-            enterTransition = { fadeIn(tween(150)) },
-            popExitTransition = { fadeOut(tween(150)) }
-        ) {
-            AudioPlayerScreen(
-                controller = mainViewModel.playbackController,
-                sharedElements = PlayerSharedElements(playerSharedScope, this, playerOriginBookId),
-                onCollapse = {
-                    if (!mainViewModel.playbackController.state.value.isActive) playerOriginBookId = null
-                    navController.popBackStack()
-                },
-                onQuickSynthAudio = { bookId, chapterIdx ->
-                    quickSynthTarget = bookId to chapterIdx
-                },
-                onViewOriginalText = { id, chIdx, paraIdx ->
-                    val targetBook = allBooks.firstOrNull { it.id == id }
-                    selectedTab = 0
-                    navController.popBackStack(ROUTE_HOME, inclusive = false)
-                    if (targetBook != null) {
-                        openBookWith3DTransition(
-                            book = targetBook,
-                            originBoundsInRoot = coverBoundsRegistry[id],
-                            chapter = chIdx,
-                            para = paraIdx,
-                            showCoverBadges = mainViewModel.prefs.value.bookshelfGridMode
-                        )
-                    }
-                }
-            )
         }
 
         composable(ROUTE_TTS_SETTINGS) {
@@ -766,6 +731,41 @@ private fun AiFreeAudioBookRoot(
         }
     }
 
+    val playerVisible = audioState.isActive && !(homeRoute && selectedTab == 0 && bookshelfManageMode)
+    LaunchedEffect(audioState.isActive, audioState.isBuffering) {
+        if (!audioState.isActive && !audioState.isBuffering) playbackMotion.settle(MiniPose, immediate = true)
+    }
+    if (playerVisible) {
+        val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val animatedDockInset = if (homeRoute) {
+            androidx.compose.ui.unit.lerp(homeDockInset, navInset, bookSurface.motion.position.coerceIn(0f, 1f))
+        } else {
+            navInset
+        }
+        PlaybackSurface(
+            motion = playbackMotion,
+            dockInset = animatedDockInset
+        ) { position, expand, handle ->
+            AudioPlayerScreen(
+                controller = mainViewModel.playbackController,
+                position = position,
+                onExpand = expand,
+                dragHandle = handle,
+                onCollapse = { playbackMotion.settle(MiniPose, reducedMotion) },
+                onQuickSynthAudio = { id, chapter -> quickSynthTarget = id to chapter },
+                onViewOriginalText = { id, chapter, paragraph ->
+                    allBooks.firstOrNull { it.id == id }?.let { book ->
+                        selectedTab = 0
+                        navController.popBackStack(ROUTE_HOME, inclusive = false)
+                        openBookSurface(book, chapter = chapter, para = paragraph)
+                        playbackMotion.settle(MiniPose, reducedMotion)
+                    }
+                }
+            )
+        }
+    }
+
+
     quickSynthTarget?.let { (targetBookId, targetChapterIdx) ->
         val targetBook = allBooks.firstOrNull { it.id == targetBookId }
         if (targetBook != null) {
@@ -776,6 +776,7 @@ private fun AiFreeAudioBookRoot(
                 onDismiss = { quickSynthTarget = null },
                 onOpenFullStudio = {
                     quickSynthTarget = null
+                    playbackMotion.settle(MiniPose, reducedMotion)
                     navController.navigate(ROUTE_AUDIO_STUDIO) { launchSingleTop = true }
                 }
             )

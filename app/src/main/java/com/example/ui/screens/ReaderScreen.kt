@@ -168,6 +168,7 @@ fun ReaderScreen(
     initialChapter: Int? = null,
     initialParagraph: Int? = null,
     viewModel: ReaderViewModel,
+    interactionEnabled: Boolean = true,
     onBack: () -> Unit,
     onStartListening: (bookId: String, chapterIndex: Int, paragraphIndex: Int) -> Unit
 ) {
@@ -221,7 +222,7 @@ fun ReaderScreen(
         }
     }
 
-    BackHandler(enabled = showTocDrawer || showTypographyPanel || isAutoReading) {
+    BackHandler(enabled = interactionEnabled && (showTocDrawer || showTypographyPanel || isAutoReading)) {
         when {
             showTocDrawer -> showTocDrawer = false
             showTypographyPanel -> showTypographyPanel = false
@@ -233,9 +234,9 @@ fun ReaderScreen(
         viewModel.openBook(bookId, initialChapter, initialParagraph)
     }
 
-    DisposableEffect(bookId) {
+    DisposableEffect(bookId, activity) {
         onDispose {
-            viewModel.onExitReader()
+            if (activity?.isChangingConfigurations != true) viewModel.onExitReader()
         }
     }
 

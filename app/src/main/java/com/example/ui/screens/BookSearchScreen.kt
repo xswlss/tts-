@@ -34,7 +34,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
@@ -74,6 +73,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.symbols.MorphingIcon
+import com.example.ui.symbols.MorphingSymbol
+import com.example.ui.motion.surfaceMotionScale
 import com.example.agent.BookSearchMode
 import com.example.agent.BookSourceOption
 import com.example.agent.DiscoveredBookItem
@@ -108,7 +110,16 @@ internal fun BookSearchScreen(
     var selectedSnapshot by remember { mutableStateOf<DiscoveredBookItem?>(null) }
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     val resultRows = remember(searchState.items) {
-        searchState.items.mapIndexed { index, result -> (bookResultKey(result) ?: "unidentified:$index") to result }
+        val fallbackCounts = mutableMapOf<String, Int>()
+        searchState.items.map { result ->
+            val key = bookResultKey(result) ?: run {
+                val base = "unidentified:${normalizeBookName(result.title)}:${result.platform}:${result.summary.hashCode()}:${result.coverUrl.orEmpty()}"
+                val seen = fallbackCounts[base] ?: 0
+                fallbackCounts[base] = seen + 1
+                if (seen == 0) base else "$base#$seen"
+            }
+            key to result
+        }
     }
     val selected = resultRows.firstOrNull { it.first == selectedKey }?.second ?: selectedSnapshot
     BackHandler(enabled = selectedKey != null && selected != null) { selectedKey = null }
@@ -247,7 +258,7 @@ internal fun BookSearchScreen(
                                     })
                                 },
                                 singleLine = true,
-                                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                                leadingIcon = { MorphingIcon(MorphingSymbol.SEARCH_BACK, false, null, reducedMotion = surfaceMotionScale() < 1f) },
                                 trailingIcon = {
                                     if (query.isNotEmpty()) {
                                         IconButton(onClick = {
@@ -531,7 +542,7 @@ private fun SharedTransitionScope.SearchBookDetail(
         modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding(),
     ) {
         IconButton(onClick = onBack, modifier = Modifier.padding(start = 8.dp)) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回书目结果")
+            MorphingIcon(MorphingSymbol.SEARCH_BACK, true, "返回书目结果", reducedMotion = surfaceMotionScale() < 1f)
         }
         Column(
             modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())
