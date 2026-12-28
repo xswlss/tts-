@@ -967,13 +967,8 @@ export class ColabHeadlessDispatcher {
 
     try {
       while (!this.stopRequested) {
-        const pending = this.audioJobs
-          .listJobs(50)
-          .filter((j) => j.status === "pending")
-          .sort((a, b) => a.createdAt - b.createdAt);
-        if (pending.length === 0) break;
-
-        const job = pending[0];
+        const job = this.audioJobs.getNextPendingJob();
+        if (!job) break;
         this.activeJobId = job.jobId;
         try {
           const book = this.store.getBook(job.bookId);
@@ -989,15 +984,18 @@ export class ColabHeadlessDispatcher {
                   (_, k) => job.chapterStart + k
                 );
 
-          // Compute exact character count & chunk count for dynamic CU routing
+          if (this.stopRequested) throw new Error("用户已手动停止");
+          if (targetIndices.length === 0) throw new Error("任务没有待合成章节");
+
+          // Validate chapter text before provisioning a GPU.
           let totalChars = 0;
           const chapterTexts: string[] = [];
           for (const i of targetIndices) {
             const ch = this.scanner.getLocalChapterContent(book, i);
-            if (ch?.content) {
-              totalChars += ch.content.length;
-              chapterTexts.push(`${ch.title ?? ""}\n${ch.content}`);
-            }
+            if (!ch) throw new Error(`第 ${i + 1} 章正文缺失`);
+            if (!ch.content.trim()) throw new Error(`第 ${i + 1} 章正文为空`);
+            totalChars += ch.content.length;
+            chapterTexts.push(`${ch.title ?? ""}\n${ch.content}`);
           }
           const chunkCount = estimateChunkCount(chapterTexts);
           const pref = normalizeEnginePreference(job.enginePreference);
@@ -1012,6 +1010,7 @@ export class ColabHeadlessDispatcher {
             )})${route.fallbackReason ? ` [note: ${route.fallbackReason}]` : ""}`
           );
 
+          if (this.stopRequested) throw new Error("用户已手动停止");
           const sessionRes = await this.ensureWarmSession(route.tier, totalChars, isAutoMode);
           if (this.stopRequested) throw new Error("用户已手动停止");
           let resolvedEngine: EngineTier = sessionRes.engine;
@@ -1042,17 +1041,8 @@ export class ColabHeadlessDispatcher {
             }
 
             const ch = this.scanner.getLocalChapterContent(book, chIdx);
-            if (!ch || !ch.content.trim()) {
-              completed++;
-              lastProductiveAt = Date.now();
-              this.audioJobs.updateFromHeartbeat(job.jobId, {
-                status: "running",
-                completedChapters: completed,
-                currentChapterIndex: chIdx,
-                currentChapterTitle: ch?.title ?? `第 ${chIdx + 1} 章`,
-              });
-              continue;
-            }
+            if (!ch) throw new Error(`第 ${chIdx + 1} 章正文缺失`);
+            if (!ch.content.trim()) throw new Error(`第 ${chIdx + 1} 章正文为空`);
 
             const existing = this.store.getChapterAudio(book.id, chIdx);
             if (existing && existing.cloudAudioPath) {
@@ -1078,22 +1068,21 @@ export class ColabHeadlessDispatcher {
             const tmpOgg = `/tmp/colab_out_${job.jobId}_${chIdx}.ogg`;
             const tmpCues = `/tmp/colab_out_${job.jobId}_${chIdx}.cues.json`;
 
-            // Keep heartbeat fresh every 60s during long chapter synthesis so UI never falsely marks stalled
-            const chapterKeepAlive = setInterval(() => {
-              if (!this.stopRequested) {
-                this.audioJobs.updateFromHeartbeat(job.jobId, {
-                  status: "running",
-                  completedChapters: completed,
-                  currentChapterIndex: chIdx,
-                  currentChapterTitle: `压制中: ${ch.title}`,
-                });
-              }
-            }, 60_000);
-            chapterKeepAlive.unref();
-
             let chapterDone = false;
             for (let attempt = 0; attempt < 2 && !chapterDone; attempt++) {
+              if (this.stopRequested) throw new Error("用户已手动停止");
+              const chapterKeepAlive = setInterval(() => {
+                if (!this.stopRequested) {
+                  this.audioJobs.updateFromHeartbeat(job.jobId, {
+                    status: "running",
+                    completedChapters: completed,
+                    currentChapterIndex: chIdx,
+                    currentChapterTitle: `压制中: ${ch.title}`,
+                  });
+                }
+              }, 60_000);
               try {
+                chapterKeepAlive.unref();
                 const isQwen3 = resolvedEngine === "qwen3_t4";
                 const synthScript = this.resolveWorkerScript(isQwen3 ? "synth_qwen3_chapter.py" : "synth_one_chapter.py");
 
@@ -1114,6 +1103,7 @@ export class ColabHeadlessDispatcher {
 
                 const chStartTs = Date.now();
                 await this.runColab(["upload", "-s", SESSION_NAME, tmpIn, "/content/ch_in.json"], 60_000);
+                if (this.stopRequested) throw new Error("用户已手动停止");
                 const execOut = await this.runColabSsh(
                   synthScript,
                   { COLAB_ENGINE_MODE: resolvedEngine },
@@ -1121,6 +1111,8 @@ export class ColabHeadlessDispatcher {
                   NO_OUTPUT_STALL_MS
                 );
                 console.log(`[ColabDispatcher] ch[${chIdx}] (${resolvedEngine}) output:`, execOut.slice(-360));
+
+                if (this.stopRequested) throw new Error("用户已手动停止");
 
                 // Parse synthesis telemetry & runtime fallback (e.g. t4_vllm -> t4_2x)
                 let synthElapsedSec = (Date.now() - chStartTs) / 1000;
@@ -1151,6 +1143,7 @@ export class ColabHeadlessDispatcher {
                 await this.runColab(["download", "-s", SESSION_NAME, "/content/ch_out.ogg", tmpOgg], 120_000);
                 await this.runColab(["download", "-s", SESSION_NAME, "/content/ch_out.cues.json", tmpCues], 60_000);
 
+                if (this.stopRequested) throw new Error("用户已手动停止");
                 const cuesMeta = JSON.parse(fs.readFileSync(tmpCues, "utf8"));
                 const durationMs = typeof cuesMeta?.durationMs === "number" ? cuesMeta.durationMs : undefined;
                 if (!durationMs || durationMs < 200) {
@@ -1174,6 +1167,8 @@ export class ColabHeadlessDispatcher {
                   ttsEngine: effectiveTier,
                   cues: Array.isArray(cuesMeta?.cues) ? cuesMeta.cues : undefined,
                 });
+
+                if (this.stopRequested) throw new Error("用户已手动停止");
 
                 // Valid chapter audio produced & synced -> reset anti-burn stall clock!
                 completed++;
@@ -1206,6 +1201,7 @@ export class ColabHeadlessDispatcher {
                 resolvedEngine = rec.engine;
                 lastProductiveAt = Date.now();
               } finally {
+                clearInterval(chapterKeepAlive);
                 for (const f of [tmpIn, tmpOgg, tmpCues]) {
                   try {
                     if (fs.existsSync(f)) fs.unlinkSync(f);
@@ -1215,9 +1211,9 @@ export class ColabHeadlessDispatcher {
                 }
               }
             }
-            clearInterval(chapterKeepAlive);
           }
 
+          if (this.stopRequested) throw new Error("用户已手动停止");
           this.audioJobs.updateFromHeartbeat(job.jobId, {
             status: "completed",
             completedChapters: completed,

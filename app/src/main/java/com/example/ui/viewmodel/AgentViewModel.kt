@@ -69,6 +69,17 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val _pendingDraft = MutableStateFlow<String?>(null)
+    val pendingDraft: StateFlow<String?> = _pendingDraft.asStateFlow()
+
+    fun setPendingDraft(text: String) {
+        _pendingDraft.value = text
+    }
+
+    fun consumePendingDraft(text: String) {
+        _pendingDraft.compareAndSet(text, null)
+    }
+
     private var activeRunJob: Job? = null
 
     fun consumeToast() {

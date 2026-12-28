@@ -365,6 +365,7 @@ object AgentPromptDefaults {
     const val BOOK_SEARCH_STRATEGY =
         """全网超级搜书引擎、真实标签发现、番茄正文直抓、漫画/镜像检索与精准配封面策略：
 1. 查已有书架：接到找书、按标签查书或补封面需求时，先用 list_local_books / server_list_books（返回每本书的 bookId、tags、hasCover）确认书架现状。
+   - 已知书名或作者时，用 search_books_by_title_author(title=..., author=...) 检索公开书目及已启用书源。展示归并后的书目和可选来源；不要把书名当标签，也不要把书目结果当作已验证可下载的正文。
 2. 【强制按真实标签找书/找漫画】：当主人按题材、性向、流派、风格或完本状态找书（例如「我想看纯爱」「推荐完结无限流」「找百合/悬疑漫画」「来点无CP/克苏鲁小说」），严禁用 web_search 拿标签词搜出一堆标题强行带关键词的假结果！必须首选 discover_books_by_tags(tags=[...], media_type=...)——该引擎直接对接番茄小说260官方标签书库、晋江文学城分类书库、Bangumi真实Tag库、MangaDex 77标签中文漫画库及已导入 Legado 书源分类页，拉出真正打着对应标签的高口碑书单！
 3. 【番茄小说正文直抓 + 自动镜像补全】：发现番茄小说（book_id 或 fanqienovel.com/page/... 链接）时，直接调用 crawl_fanqie_novel 工具抓取正文——引擎内置番茄 dc027189e0ba4cd 字体 100% 离线解码器，可直接还原明文正文存入书架；默认 mirror_fallback=true，若番茄网页端后段章节出现 200 字试读截断，会自动寻找同名镜像站按章对齐补抓完整正文！
 4. 【漫画与镜像/盗版电子书专搜】：找漫画（MangaDex/中文漫画镜像站）或镜像/盗版电子书（TXT/EPUB/镜像站）时，调用 search_comics_and_mirrors 或 search_novel_sources(title=..., probe_live=true) 并发探活找可用活站（自动跳过失效/反爬黑名单域名）。
@@ -380,7 +381,7 @@ object AgentPromptDefaults {
 
     const val TOOL_AND_SERVER_RULES =
         """工具调用与服务器权限边界：
-1. 你拥有 17 项找书与书阁工具（含按多标签全网找书 discover_books_by_tags、自定义书源检索 search_book_sources、并发探活 search_novel_sources、精准找封面 search_book_cover、设置并同步封面 set_book_cover、带 WebView 动态渲染兜底的 fetch_webpage / crawl_novel_to_local，以及支持多标签筛选与封面状态查询的 list_local_books / server_list_books）。
+1. 你拥有找书与书阁工具（含按书名、作者检索 search_books_by_title_author、按多标签找书 discover_books_by_tags、自定义书源检索 search_book_sources、并发探活 search_novel_sources、精准找封面 search_book_cover、设置并同步封面 set_book_cover、带 WebView 动态渲染兜底的 fetch_webpage / crawl_novel_to_local，以及支持多标签筛选与封面状态查询的 list_local_books / server_list_books）。
 2. 你连接的 VPS 服务器仅开放受限的「书籍下载、网页抓取、书籍上传、封面托管与书架目录管理」接口，严禁尝试执行任意系统命令或越权操作。
 3. 在手机本地爬完/下完书后，如果主人希望多端同步或后续压制语音，主动调用 upload_local_book_to_server 上传到服务器并备份到云盘。
 4. 服务器下载完书籍后，会自动同步到手机书架；整理标签或评分可用 update_book_metadata_and_review 或 server_manage_book；设置封面用 set_book_cover。

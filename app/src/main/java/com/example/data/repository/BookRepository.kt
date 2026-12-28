@@ -32,6 +32,7 @@ import com.example.data.parser.BookImporter
 import com.example.data.parser.ImportProgress
 import com.example.data.parser.TextSegmenter
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -40,13 +41,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.abs
 
 data class SyncOutcome(
     val response: SyncResultResponse,
@@ -100,6 +102,7 @@ class BookRepository(
         onBookContentCommitted = { bookId -> onBookContentChangedListener?.invoke(bookId) }
     )
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncMutex = Mutex()
     private val activeAudioDownloads = ConcurrentHashMap<String, Deferred<ResolvedChapterAudio?>>()
     private val chapterAudioCacheDir: File by lazy {
         File(context.cacheDir, "chapter_audio").apply { mkdirs() }
@@ -252,7 +255,7 @@ class BookRepository(
                 var chapter = database.chapterDao().getChapter(bookId, chapterIndex)
 
                 if (chapter == null && !book.isLocal) {
-                    refreshRemoteToc(book)
+                    refreshRemoteToc(book.id)
                     chapter = database.chapterDao().getChapter(bookId, chapterIndex)
                 }
 
@@ -295,7 +298,7 @@ class BookRepository(
             val book = database.bookDao().getBookById(bookId) ?: error("书籍不存在")
             if (book.isLocal) return@runCatching book.totalChapters
 
-            refreshRemoteToc(book)
+            refreshRemoteToc(book.id)
             val total = database.chapterDao().getChapterSummariesOnce(bookId).size
             if (total == 0) error("服务端暂无该书章节")
 
@@ -505,7 +508,7 @@ class BookRepository(
             if (prefs.isCloudApproved && (totalChapters == 0 || cachedCount < totalChapters)) {
                 runCatching {
                     if (summaries.isEmpty()) {
-                        refreshRemoteToc(book)
+                        refreshRemoteToc(book.id)
                         totalChapters = maxOf(
                             database.chapterDao().getChapterSummariesOnce(bookId).size,
                             book.totalChapters
@@ -827,63 +830,65 @@ class BookRepository(
         )
     }
 
-    private suspend fun refreshRemoteToc(book: BookEntity) {
+    private suspend fun refreshRemoteToc(bookId: String) {
         val prefs = preferences.preferencesFlow.first()
         if (!prefs.isCloudApproved) return
         val res = mcpClient.fetchRemoteChapters(
             baseUrl = prefs.mcpServerUrl,
             deviceId = prefs.deviceId,
             deviceToken = prefs.deviceToken,
-            bookId = book.id
+            bookId = bookId
         )
         handleAuthFailure(res)
         val summaries = res.getOrDefault(emptyList())
         if (summaries.isEmpty()) return
 
-        val existingByIndex = database.chapterDao().getAllChaptersOnce(book.id).associateBy { it.chapterIndex }
-        val merged = summaries.map { ch ->
-            val old = existingByIndex[ch.index]
-            if (old != null) {
-                val wordCountChanged = ch.wordCount > 0 && old.wordCount > 0 && ch.wordCount != old.wordCount
-                val preserveCache = old.isCached && !old.content.isNullOrBlank() && !wordCountChanged
-                old.copy(
-                    title = ch.title.ifBlank { old.title },
-                    remoteUrl = ch.url ?: old.remoteUrl,
-                    content = if (preserveCache) old.content else null,
-                    wordCount = ch.wordCount.takeIf { it > 0 } ?: old.wordCount,
-                    isCached = preserveCache,
-                    hasCloudAudio = ch.hasAudio || old.hasCloudAudio,
-                    audioDurationMs = ch.audioDurationMs.takeIf { it > 0L } ?: old.audioDurationMs,
-                    audioVoiceLabel = ch.audioVoiceLabel?.takeIf { it.isNotBlank() } ?: old.audioVoiceLabel,
-                    audioTtsModel = ch.audioTtsModel?.takeIf { it.isNotBlank() } ?: old.audioTtsModel,
-                    audioTtsModelLabel = ch.audioTtsModelLabel?.takeIf { it.isNotBlank() } ?: old.audioTtsModelLabel,
-                    audioAlignmentMode = ch.alignmentMode?.takeIf { it.isNotBlank() } ?: old.audioAlignmentMode
-                )
-            } else {
-                ChapterEntity(
-                    bookId = book.id,
-                    chapterIndex = ch.index,
-                    title = ch.title,
-                    remoteUrl = ch.url,
-                    wordCount = ch.wordCount,
-                    isCached = false,
-                    hasCloudAudio = ch.hasAudio,
-                    audioDurationMs = ch.audioDurationMs,
-                    audioVoiceLabel = ch.audioVoiceLabel,
-                    audioTtsModel = ch.audioTtsModel,
-                    audioTtsModelLabel = ch.audioTtsModelLabel,
-                    audioAlignmentMode = ch.alignmentMode
-                )
+        database.withTransaction {
+            val bookDao = database.bookDao()
+            val book = bookDao.getBookById(bookId) ?: return@withTransaction
+            val existingByIndex = database.chapterDao().getAllChaptersOnce(bookId).associateBy { it.chapterIndex }
+            val merged = summaries.map { ch ->
+                val old = existingByIndex[ch.index]
+                if (old != null) {
+                    val wordCountChanged = ch.wordCount > 0 && old.wordCount > 0 && ch.wordCount != old.wordCount
+                    val preserveCache = old.isCached && !old.content.isNullOrBlank() && !wordCountChanged
+                    old.copy(
+                        title = ch.title.ifBlank { old.title },
+                        remoteUrl = ch.url ?: old.remoteUrl,
+                        content = if (preserveCache) old.content else null,
+                        wordCount = ch.wordCount.takeIf { it > 0 } ?: old.wordCount,
+                        isCached = preserveCache,
+                        hasCloudAudio = ch.hasAudio || old.hasCloudAudio,
+                        audioDurationMs = ch.audioDurationMs.takeIf { it > 0L } ?: old.audioDurationMs,
+                        audioVoiceLabel = ch.audioVoiceLabel?.takeIf { it.isNotBlank() } ?: old.audioVoiceLabel,
+                        audioTtsModel = ch.audioTtsModel?.takeIf { it.isNotBlank() } ?: old.audioTtsModel,
+                        audioTtsModelLabel = ch.audioTtsModelLabel?.takeIf { it.isNotBlank() } ?: old.audioTtsModelLabel,
+                        audioAlignmentMode = ch.alignmentMode?.takeIf { it.isNotBlank() } ?: old.audioAlignmentMode
+                    )
+                } else {
+                    ChapterEntity(
+                        bookId = bookId,
+                        chapterIndex = ch.index,
+                        title = ch.title,
+                        remoteUrl = ch.url,
+                        wordCount = ch.wordCount,
+                        isCached = false,
+                        hasCloudAudio = ch.hasAudio,
+                        audioDurationMs = ch.audioDurationMs,
+                        audioVoiceLabel = ch.audioVoiceLabel,
+                        audioTtsModel = ch.audioTtsModel,
+                        audioTtsModelLabel = ch.audioTtsModelLabel,
+                        audioAlignmentMode = ch.alignmentMode
+                    )
+                }
             }
-        }
-        database.chapterDao().insertChapters(merged)
-        val audioCount = merged.count { it.hasCloudAudio }
-        database.bookDao().upsertBook(
-            book.copy(
+            database.chapterDao().insertChapters(merged)
+            bookDao.updateTocCounts(
+                bookId = bookId,
                 totalChapters = maxOf(book.totalChapters, summaries.size),
-                audioChaptersCount = maxOf(book.audioChaptersCount, audioCount)
+                audioChaptersCount = maxOf(book.audioChaptersCount, merged.count { it.hasCloudAudio })
             )
-        )
+        }
     }
 
     suspend fun resolveChapterAudio(
@@ -1356,8 +1361,9 @@ class BookRepository(
         res.onSuccess { resp ->
             when (resp.status) {
                 "approved" -> {
-                    val token = resp.deviceToken?.takeIf { it.isNotBlank() } ?: prefs.deviceToken
-                    if (token.isNotBlank()) {
+                    val token = resp.deviceToken?.takeIf { it.isNotBlank() }
+                        ?: prefs.deviceToken.takeIf { url == prefs.mcpServerUrl.trim().trimEnd('/') }
+                    if (!token.isNullOrBlank()) {
                         preferences.saveDeviceApproved(url, token)
                     }
                 }
@@ -1407,126 +1413,68 @@ class BookRepository(
 
     suspend fun syncWithMcp(): Result<SyncOutcome> =
         withContext(Dispatchers.IO) {
-            val prefs = preferences.preferencesFlow.first()
-            if (!prefs.isCloudApproved) {
-                return@withContext Result.failure(
-                    DeviceNotApprovedException(prefs.deviceApprovalStatus, "设备尚未获管理员审批，当前仅可使用本地功能")
-                )
-            }
-            val localBooks = database.bookDao().getAllBooksOnce()
-            val res = handleAuthFailure(
-                mcpClient.syncWithServer(prefs.mcpServerUrl, prefs.deviceId, prefs.deviceToken, localBooks)
-            )
-            res.map { payload ->
-                val deletedSet = payload.deletedBookIds.toSet()
-                val toDelete = localBooks.filter { it.id in deletedSet }.map { it.id }
-                if (toDelete.isNotEmpty()) {
-                    database.bookDao().deleteBooksByIds(toDelete)
-                }
-
-                val existingMap = localBooks.filterNot { it.id in deletedSet }.associateBy { it.id }
-                val addedTitles = mutableListOf<String>()
-                val booksNeedingTocRefresh = mutableListOf<BookEntity>()
-
-                val toUpsert = payload.books.map { dto ->
-                    val existing = existingMap[dto.id]
-                    val resolvedRemoteCover = resolveRemoteCoverUrl(prefs.mcpServerUrl, dto.coverUrl)
-                    val normalizedRemoteSourceType = if (
-                        dto.hasServerContent &&
-                        (dto.sourceType == BookSourceType.LOCAL_TXT.name || dto.sourceType == BookSourceType.LOCAL_EPUB.name)
-                    ) {
-                        BookSourceType.REMOTE_LOCAL.name
-                    } else {
-                        dto.sourceType
-                    }
-                    if (existing != null) {
-                        val useRemoteProgress = dto.lastReadTime > existing.lastReadTime
-                        val useRemoteAi = dto.aiUpdatedAt >= existing.aiUpdatedAt &&
-                            (dto.aiTags.isNotEmpty() || dto.aiReviewSummary.isNotBlank() || dto.aiWarningNotes.isNotBlank())
-                        val resolvedSourceType = when {
-                            dto.hasServerContent -> normalizedRemoteSourceType
-                            !existing.isLocal -> existing.sourceType
-                            else -> normalizedRemoteSourceType
-                        }
-                        val updatedEntity = existing.copy(
-                            title = dto.title.ifBlank { existing.title },
-                            author = dto.author.ifBlank { existing.author },
-                            coverUrl = resolvedRemoteCover ?: existing.coverUrl,
-                            description = dto.description.ifBlank { existing.description },
-                            sourceType = resolvedSourceType,
-                            sourceId = dto.sourceId ?: existing.sourceId,
-                            remoteBookUrl = dto.remoteBookUrl ?: existing.remoteBookUrl,
-                            category = dto.category.ifBlank { existing.category },
-                            totalWordCount = maxOf(dto.totalWordCount, existing.totalWordCount),
-                            totalChapters = maxOf(dto.totalChapters, existing.totalChapters),
-                            currentChapterIndex = if (useRemoteProgress) dto.currentChapterIndex else existing.currentChapterIndex,
-                            currentParagraphIndex = if (useRemoteProgress) dto.currentParagraphIndex else existing.currentParagraphIndex,
-                            scrollOffset = if (useRemoteProgress) dto.scrollOffset else existing.scrollOffset,
-                            lastReadTime = maxOf(dto.lastReadTime, existing.lastReadTime),
-                            aiTagsJson = if (useRemoteAi) mcpClient.gson.toJson(dto.aiTags) else existing.aiTagsJson,
-                            aiReviewSummary = if (useRemoteAi) dto.aiReviewSummary else existing.aiReviewSummary,
-                            aiWarningNotes = if (useRemoteAi) dto.aiWarningNotes else existing.aiWarningNotes,
-                            aiRating = if (useRemoteAi && dto.aiRating > 0f) dto.aiRating else existing.aiRating,
-                            aiUpdatedAt = maxOf(dto.aiUpdatedAt, existing.aiUpdatedAt),
-                            audioChaptersCount = dto.audioChaptersCount
-                        )
-                        val audioChanged = dto.audioChaptersCount != existing.audioChaptersCount
-                        val contentChanged = !updatedEntity.isLocal &&
-                            (dto.totalChapters != existing.totalChapters || dto.totalWordCount != existing.totalWordCount)
-                        if (contentChanged || audioChanged) {
-                            booksNeedingTocRefresh.add(updatedEntity)
-                        }
-                        updatedEntity
-                    } else {
-                        addedTitles.add(dto.title)
-                        val newEntity = BookEntity(
-                            id = dto.id,
-                            title = dto.title,
-                            author = dto.author,
-                            coverUrl = resolvedRemoteCover,
-                            coverColorSeed = abs(dto.title.hashCode()),
-                            description = dto.description,
-                            sourceType = normalizedRemoteSourceType,
-                            sourceId = dto.sourceId,
-                            remoteBookUrl = dto.remoteBookUrl,
-                            totalWordCount = dto.totalWordCount,
-                            totalChapters = dto.totalChapters,
-                            currentChapterIndex = dto.currentChapterIndex,
-                            currentParagraphIndex = dto.currentParagraphIndex,
-                            scrollOffset = dto.scrollOffset,
-                            lastReadTime = dto.lastReadTime,
-                            aiTagsJson = mcpClient.gson.toJson(dto.aiTags),
-                            aiReviewSummary = dto.aiReviewSummary,
-                            aiWarningNotes = dto.aiWarningNotes,
-                            aiRating = dto.aiRating,
-                            aiUpdatedAt = dto.aiUpdatedAt,
-                            category = dto.category,
-                            audioChaptersCount = dto.audioChaptersCount
-                        )
-                        if (!newEntity.isLocal || dto.audioChaptersCount > 0) {
-                            booksNeedingTocRefresh.add(newEntity)
-                        }
-                        newEntity
-                    }
-                }
-
-                if (toUpsert.isNotEmpty()) {
-                    database.bookDao().upsertBooks(toUpsert)
-                }
-
-                for (b in booksNeedingTocRefresh) {
-                    runCatching { refreshRemoteToc(b) }
-                }
-
-                preferences.updateLastMcpSyncTime(System.currentTimeMillis())
-                SyncOutcome(
-                    response = payload,
-                    addedTitles = addedTitles,
-                    removedCount = toDelete.size,
-                    pendingTasks = payload.pendingTasks
-                )
-            }
+            syncMutex.withLock { syncWithMcpLocked() }
         }
+
+    private suspend fun syncWithMcpLocked(): Result<SyncOutcome> {
+        val prefs = preferences.preferencesFlow.first()
+        if (!prefs.isCloudApproved) {
+            return Result.failure(
+                DeviceNotApprovedException(prefs.deviceApprovalStatus, "设备尚未获管理员审批，当前仅可使用本地功能")
+            )
+        }
+        val bookDao = database.bookDao()
+        val uploadedBooks = bookDao.getAllBooksOnce()
+        val uploadedIds = uploadedBooks.mapTo(hashSetOf()) { it.id }
+        val response = handleAuthFailure(
+            mcpClient.syncWithServer(prefs.mcpServerUrl, prefs.deviceId, prefs.deviceToken, uploadedBooks)
+        )
+        return response.map { payload ->
+            val deletedIds = payload.deletedBookIds.toSet()
+            val addedTitles = mutableListOf<String>()
+            val tocRefreshIds = mutableListOf<String>()
+            val addedTime = System.currentTimeMillis()
+            val removedCount = database.withTransaction {
+                val currentBooks = bookDao.getAllBooksOnce().associateBy { it.id }
+                val toDelete = deletedIds.filter { it in uploadedIds && it in currentBooks }
+                if (toDelete.isNotEmpty()) bookDao.deleteBooksByIds(toDelete)
+
+                val toUpsert = payload.books.mapNotNull { dto ->
+                    val existing = currentBooks[dto.id]
+                    // A row removed locally while the request was in flight must stay deleted.
+                    if (dto.id in deletedIds || (existing == null && dto.id in uploadedIds)) {
+                        return@mapNotNull null
+                    }
+                    val merged = mergeSyncBook(
+                        existing = existing,
+                        dto = dto,
+                        resolvedRemoteCover = resolveRemoteCoverUrl(prefs.mcpServerUrl, dto.coverUrl),
+                        remoteAiTagsJson = mcpClient.gson.toJson(dto.aiTags),
+                        addedTime = addedTime
+                    )
+                    if (existing == null) addedTitles.add(dto.title)
+                    if (merged.needsTocRefresh) tocRefreshIds.add(dto.id)
+                    merged.book
+                }
+                if (toUpsert.isNotEmpty()) bookDao.upsertBooks(toUpsert)
+                toDelete.size
+            }
+
+            for (bookId in tocRefreshIds) {
+                runCatching { refreshRemoteToc(bookId) }.onFailure {
+                    if (it is CancellationException) throw it
+                }
+            }
+
+            preferences.updateLastMcpSyncTime(System.currentTimeMillis())
+            SyncOutcome(
+                response = payload,
+                addedTitles = addedTitles,
+                removedCount = removedCount,
+                pendingTasks = payload.pendingTasks
+            )
+        }
+    }
 
     suspend fun executeClientDownloadTask(
         task: ClientDownloadTaskDto,

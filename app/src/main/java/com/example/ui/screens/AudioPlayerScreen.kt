@@ -1,13 +1,7 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -48,6 +42,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -86,6 +81,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,9 +89,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.util.lerp
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -121,12 +123,11 @@ import kotlin.math.roundToInt
 import com.example.ui.components.AnimatedAudioWave
 import com.example.ui.components.AppMotionSpec
 import com.example.ui.components.BookCoverCard
+import com.example.ui.components.PlayerSharedElements
+import com.example.ui.components.playerMotionScale
 import com.example.ui.components.SlidingSegmentedControl
-import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.pressScaleFeedback
 import com.example.ui.components.rememberCoverAdaptiveTheme
-import com.example.ui.components.rememberSecondaryEntranceDriver
-import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.MewcpBellGold
 import com.example.ui.theme.MewcpWarmWood
 import com.example.ui.theme.TomatoRed
@@ -135,24 +136,25 @@ import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun AudioPlayerScreen(
+internal fun AudioPlayerScreen(
     controller: TtsPlaybackController,
     onCollapse: () -> Unit,
+    sharedElements: PlayerSharedElements? = null,
     onQuickSynthAudio: ((bookId: String, chapterIndex: Int) -> Unit)? = null,
     onViewOriginalText: (bookId: String, chapterIndex: Int, paragraphIndex: Int) -> Unit
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val adaptiveTheme = rememberCoverAdaptiveTheme(state.coverUrl, state.coverColorSeed)
-    val entrance = rememberSecondaryEntranceDriver()
+    val motionScale = playerMotionScale()
     val coroutineScope = rememberCoroutineScope()
 
-    var showFollowAlongLyrics by remember { mutableStateOf(false) }
+    var showFollowAlongLyrics by rememberSaveable(state.bookId) { mutableStateOf(false) }
     var showVoiceSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showTimerSheet by remember { mutableStateOf(false) }
     var showChapterSheet by remember { mutableStateOf(false) }
-    var bookChapters by remember { mutableStateOf<List<ChapterEntity>>(emptyList()) }
-    var chapterCraftInfo by remember { mutableStateOf(ChapterCraftInfo()) }
+    var bookChapters by remember(state.bookId) { mutableStateOf<List<ChapterEntity>>(emptyList()) }
+    var chapterCraftInfo by remember(state.bookId, state.chapterIndex) { mutableStateOf(ChapterCraftInfo()) }
     var isCheckingCraftInfo by remember { mutableStateOf(false) }
     var isDownloadingCraftAudio by remember { mutableStateOf(false) }
     var craftActionError by remember { mutableStateOf<String?>(null) }
@@ -201,12 +203,11 @@ fun AudioPlayerScreen(
             IconButton(
                 onClick = onCollapse,
                 modifier = Modifier
-                    .menuButtonMotion(entrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
                     .testTag("player_collapse_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.KeyboardArrowDown,
-                    contentDescription = "收起到悬浮小圆球",
+                    contentDescription = "收起播放器",
                     tint = Color.White,
                     modifier = Modifier.size(30.dp)
                 )
@@ -221,7 +222,7 @@ fun AudioPlayerScreen(
                     items = listOf("封面", "跟读"),
                     selectedIndex = if (showFollowAlongLyrics) 1 else 0,
                     onSelect = { showFollowAlongLyrics = (it == 1) },
-                    height = 36.dp,
+                    height = 54.dp,
                     outerPadding = 3.dp,
                     cornerRadius = 18.dp,
                     containerColor = Color.White.copy(alpha = 0.14f),
@@ -229,9 +230,9 @@ fun AudioPlayerScreen(
                     selectedTextColor = Color.White,
                     unselectedTextColor = Color.White.copy(alpha = 0.68f),
                     itemTestTags = listOf("player_mode_cover", "player_mode_lyrics"),
+                    exposeTabSelection = true,
                     modifier = Modifier
                         .width(148.dp)
-                        .menuButtonMotion(entrance, index = 1, slideOffsetDp = 8.dp)
                 )
             }
 
@@ -239,7 +240,6 @@ fun AudioPlayerScreen(
                 IconButton(
                     onClick = { onQuickSynthAudio(state.bookId, state.chapterIndex) },
                     modifier = Modifier
-                        .menuButtonMotion(entrance, index = 3, slideOffsetDp = 8.dp, pressedScale = 0.88f)
                         .testTag("player_quick_synth_button")
                 ) {
                     Icon(
@@ -257,7 +257,6 @@ fun AudioPlayerScreen(
                     onCollapse()
                 },
                 modifier = Modifier
-                    .menuButtonMotion(entrance, index = 4, slideOffsetDp = 8.dp, pressedScale = 0.88f)
                     .testTag("player_stop_dismiss_button")
             ) {
                 Icon(
@@ -269,35 +268,28 @@ fun AudioPlayerScreen(
             }
         }
 
-        // 2. Center Stage: Tomato Cover View OR Full-Screen Follow-Along Lyrics View
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .staggeredMenuEntrance(entrance, index = 2, slideOffsetDp = 16.dp, scaleFrom = 0.95f)
-        ) {
-            AnimatedContent(
-                targetState = showFollowAlongLyrics,
-                transitionSpec = {
-                    fadeIn(tween(240)) togetherWith fadeOut(tween(200))
-                },
-                label = "tomatoPlayerCenterStage"
-            ) { lyricsMode ->
-                if (!lyricsMode) {
-                    TomatoCoverCenterStage(
-                        state = state,
-                        accentColor = adaptiveTheme.accentColor,
-                        onOpenVoicePicker = { showVoiceSheet = true },
-                        onOpenLyrics = { showFollowAlongLyrics = true }
-                    )
-                } else {
-                    TomatoFollowAlongLyricsStage(
-                        state = state,
-                        accentColor = adaptiveTheme.accentColor,
-                        onJumpParagraph = { controller.jumpToParagraph(it) },
-                        onBackToCover = { showFollowAlongLyrics = false }
-                    )
-                }
+        Column(Modifier.weight(1f).fillMaxWidth()) {
+            PlayerIdentity(
+                state = state,
+                lyrics = showFollowAlongLyrics,
+                sharedElements = sharedElements
+            )
+            if (showFollowAlongLyrics) {
+                TomatoFollowAlongLyricsStage(
+                    state = state,
+                    accentColor = adaptiveTheme.accentColor,
+                    onJumpParagraph = { controller.jumpToParagraph(it) },
+                    onBackToCover = { showFollowAlongLyrics = false },
+                    reducedMotion = motionScale < 1f
+                )
+            } else {
+                TomatoCoverCenterStage(
+                    state = state,
+                    accentColor = adaptiveTheme.accentColor,
+                    onOpenVoicePicker = { showVoiceSheet = true },
+                    onOpenLyrics = { showFollowAlongLyrics = true },
+                    reducedMotion = motionScale < 1f
+                )
             }
         }
 
@@ -482,7 +474,6 @@ fun AudioPlayerScreen(
             IconButton(
                 onClick = { controller.previousChapter() },
                 modifier = Modifier
-                    .menuButtonMotion(entrance, index = 4, slideOffsetDp = 10.dp, pressedScale = 0.88f)
                     .testTag("player_prev_chapter")
             ) {
                 Icon(
@@ -499,7 +490,6 @@ fun AudioPlayerScreen(
                     else controller.stepParagraph(-1)
                 },
                 modifier = Modifier
-                    .menuButtonMotion(entrance, index = 5, slideOffsetDp = 10.dp, pressedScale = 0.88f)
                     .testTag("player_prev_para")
             ) {
                 Icon(
@@ -518,38 +508,30 @@ fun AudioPlayerScreen(
                 shadowElevation = 10.dp,
                 modifier = Modifier
                     .size(68.dp)
-                    .menuButtonMotion(
-                        progressProvider = entrance,
-                        index = 6,
-                        slideOffsetDp = 12.dp,
-                        scaleFrom = 0.82f,
-                        pressedScale = 0.90f
-                    )
+                    .semantics {
+                        contentDescription = if (state.isPlaying) "暂停朗读" else "开始朗读"
+                        if (state.isBuffering) stateDescription = "正在缓冲"
+                    }
                     .testTag("player_play_pause_button")
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    AnimatedContent(
-                        targetState = state.isBuffering to state.isPlaying,
-                        transitionSpec = {
-                            (scaleIn(initialScale = 0.7f, animationSpec = tween(170)) + fadeIn(tween(140))) togetherWith
-                                (scaleOut(targetScale = 0.7f, animationSpec = tween(120)) + fadeOut(tween(120)))
-                        },
-                        label = "player_main_transport_icon"
-                    ) { (buffering, playing) ->
-                        if (buffering) {
-                            CircularProgressIndicator(
-                                color = adaptiveTheme.topColor,
-                                strokeWidth = 3.dp,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        } else {
-                            Icon(
-                                imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (playing) "暂停朗读" else "开始朗读",
-                                tint = adaptiveTheme.bottomColor,
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
+                    if (state.isBuffering && motionScale >= 1f) {
+                        CircularProgressIndicator(
+                            color = adaptiveTheme.topColor,
+                            strokeWidth = 3.dp,
+                            modifier = Modifier.size(28.dp).clearAndSetSemantics {}
+                        )
+                    } else {
+                        Icon(
+                            imageVector = when {
+                                state.isBuffering -> Icons.Filled.HourglassEmpty
+                                state.isPlaying -> Icons.Filled.Pause
+                                else -> Icons.Filled.PlayArrow
+                            },
+                            contentDescription = null,
+                            tint = adaptiveTheme.bottomColor,
+                            modifier = Modifier.size(36.dp)
+                        )
                     }
                 }
             }
@@ -560,7 +542,6 @@ fun AudioPlayerScreen(
                     else controller.stepParagraph(1)
                 },
                 modifier = Modifier
-                    .menuButtonMotion(entrance, index = 7, slideOffsetDp = 10.dp, pressedScale = 0.88f)
                     .testTag("player_next_para")
             ) {
                 Icon(
@@ -574,7 +555,6 @@ fun AudioPlayerScreen(
             IconButton(
                 onClick = { controller.nextChapter() },
                 modifier = Modifier
-                    .menuButtonMotion(entrance, index = 8, slideOffsetDp = 10.dp, pressedScale = 0.88f)
                     .testTag("player_next_chapter")
             ) {
                 Icon(
@@ -603,7 +583,6 @@ fun AudioPlayerScreen(
                 accentColor = adaptiveTheme.accentColor,
                 onClick = { showChapterSheet = true },
                 testTag = "player_toc_button",
-                modifier = Modifier.menuButtonMotion(entrance, index = 7, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
             TomatoUtilityButton(
                 icon = Icons.Filled.Speed,
@@ -612,7 +591,6 @@ fun AudioPlayerScreen(
                 accentColor = adaptiveTheme.accentColor,
                 onClick = { showSpeedSheet = true },
                 testTag = "player_speed_button",
-                modifier = Modifier.menuButtonMotion(entrance, index = 8, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
             TomatoUtilityButton(
                 icon = Icons.Filled.RecordVoiceOver,
@@ -621,7 +599,6 @@ fun AudioPlayerScreen(
                 accentColor = adaptiveTheme.accentColor,
                 onClick = { showVoiceSheet = true },
                 testTag = "player_voice_button",
-                modifier = Modifier.menuButtonMotion(entrance, index = 9, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
             val timerLabel = when {
                 state.sleepTimerMode == SleepTimerMode.END_OF_CHAPTER -> "播完本章"
@@ -639,7 +616,6 @@ fun AudioPlayerScreen(
                 accentColor = adaptiveTheme.accentColor,
                 onClick = { showTimerSheet = true },
                 testTag = "player_timer_button",
-                modifier = Modifier.menuButtonMotion(entrance, index = 10, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
             TomatoUtilityButton(
                 icon = Icons.AutoMirrored.Filled.MenuBook,
@@ -652,7 +628,6 @@ fun AudioPlayerScreen(
                     }
                 },
                 testTag = "player_view_original_button",
-                modifier = Modifier.menuButtonMotion(entrance, index = 11, slideOffsetDp = 12.dp, pressedScale = 0.90f)
             )
         }
     }
@@ -782,114 +757,88 @@ fun AudioPlayerScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PlayerModeChip(
-    text: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    testTag: String,
-    modifier: Modifier = Modifier
+private fun PlayerIdentity(
+    state: AudioPlaybackState,
+    lyrics: Boolean,
+    sharedElements: PlayerSharedElements?
 ) {
-    Box(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(15.dp))
-            .background(if (selected) Color.White.copy(alpha = 0.24f) else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 6.dp)
-            .testTag(testTag),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = text,
-            color = if (selected) Color.White else Color.White.copy(alpha = 0.65f),
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+    val fraction = animateFloatAsState(
+        if (lyrics) 1f else 0f,
+        tween(250, easing = AppMotionSpec.STANDARD_EASING),
+        label = "player identity"
+    )
+    val image = sharedElements?.cover(Modifier, state.bookId) ?: Modifier
+    val title = sharedElements?.title(Modifier, state.bookId) ?: Modifier
+    val allowMarquee = playerMotionScale() >= 1f
+    Layout(
+        modifier = Modifier.fillMaxWidth(),
+        content = {
+            BookCoverCard(
+                state.bookTitle.ifBlank { "喵CP阅读" },
+                state.bookAuthor,
+                state.coverUrl,
+                state.coverColorSeed,
+                modifier = image.testTag("player_book_artwork").clearAndSetSemantics {},
+                showShadow = false,
+                cornerRadius = 12.dp,
+                preserveAspectRatio = false
+            )
+            Text(
+                state.bookTitle.ifBlank { "未在播放" },
+                modifier = title.then(if (allowMarquee) Modifier.basicMarquee(initialDelayMillis = 1200) else Modifier)
+                    .testTag("player_book_title"),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    ) { children, constraints ->
+        val progress = fraction.value
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val hero = minOf(184.dp.roundToPx(), width, ((height - minOf(height / 2, 138.dp.roundToPx())) * 0.66f).roundToInt())
+        val thumbnail = minOf(42.dp.roundToPx(), width, (height * 0.75f).roundToInt())
+        val artWidth = lerp(hero, thumbnail, progress)
+        val artHeight = (artWidth / 0.75f).roundToInt().coerceAtMost(height)
+        val art = children[0].measure(Constraints.fixed(artWidth, artHeight))
+        val compactX = thumbnail + 10.dp.roundToPx()
+        val name = children[1].measure(
+            Constraints(maxWidth = lerp(width, (width - compactX).coerceAtLeast(0), progress), maxHeight = height)
         )
+        val heroTitleY = (hero / 0.75f).roundToInt() + 8.dp.roundToPx()
+        val compactHeight = maxOf((thumbnail / 0.75f).roundToInt(), name.height)
+        val headerHeight = lerp(heroTitleY + name.height + 4.dp.roundToPx(), compactHeight, progress).coerceAtMost(height)
+        layout(width, headerHeight) {
+            art.placeRelative(lerp((width - hero) / 2, 0, progress), 0)
+            name.placeRelative(
+                lerp((width - name.width) / 2, compactX, progress),
+                lerp(heroTitleY, (compactHeight - name.height) / 2, progress)
+            )
+        }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TomatoCoverCenterStage(
     state: AudioPlaybackState,
     accentColor: Color,
     onOpenVoicePicker: () -> Unit,
-    onOpenLyrics: () -> Unit
+    onOpenLyrics: () -> Unit,
+    reducedMotion: Boolean
 ) {
-    val coverScale by animateFloatAsState(
-        targetValue = if (state.isPlaying) 1.0f else 0.92f,
-        animationSpec = AppMotionSpec.SPRING_GENTLE,
-        label = "player_cover_scale"
-    )
-    val haloAlpha by animateFloatAsState(
-        targetValue = if (state.isPlaying) 0.22f else 0.08f,
-        animationSpec = tween(320),
-        label = "player_cover_halo_alpha"
-    )
-
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(vertical = 8.dp),
+        modifier = Modifier.fillMaxSize().padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceEvenly
     ) {
-        // Elevated 3:4 Tomato Book Cover with play-state breathing & chapter transition
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.graphicsLayer {
-                scaleX = coverScale
-                scaleY = coverScale
-            }
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(width = 194.dp, height = 258.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(accentColor.copy(alpha = haloAlpha))
-            )
-            AnimatedContent(
-                targetState = "${state.bookId}_${state.chapterIndex}",
-                transitionSpec = {
-                    (fadeIn(tween(240)) + scaleIn(initialScale = 0.95f, animationSpec = tween(240))) togetherWith
-                        (fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)))
-                },
-                label = "player_cover_transition"
-            ) { _ ->
-                BookCoverCard(
-                    title = state.bookTitle.ifBlank { "喵CP阅读" },
-                    author = state.bookAuthor,
-                    coverUrl = state.coverUrl,
-                    colorSeed = state.coverColorSeed,
-                    modifier = Modifier
-                        .width(184.dp)
-                        .shadow(22.dp, RoundedCornerShape(14.dp))
-                        .border(
-                            width = 1.dp,
-                            color = Color.White.copy(alpha = 0.22f),
-                            shape = RoundedCornerShape(14.dp)
-                        )
-                )
-            }
-        }
-
-        // Book Title, Chapter Subtitle & Tappable Voice Pill
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(
-                text = state.bookTitle.ifBlank { "未在播放" },
-                color = Color.White,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                modifier = Modifier
-                    .padding(horizontal = 12.dp)
-                    .basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 1200)
-            )
-            Spacer(Modifier.height(4.dp))
             Text(
                 text = buildString {
                     if (state.bookAuthor.isNotBlank()) append("${state.bookAuthor} · ")
@@ -922,14 +871,14 @@ private fun TomatoCoverCenterStage(
                 },
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
-                    .pressScaleFeedback(pressedScale = 0.94f)
+                    .pressScaleFeedback(enabled = !reducedMotion, pressedScale = 0.94f)
                     .testTag("player_voice_pill")
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (state.isPlaying) {
+                    if (state.isPlaying && !reducedMotion) {
                         AnimatedAudioWave(
                             isPlaying = true,
                             barColor = accentColor,
@@ -1039,14 +988,17 @@ private fun TomatoFollowAlongLyricsStage(
     state: AudioPlaybackState,
     accentColor: Color,
     onJumpParagraph: (Int) -> Unit,
-    onBackToCover: () -> Unit
+    onBackToCover: () -> Unit,
+    reducedMotion: Boolean
 ) {
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (state.currentParagraphIndex - 2).coerceIn(0, state.paragraphs.lastIndex.coerceAtLeast(0))
+    )
 
-    LaunchedEffect(state.currentParagraphIndex, state.chapterIndex) {
+    LaunchedEffect(state.bookId, state.currentParagraphIndex, state.chapterIndex, state.paragraphs.size, reducedMotion) {
         if (state.paragraphs.isNotEmpty()) {
-            val target = (state.currentParagraphIndex - 2).coerceAtLeast(0)
-            listState.animateScrollToItem(target)
+            val target = (state.currentParagraphIndex - 2).coerceIn(0, state.paragraphs.lastIndex)
+            if (reducedMotion) listState.scrollToItem(target) else listState.animateScrollToItem(target)
         }
     }
 
@@ -1060,7 +1012,7 @@ private fun TomatoFollowAlongLyricsStage(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = state.chapterTitle.ifBlank { state.bookTitle },
+                    text = state.chapterTitle.ifBlank { "准备就绪" },
                     color = Color.White,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,

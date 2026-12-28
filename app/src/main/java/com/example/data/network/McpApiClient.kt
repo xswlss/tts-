@@ -333,7 +333,7 @@ class McpApiClient(
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private fun buildRequest(
+    internal fun buildRequest(
         baseUrl: String,
         path: String,
         deviceId: String = "",

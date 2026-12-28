@@ -27,9 +27,39 @@ function generateDeviceToken(): string {
   return `dev_${crypto.randomBytes(24).toString("base64url")}`;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readStoreTable<T>(data: Record<string, unknown>, name: string): Record<string, T> {
+  const value = data[name];
+  if (value == null) return {};
+  if (!isRecord(value)) throw new Error("Invalid store table: " + name);
+  return value as Record<string, T>;
+}
+
+export function deviceBookId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const id = value.trim();
+  return id && !Object.hasOwn(Object.prototype, id) ? id : undefined;
+}
+
+function deviceText(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function deviceNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function deviceNullableText(value: unknown, fallback: string | null = null): string | null {
+  return typeof value === "string" || value === null ? value : fallback;
+}
+
 export class JsonStore {
   private readonly storePath: string;
   private data: PersistedStoreData;
+  private writeBlocked: Error | undefined;
   private readonly events = new EventEmitter();
 
   constructor(dataDir: string) {
@@ -40,32 +70,37 @@ export class JsonStore {
   }
 
   private load(): PersistedStoreData {
-    if (!fs.existsSync(this.storePath)) {
-      return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {}, chapterAudio: {} };
-    }
+    let raw: string;
     try {
-      const raw = fs.readFileSync(this.storePath, "utf-8");
-      const parsed = JSON.parse(raw) as Partial<PersistedStoreData>;
-      const books = parsed.books ?? {};
-      const chapterAudio = parsed.chapterAudio ?? {};
+      raw = fs.readFileSync(this.storePath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {}, chapterAudio: {} };
+      }
+      throw new Error(`Cannot read store at ${this.storePath}`, { cause: err });
+    }
+
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!isRecord(parsed)) throw new Error("Expected an object");
+      const books = readStoreTable<BookRecord>(parsed, "books");
+      const chapterAudio = readStoreTable<Record<number, ChapterAudioRecord>>(parsed, "chapterAudio");
       for (const b of Object.values(books)) {
+        if (!isRecord(b)) throw new Error("Invalid book record");
         this.normalizeBookIntegers(b);
-        if (!b.updatedAt) {
-          b.updatedAt = b.lastReadTime || Date.now();
-        }
         const audioMap = chapterAudio[b.id];
         b.audioChaptersCount = audioMap ? Object.keys(audioMap).length : (b.audioChaptersCount ?? 0);
       }
       return {
         revision: Number(parsed.revision) || 1,
         books,
-        deletedBookIds: parsed.deletedBookIds ?? {},
-        downloadTasks: parsed.downloadTasks ?? {},
-        devices: parsed.devices ?? {},
+        deletedBookIds: readStoreTable<number>(parsed, "deletedBookIds"),
+        downloadTasks: readStoreTable<ClientDownloadTask>(parsed, "downloadTasks"),
+        devices: readStoreTable<DeviceRecord>(parsed, "devices"),
         chapterAudio,
       };
-    } catch {
-      return { revision: 1, books: {}, deletedBookIds: {}, downloadTasks: {}, devices: {}, chapterAudio: {} };
+    } catch (err) {
+      throw new Error(`Cannot load store at ${this.storePath}. Existing data preserved.`, { cause: err });
     }
   }
 
@@ -85,10 +120,38 @@ export class JsonStore {
   }
 
   private save(reason?: string, meta?: { bookId?: string; taskId?: string; deviceId?: string }): void {
-    this.data.revision = (this.data.revision || 0) + 1;
-    const tmp = `${this.storePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { encoding: "utf-8", mode: 0o600 });
-    fs.renameSync(tmp, this.storePath);
+    if (this.writeBlocked) throw this.writeBlocked;
+    const revision = this.data.revision + 1;
+    const tmp = `${this.storePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    let tempCreated = false;
+    try {
+      const fd = fs.openSync(tmp, "wx", 0o600);
+      tempCreated = true;
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ ...this.data, revision }, null, 2), "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, this.storePath);
+    } catch (err) {
+      if (tempCreated) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch (cleanupError) {
+          console.error("[Store] Failed to remove temporary store file:", cleanupError);
+        }
+      }
+      try {
+        this.data = this.load();
+      } catch (reloadError) {
+        this.writeBlocked = new Error("Store writes disabled until restart because the last committed data could not be loaded", {
+          cause: reloadError,
+        });
+      }
+      throw err;
+    }
+    this.data.revision = revision;
 
     if (reason) {
       const evt: StoreChangeEvent = {
@@ -137,6 +200,40 @@ export class JsonStore {
 
   getBook(id: string): BookRecord | undefined {
     return this.data.books[id];
+  }
+
+  readDeviceBook(input: unknown): BookRecord | undefined {
+    if (!isRecord(input)) return undefined;
+    const id = deviceBookId(input.id) ?? "";
+    const existing = id ? this.getBook(id) : undefined;
+    const cover = deviceText(input.coverUrl).trim();
+    const incomingTags = input.aiTags;
+    // Devices send metadata and progress. The server assigns its own storage paths and audio counts.
+    return {
+      id,
+      title: deviceText(input.title),
+      author: deviceText(input.author, existing?.author),
+      description: deviceText(input.description, existing?.description),
+      category: deviceText(input.category, existing?.category),
+      sourceType: deviceText(input.sourceType, existing?.sourceType ?? "LOCAL_TXT"),
+      sourceId: deviceNullableText(input.sourceId, existing?.sourceId),
+      remoteBookUrl: deviceNullableText(input.remoteBookUrl, existing?.remoteBookUrl),
+      coverUrl: /^(https?:\/\/|\/api\/)/i.test(cover) ? cover : null,
+      totalWordCount: deviceNumber(input.totalWordCount, existing?.totalWordCount),
+      totalChapters: deviceNumber(input.totalChapters, existing?.totalChapters),
+      currentChapterIndex: deviceNumber(input.currentChapterIndex, existing?.currentChapterIndex),
+      currentParagraphIndex: deviceNumber(input.currentParagraphIndex, existing?.currentParagraphIndex),
+      scrollOffset: deviceNumber(input.scrollOffset, existing?.scrollOffset),
+      lastReadTime: deviceNumber(input.lastReadTime),
+      updatedAt: deviceNumber(input.updatedAt),
+      aiTags: Array.isArray(incomingTags)
+        ? incomingTags.filter((tag): tag is string => typeof tag === "string")
+        : existing?.aiTags ?? [],
+      aiReviewSummary: deviceText(input.aiReviewSummary, existing?.aiReviewSummary),
+      aiWarningNotes: deviceText(input.aiWarningNotes, existing?.aiWarningNotes),
+      aiRating: deviceNumber(input.aiRating, existing?.aiRating),
+      aiUpdatedAt: deviceNumber(input.aiUpdatedAt),
+    };
   }
 
   setBookCloudPaths(bookId: string, cloudFilePath?: string, cloudChaptersJsonPath?: string): void {
@@ -201,9 +298,10 @@ export class JsonStore {
           (book.aiReviewSummary?.length ?? 0) > 0 ||
           (book.aiWarningNotes?.length ?? 0) > 0);
       const mergedLocalFile = book.localFilePath ?? existing.localFilePath;
+      const mergedChaptersJson = book.chaptersJsonPath ?? existing.chaptersJsonPath;
       const mergedCloudFile = book.cloudFilePath ?? existing.cloudFilePath;
       const mergedCloudChapters = book.cloudChaptersJsonPath ?? existing.cloudChaptersJsonPath;
-      const serverOwnsContent = Boolean(mergedLocalFile || mergedCloudFile || mergedCloudChapters);
+      const serverOwnsContent = Boolean(mergedLocalFile || mergedChaptersJson || mergedCloudFile || mergedCloudChapters);
       const rawSourceType = serverOwnsContent ? existing.sourceType : book.sourceType;
       const normalizedSourceType =
         serverOwnsContent && (rawSourceType === "LOCAL_TXT" || rawSourceType === "LOCAL_EPUB")
@@ -232,7 +330,7 @@ export class JsonStore {
         cloudCoverPath: book.cloudCoverPath ?? existing.cloudCoverPath,
         coverMimeType: book.coverMimeType ?? existing.coverMimeType,
         localFilePath: mergedLocalFile,
-        chaptersJsonPath: book.chaptersJsonPath ?? existing.chaptersJsonPath,
+        chaptersJsonPath: mergedChaptersJson,
         cloudFilePath: mergedCloudFile,
         cloudChaptersJsonPath: mergedCloudChapters,
         sourceType: normalizedSourceType,

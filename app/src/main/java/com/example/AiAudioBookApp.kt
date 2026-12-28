@@ -16,6 +16,8 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.ChapterContentFingerprint
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.network.McpApiClient
+import com.example.data.research.ResearchStore
+import java.io.File
 import com.example.data.repository.BookRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +48,10 @@ class AiAudioBookApp : Application() {
 
     lateinit var multiVoiceOrchestrator: MultiVoiceOrchestrator
         private set
+
+    internal val researchStore by lazy {
+        ResearchStore(File(noBackupFilesDir, "research"), mcpApiClient.gson)
+    }
 
     val agentConfigStore: AgentConfigStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         AgentConfigStore(this)

@@ -154,7 +154,7 @@ class BookCoverAndAntiPollutionUnitTest {
     }
 
     @Test
-    fun configMigration_upgradesV4DefaultPromptsToV5CoverAwarePrompts() {
+    fun configMigration_replacesV4DefaultsWithCurrentPrompts() {
         val v4Config = DeepSeekAgentConfig(
             configVersion = 4,
             useDeepSeekSearchApi = false,
@@ -168,7 +168,7 @@ class BookCoverAndAntiPollutionUnitTest {
         assertTrue("Pre-v6 config should enable DeepSeek Search API by default", migrated.useDeepSeekSearchApi)
         assertNotNull(migrated.prompts.bookSearchPrompt)
         assertTrue(migrated.prompts.bookSearchPrompt.contains("search_book_cover"))
-        assertTrue(migrated.prompts.toolRulesPrompt.contains("17 项"))
+        assertEquals(AgentPromptDefaults.TOOL_AND_SERVER_RULES, migrated.prompts.toolRulesPrompt)
     }
 
     @Test

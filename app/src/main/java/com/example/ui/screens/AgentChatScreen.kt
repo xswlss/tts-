@@ -4,17 +4,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -88,17 +82,19 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -118,16 +114,11 @@ import com.example.agent.AgentUiMessage
 import com.example.agent.LlmProviderRegistry
 import com.example.ui.components.AnimatedExpandChevron
 import com.example.ui.components.AppMotionSpec
-import com.example.ui.components.bubbleEnterMotion
-import com.example.ui.components.menuButtonMotion
 import com.example.ui.components.pressScaleFeedback
-import com.example.ui.components.rememberSecondaryEntranceDriver
-import com.example.ui.components.staggeredMenuEntrance
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.MewcpBellGold
 import com.example.ui.theme.MewcpMidnightBlue
 import com.example.ui.theme.MewcpWarmWood
-import com.example.ui.theme.TomatoGradientBrush
 import com.example.ui.theme.TomatoRed
 import com.example.ui.viewmodel.AgentViewModel
 import com.google.gson.JsonParser
@@ -144,21 +135,23 @@ import java.util.concurrent.TimeUnit
 fun AgentChatScreen(
     viewModel: AgentViewModel,
     onBack: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenResearch: () -> Unit
 ) {
     val cfg by viewModel.config.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
+    val activeSessionId by viewModel.activeSessionId.collectAsStateWithLifecycle()
     val isRunning by viewModel.isRunning.collectAsStateWithLifecycle()
     val liveSnapshot by viewModel.liveSnapshot.collectAsStateWithLifecycle()
     val toastMsg by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val pendingDraft by viewModel.pendingDraft.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    val listState = rememberLazyListState()
-    val entrance = rememberSecondaryEntranceDriver()
+    val listState = key(activeSessionId) { rememberLazyListState() }
+    val showLatest by remember(listState) { derivedStateOf { listState.canScrollBackward } }
     val coroutineScope = rememberCoroutineScope()
-    val density = LocalDensity.current
     val view = LocalView.current
 
     // Ensure IME insets resize cleanly across all Android versions & OEM ROMs while on Chat screen
@@ -174,7 +167,12 @@ fun AgentChatScreen(
         }
     }
 
-    var inputText by remember { mutableStateOf("") }
+    var inputText by rememberSaveable(activeSessionId) { mutableStateOf("") }
+    LaunchedEffect(pendingDraft) {
+        val draft = pendingDraft ?: return@LaunchedEffect
+        inputText = if (inputText.isBlank()) draft else "$inputText\n\n$draft"
+        viewModel.consumePendingDraft(draft)
+    }
     var showSessionsDialog by remember { mutableStateOf(false) }
 
     // Self-contained API Balance lookup state (Chat UI only)
@@ -189,7 +187,7 @@ fun AgentChatScreen(
             .build()
     }
 
-    val messages = activeSession?.messages.orEmpty()
+    val messages = activeSession?.takeIf { it.id == activeSessionId }?.messages.orEmpty()
     val activeProvider = remember(cfg.providerId) { LlmProviderRegistry.findById(cfg.providerId) }
     val activePresetName = remember(cfg.prompts.activePresetId, cfg.customPresets) {
         (AgentPromptDefaults.builtInPresets + cfg.customPresets)
@@ -256,26 +254,6 @@ fun AgentChatScreen(
         }
     }
 
-    // Smooth auto-scroll on new messages, tool steps, and streaming text chunks (bucketed every 48 chars)
-    val streamScrollBucket = ((liveSnapshot?.assistantText?.length ?: 0) + (liveSnapshot?.reasoningText?.length ?: 0)) / 48
-    LaunchedEffect(messages.size, liveSnapshot?.toolTraces?.size, liveSnapshot?.statusLine, streamScrollBucket) {
-        val totalItems = messages.size + (if (isRunning) 1 else 0)
-        if (totalItems > 0) {
-            listState.scrollToItem((totalItems - 1).coerceAtLeast(0))
-        }
-    }
-
-    // Auto-scroll to latest message whenever the IME keyboard opens or changes height
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
-    LaunchedEffect(imeBottomPx) {
-        if (imeBottomPx > 0) {
-            val totalItems = messages.size + (if (isRunning) 1 else 0)
-            if (totalItems > 0) {
-                listState.scrollToItem((totalItems - 1).coerceAtLeast(0))
-            }
-        }
-    }
-
     val modelBadge = LlmProviderRegistry.formatModelBadge(cfg.providerId, cfg.model)
     val modeSuffix = if (activeProvider.supportsThinkingToggle) {
         if (cfg.thinkingEnabled) "(思考)" else "(极速)"
@@ -298,13 +276,13 @@ fun AgentChatScreen(
                 title = {
                     Column {
                         Text(
-                            text = "喵CP 找书猫娘",
+                            text = "找书对话",
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "$activePresetName · ${if (prefs.isCloudApproved) "VPS在线" else "仅本地"}",
+                            text = "$activePresetName · ${if (prefs.isCloudApproved) "已授权云端" else "仅本地"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -314,34 +292,29 @@ fun AgentChatScreen(
                 },
                 navigationIcon = {
                     IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.menuButtonMotion(entrance, index = 0, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                        onClick = onBack
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
                 actions = {
                     IconButton(
-                        onClick = { showSessionsDialog = true },
-                        modifier = Modifier.menuButtonMotion(entrance, index = 1, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                        onClick = { showSessionsDialog = true }
                     ) {
                         Icon(Icons.Filled.Forum, contentDescription = "会话列表")
                     }
                     IconButton(
-                        onClick = { viewModel.createNewSession() },
-                        modifier = Modifier.menuButtonMotion(entrance, index = 2, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                        onClick = { viewModel.createNewSession() }
                     ) {
                         Icon(Icons.Filled.AddComment, contentDescription = "新建对话")
                     }
                     IconButton(
-                        onClick = { viewModel.clearCurrentSession() },
-                        modifier = Modifier.menuButtonMotion(entrance, index = 3, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                        onClick = { viewModel.clearCurrentSession() }
                     ) {
                         Icon(Icons.Filled.DeleteSweep, contentDescription = "清空对话")
                     }
                     IconButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.menuButtonMotion(entrance, index = 4, slideOffsetDp = 8.dp, pressedScale = 0.88f)
+                        onClick = onOpenSettings
                     ) {
                         Icon(Icons.Filled.Tune, contentDescription = "多模型与提示词设置", tint = TomatoRed)
                     }
@@ -370,59 +343,44 @@ fun AgentChatScreen(
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
-                        placeholder = { Text("发书名或网址，小喵全网找书/换源/爬书/入库...") },
+                        placeholder = { Text("输入书名、作者或想核对的来源") },
                         minLines = 1,
-                        maxLines = 6,
+                        maxLines = 5,
                         shape = RoundedCornerShape(22.dp),
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.width(8.dp))
-                    AnimatedContent(
-                        targetState = isRunning,
-                        transitionSpec = {
-                            (scaleIn(initialScale = 0.72f, animationSpec = tween(160)) + fadeIn(tween(140))) togetherWith
-                                (scaleOut(targetScale = 0.72f, animationSpec = tween(120)) + fadeOut(tween(120)))
+                    val canSend = inputText.isNotBlank()
+                    Surface(
+                        onClick = {
+                            if (isRunning) {
+                                viewModel.stopRunning()
+                            } else if (canSend) {
+                                val toSend = inputText
+                                inputText = ""
+                                viewModel.sendMessage(toSend)
+                            }
                         },
-                        label = "chat_send_stop_button"
-                    ) { running ->
-                        if (running) {
-                            Surface(
-                                onClick = { viewModel.stopRunning() },
-                                shape = CircleShape,
-                                color = Color(0xFFD32F2F),
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .pressScaleFeedback(pressedScale = 0.88f)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Filled.Stop, contentDescription = "停止生成", tint = Color.White)
-                                }
-                            }
-                        } else {
-                            val canSend = inputText.isNotBlank()
-                            Surface(
-                                onClick = {
-                                    if (canSend) {
-                                        val toSend = inputText
-                                        inputText = ""
-                                        viewModel.sendMessage(toSend)
-                                    }
+                        enabled = isRunning || canSend,
+                        shape = CircleShape,
+                        color = when {
+                            isRunning -> MaterialTheme.colorScheme.error
+                            canSend -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isRunning) Icons.Filled.Stop else Icons.AutoMirrored.Filled.Send,
+                                contentDescription = if (isRunning) "停止当前回复" else "发送",
+                                tint = when {
+                                    isRunning -> MaterialTheme.colorScheme.onError
+                                    canSend -> MaterialTheme.colorScheme.onPrimary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                shape = CircleShape,
-                                color = if (canSend) TomatoRed else MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .pressScaleFeedback(enabled = canSend, pressedScale = 0.88f)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = "发送",
-                                        tint = if (canSend) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
                 }
@@ -502,6 +460,10 @@ fun AgentChatScreen(
                 }
             }
 
+            TextButton(onClick = onOpenResearch, modifier = Modifier.align(Alignment.End).padding(end = 12.dp)) {
+                Text("深度研究")
+            }
+
             // Setup banner when active provider API Key is missing
             if (!cfg.isConfigured) {
                 Surface(
@@ -529,9 +491,17 @@ fun AgentChatScreen(
                 }
             }
 
-            // Chat Messages List OR Empty Welcome Panel
+            if (showLatest) {
+                TextButton(
+                    onClick = { coroutineScope.launch { listState.scrollToItem(0) } },
+                    modifier = Modifier.align(Alignment.End).padding(end = 12.dp)
+                ) { Text("回到最新消息") }
+            }
+            // The newest item starts at the bottom. Stable message keys let the list
+            // preserve a reader's position as replies are streamed or inserted.
             LazyColumn(
                 state = listState,
+                reverseLayout = messages.isNotEmpty() || isRunning,
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
@@ -543,8 +513,7 @@ fun AgentChatScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 18.dp)
-                                .staggeredMenuEntrance(entrance, index = 2),
+                                .padding(top = 18.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
@@ -565,16 +534,15 @@ fun AgentChatScreen(
                                 )
                             }
                             Text(
-                                text = "找书猫娘就绪",
+                                text = "想找哪本书？",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
 
                             val quickPrompts = listOf(
-                                "查看我的书架",
-                                "全网搜《十日终焉》并抓前20章",
-                                "把新书同步到云盘",
-                                "给书架书籍生成 AI 简评"
+                                "按书名和作者核对版本",
+                                "比较两个公开书目来源",
+                                "查找书架里的同名书"
                             )
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -583,13 +551,14 @@ fun AgentChatScreen(
                                     .fillMaxWidth()
                                     .padding(top = 6.dp)
                             ) {
-                                quickPrompts.forEachIndexed { idx, prompt ->
+                                quickPrompts.forEach { prompt ->
                                     Surface(
-                                        onClick = { viewModel.sendMessage(prompt) },
+                                        onClick = {
+                                            inputText = if (inputText.isBlank()) prompt else "$inputText\n\n$prompt"
+                                        },
                                         shape = RoundedCornerShape(14.dp),
                                         color = MaterialTheme.colorScheme.surface,
-                                        shadowElevation = 1.dp,
-                                        modifier = Modifier.menuButtonMotion(entrance, index = 4 + idx, slideOffsetDp = 10.dp)
+                                        shadowElevation = 1.dp
                                     ) {
                                         Text(
                                             text = prompt,
@@ -602,13 +571,8 @@ fun AgentChatScreen(
                             }
                         }
                     }
-                } else {
-                    items(messages, key = { it.id }) { msg ->
-                        AgentMessageBubble(message = msg)
-                    }
                 }
 
-                // Live SSE streaming card (reasoning & tool traces default collapsed, click to expand)
                 if (isRunning) {
                     item(key = "live_agent_running") {
                         val snap = liveSnapshot
@@ -630,12 +594,18 @@ fun AgentChatScreen(
                                     )
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = snap?.statusLine?.ifBlank { "小喵正在处理中..." } ?: "小喵思考中...",
+                                        text = snap?.statusLine?.ifBlank { "正在回复…" } ?: "正在回复…",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = TomatoRed,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (snap != null && snap.assistantText.isNotBlank()) {
+                                    AgentMarkdownContent(
+                                        rawText = if (snap.isStreamingText) "${snap.assistantText}▍" else snap.assistantText,
+                                        selectable = false
                                     )
                                 }
                                 if (snap != null && snap.reasoningText.isNotBlank()) {
@@ -651,15 +621,12 @@ fun AgentChatScreen(
                                         blockKey = "live_tools"
                                     )
                                 }
-                                if (snap != null && snap.assistantText.isNotBlank()) {
-                                    AgentMarkdownContent(
-                                        rawText = if (snap.isStreamingText) "${snap.assistantText}▍" else snap.assistantText,
-                                        selectable = false
-                                    )
-                                }
                             }
                         }
                     }
+                }
+                items(messages.asReversed(), key = { it.id }) { msg ->
+                    AgentMessageBubble(message = msg)
                 }
             }
         }
@@ -914,9 +881,7 @@ private fun ApiBalanceDialog(
 private fun AgentMessageBubble(message: AgentUiMessage) {
     val isUser = message.role == "user"
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .bubbleEnterMotion(message.id),
+        modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
     ) {
         if (isUser) {
@@ -924,12 +889,12 @@ private fun AgentMessageBubble(message: AgentUiMessage) {
                 modifier = Modifier
                     .widthIn(max = 290.dp)
                     .clip(RoundedCornerShape(18.dp, 4.dp, 18.dp, 18.dp))
-                    .background(TomatoGradientBrush)
+                    .background(MaterialTheme.colorScheme.primaryContainer)
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
                 Text(
                     text = message.content,
-                    color = Color.White,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
                     style = MaterialTheme.typography.bodyMedium
                 )
             }
@@ -950,6 +915,12 @@ private fun AgentMessageBubble(message: AgentUiMessage) {
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (message.content.isNotBlank()) {
+                        AgentMarkdownContent(
+                            rawText = message.content,
+                            selectable = true
+                        )
+                    }
                     if (message.reasoning.isNotBlank()) {
                         ReasoningBlock(
                             reasoning = message.reasoning,
@@ -962,12 +933,7 @@ private fun AgentMessageBubble(message: AgentUiMessage) {
                             blockKey = "${message.id}_tools"
                         )
                     }
-                    if (message.content.isNotBlank()) {
-                        AgentMarkdownContent(
-                            rawText = message.content,
-                            selectable = true
-                        )
-                    }
+
                 }
             }
         }
@@ -981,7 +947,7 @@ private fun ReasoningBlock(
     isLive: Boolean = false
 ) {
     // Always collapsed by default; user taps to expand/collapse
-    var expanded by remember(blockKey) { mutableStateOf(false) }
+    var expanded by rememberSaveable(blockKey) { mutableStateOf(false) }
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -997,7 +963,7 @@ private fun ReasoningBlock(
                     text = if (isLive) {
                         "思考中（${reasoning.length} 字）"
                     } else {
-                        "深度思考过程（${reasoning.length} 字）"
+                        "回复说明"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
@@ -1016,8 +982,8 @@ private fun ReasoningBlock(
             }
             AnimatedVisibility(
                 visible = expanded,
-                enter = expandVertically(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)) + fadeIn(),
-                exit = shrinkVertically(tween(160)) + fadeOut()
+                enter = expandVertically(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)),
+                exit = shrinkVertically(tween(160))
             ) {
                 Text(
                     text = reasoning,
@@ -1037,7 +1003,7 @@ private fun ToolTracesPanel(
     blockKey: String
 ) {
     // Always collapsed by default; user taps to expand/collapse
-    var expanded by remember(blockKey) { mutableStateOf(false) }
+    var expanded by rememberSaveable(blockKey) { mutableStateOf(false) }
     val runningCount = traces.count { it.status == "running" }
     val errorCount = traces.count { it.status == "error" }
     val statusSuffix = when {
@@ -1085,8 +1051,8 @@ private fun ToolTracesPanel(
             }
             AnimatedVisibility(
                 visible = expanded,
-                enter = expandVertically(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)) + fadeIn(),
-                exit = shrinkVertically(tween(160)) + fadeOut()
+                enter = expandVertically(tween(200, easing = AppMotionSpec.EMPHASIZED_DECEL)),
+                exit = shrinkVertically(tween(160))
             ) {
                 Column(
                     modifier = Modifier.padding(top = 8.dp),
@@ -1128,17 +1094,14 @@ private fun ToolTracesPanel(
                                         text = t.argsSummary,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 if (t.resultPreview.isNotBlank()) {
                                     Text(
                                         text = t.resultPreview,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (t.status == "error") Color(0xFFD32F2F) else EmeraldOnline,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                        color = if (t.status == "error") MaterialTheme.colorScheme.error
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }

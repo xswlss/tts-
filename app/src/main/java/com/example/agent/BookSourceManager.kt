@@ -6,11 +6,17 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
+import com.google.re2j.Pattern
+import com.jayway.jsonpath.Configuration
+import com.jayway.jsonpath.JsonPath
+import com.jayway.jsonpath.spi.json.GsonJsonProvider
+import com.jayway.jsonpath.spi.mapper.GsonMappingProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import org.jsoup.helper.W3CDom
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.io.File
@@ -19,6 +25,12 @@ import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import javax.xml.XMLConstants
+import javax.xml.xpath.XPathConstants
+import javax.xml.xpath.XPathExpression
+import javax.xml.xpath.XPathFactory
+import org.w3c.dom.Node
+import org.w3c.dom.NodeList
 
 /**
  * Legado-compatible book source data models.
@@ -107,7 +119,8 @@ data class BookSourceSearchItem(
  * Pure, testable Legado rule parser & Jsoup evaluator supporting:
  * - Standard CSS selectors and `@css:` prefix
  * - Legado chained selectors (`class.item.0@tag.a.0@text`, `id.list@tag.dd`, `@href`, `@html`, `@textNodes`)
- * - Fallback alternatives (`||`)
+ * - JSONPath and XPath on lists and relative fields, without executable JavaScript rules
+ * - Quoted/bracket-aware fallback alternatives (`||`) and composition (`&&`)
  * - Regex post-processing (`##pattern##replacement` or `##pattern`)
  * - `exploreUrl` category/tag extraction (`玄幻::/sort/1/` and JSON array format)
  * - `searchUrl` template resolution (`{{key}}`, `{{page}}`, POST body & charset options)
@@ -115,6 +128,13 @@ data class BookSourceSearchItem(
 object LegadoRuleEngine {
 
     private val gson: Gson = Gson()
+    private const val MAX_RULE_LENGTH = 4_096
+    private const val MAX_RULE_TERMS = 24
+    private const val MAX_RESULT_NODES = 5_000
+    private const val MAX_BODY_CHARS = 4_000_000
+    private const val MAX_JSON_DEPTH = 64
+    private const val MAX_JSON_STRUCTURE = 100_000
+    private const val MAX_REGEX_LENGTH = 512
 
     fun parseSourcesJson(rawJson: String): List<LegadoBookSource> {
         val trimmed = rawJson.trim().removePrefix("\uFEFF")
@@ -274,10 +294,11 @@ object LegadoRuleEngine {
         baseUrl: String,
         source: LegadoBookSource,
         rule: LegadoRuleSearch?,
-        limit: Int = 15
+        limit: Int = 15,
+        rawBody: String? = null
     ): List<BookSourceSearchItem> {
         if (rule == null || rule.bookList.isNullOrBlank()) return emptyList()
-        val listElements = selectElements(doc, rule.bookList)
+        val listElements = selectRuleRows(doc, rawBody, rule.bookList)
         val out = mutableListOf<BookSourceSearchItem>()
         val seen = mutableSetOf<String>()
 
@@ -285,7 +306,7 @@ object LegadoRuleEngine {
             if (out.size >= limit) break
             val title = extractString(itemEl, rule.name, baseUrl).trim()
             val bookUrl = resolveUrl(baseUrl, extractString(itemEl, rule.bookUrl, baseUrl).trim())
-            if (title.isBlank() || !bookUrl.startsWith("http")) continue
+            if (title.isBlank() || !isHttpUrl(bookUrl)) continue
             if (!seen.add(bookUrl)) continue
 
             val author = extractString(itemEl, rule.author, baseUrl)
@@ -317,11 +338,12 @@ object LegadoRuleEngine {
     fun extractCatalogWithSource(
         doc: Document,
         baseUrl: String,
-        source: LegadoBookSource
+        source: LegadoBookSource,
+        rawBody: String? = null
     ): CatalogExtractResult? {
         val tocRule = source.ruleToc ?: return null
         val listRule = tocRule.chapterList?.takeIf { it.isNotBlank() } ?: return null
-        val nodes = selectElements(doc, listRule)
+        val nodes = selectRuleRows(doc, rawBody, listRule)
         if (nodes.isEmpty()) return null
 
         val chapters = mutableListOf<Map<String, String>>()
@@ -330,26 +352,26 @@ object LegadoRuleEngine {
             val chName = if (!tocRule.chapterName.isNullOrBlank()) {
                 extractString(node, tocRule.chapterName, baseUrl)
             } else {
-                node.text().trim()
+                node.html?.text()?.trim().orEmpty()
             }.trim()
             val rawHref = if (!tocRule.chapterUrl.isNullOrBlank()) {
                 extractString(node, tocRule.chapterUrl, baseUrl)
             } else {
-                node.absUrl("href").ifBlank { node.attr("href") }
+                node.html?.let { it.absUrl("href").ifBlank { it.attr("href") } }.orEmpty()
             }.trim()
             val chUrl = resolveUrl(baseUrl, rawHref)
-            if (chName.isNotEmpty() && chUrl.startsWith("http") && seen.add(chUrl)) {
+            if (chName.isNotEmpty() && isHttpUrl(chUrl) && seen.add(chUrl)) {
                 chapters.add(mapOf("text" to chName.take(80), "url" to chUrl))
             }
         }
         if (chapters.isEmpty()) return null
 
-        val bookTitle = extractString(doc, source.ruleBookInfo?.name, baseUrl)
+        val bookTitle = extractString(responseValue(doc, rawBody), source.ruleBookInfo?.name, baseUrl)
             .ifBlank { NovelSiteRules.cleanBookTitle(doc.title()) }
-        val author = extractString(doc, source.ruleBookInfo?.author, baseUrl)
+        val author = extractString(responseValue(doc, rawBody), source.ruleBookInfo?.author, baseUrl)
             .replace(Regex("^(?:作者|作\\s*者)[:：\\s]*"), "")
             .trim()
-        val nextToc = extractString(doc, tocRule.nextTocUrl, baseUrl)
+        val nextToc = extractString(responseValue(doc, rawBody), tocRule.nextTocUrl, baseUrl)
             .takeIf { it.isNotBlank() }
             ?.let { resolveUrl(baseUrl, it) }
 
@@ -368,17 +390,18 @@ object LegadoRuleEngine {
     fun extractChapterWithSource(
         doc: Document,
         baseUrl: String,
-        source: LegadoBookSource
+        source: LegadoBookSource,
+        rawBody: String? = null
     ): ChapterExtractResult? {
         val contentRule = source.ruleContent ?: return null
         val selector = contentRule.content?.takeIf { it.isNotBlank() } ?: return null
-        var text = extractString(doc, selector, baseUrl, preserveParagraphs = true)
+        var text = extractString(responseValue(doc, rawBody), selector, baseUrl, preserveParagraphs = true)
         if (text.isBlank()) return null
 
         contentRule.replaceRegex?.takeIf { it.isNotBlank() }?.let { rawReplace ->
             text = applyReplaceRegexList(text, rawReplace)
         }
-        val nextUrl = extractString(doc, contentRule.nextContentUrl, baseUrl)
+        val nextUrl = extractString(responseValue(doc, rawBody), contentRule.nextContentUrl, baseUrl)
             .takeIf { it.isNotBlank() }
             ?.let { resolveUrl(baseUrl, it) }
 
@@ -392,37 +415,221 @@ object LegadoRuleEngine {
         )
     }
 
-    fun selectElements(root: Element, rawRule: String?): List<Element> {
-        val trimmed = rawRule?.trim().orEmpty()
-        if (trimmed.isEmpty()) return emptyList()
-        for (alt in splitFallbackAlternatives(trimmed)) {
-            val cleanAlt = alt.substringBefore("##").trim()
-            if (cleanAlt.isEmpty()) continue
-            val matched = evaluateElementChain(root, cleanAlt)
-            if (matched.isNotEmpty()) return matched
+    private data class RuleValue(val html: Element? = null, val json: JsonElement? = null)
+
+    private val jsonPathConfig = Configuration.builder()
+        .jsonProvider(GsonJsonProvider(gson))
+        .mappingProvider(GsonMappingProvider(gson))
+        .build()
+
+    private fun responseValue(doc: Document, rawBody: String?): RuleValue {
+        val raw = (rawBody ?: doc.body().wholeText()).trim().removePrefix("\uFEFF").trimStart()
+        val json = if (canParseJson(raw)) {
+            runCatching { JsonParser.parseString(raw) }.getOrNull()
+        } else null
+        return RuleValue(doc, json)
+    }
+
+    private fun canParseJson(raw: String): Boolean {
+        if (raw.length > MAX_BODY_CHARS || (!raw.startsWith("{") && !raw.startsWith("["))) return false
+        var depth = 0
+        var tokens = 0
+        var quoted = false
+        var escaped = false
+        for (c in raw) {
+            if (quoted) {
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') quoted = false
+                continue
+            }
+            when (c) {
+                '"' -> quoted = true
+                '{', '[' -> if (++depth > MAX_JSON_DEPTH) return false
+                '}', ']' -> if (--depth < 0) return false
+                ',', ':' -> if (++tokens > MAX_JSON_STRUCTURE) return false
+            }
+        }
+        return !quoted && depth == 0
+    }
+
+    private fun selectRuleRows(doc: Document, rawBody: String?, rawRule: String?): List<RuleValue> =
+        selectRuleRows(responseValue(doc, rawBody), rawRule)
+
+    private fun selectRuleRows(root: RuleValue, rawRule: String?): List<RuleValue> {
+        if (rawRule.isNullOrBlank() || rawRule.length > MAX_RULE_LENGTH) return emptyList()
+        for (alt in splitRule(rawRule, "||")) {
+            if (isScriptRule(alt)) continue
+            val selected = splitRule(alt, "&&").asSequence().flatMap { term ->
+                val selector = splitRegexSuffix(term).first.trim()
+                if (selector.isEmpty()) return@flatMap emptySequence()
+                if (jsonPath(selector) != null) {
+                    readJson(root.json, selector).asSequence().map { RuleValue(json = it) }
+                } else {
+                    val html = root.html ?: return@flatMap emptySequence()
+                    val path = xpath(selector)
+                    val nodes = if (path != null) {
+                        selectXPathElements(html, path)
+                    } else evaluateElementChain(html, selector)
+                    nodes.asSequence().map { RuleValue(html = it) }
+                }
+            }.distinct().take(MAX_RESULT_NODES).toList()
+            if (selected.isNotEmpty()) return selected
         }
         return emptyList()
     }
+
+    fun selectElements(root: Element, rawRule: String?): List<Element> =
+        selectRuleRows(RuleValue(html = root), rawRule).mapNotNull { it.html }
 
     fun extractString(
         root: Element,
         rawRule: String?,
         baseUrl: String = "",
         preserveParagraphs: Boolean = false
-    ): String {
-        val trimmed = rawRule?.trim().orEmpty()
-        if (trimmed.isEmpty()) return ""
+    ): String = extractString(RuleValue(html = root), rawRule, baseUrl, preserveParagraphs)
 
-        for (alt in splitFallbackAlternatives(trimmed)) {
-            val (ruleBody, regexParts) = splitRegexSuffix(alt)
-            val rawResult = evaluateStringChain(root, ruleBody.trim(), baseUrl, preserveParagraphs)
-            if (rawResult.isNotBlank()) {
-                val cleaned = applyInlineRegex(rawResult, regexParts)
-                if (cleaned.isNotBlank()) return cleaned.trim()
+    private fun extractString(
+        root: RuleValue,
+        rawRule: String?,
+        baseUrl: String = "",
+        preserveParagraphs: Boolean = false
+    ): String {
+        if (rawRule.isNullOrBlank() || rawRule.length > MAX_RULE_LENGTH) return ""
+        for (alt in splitRule(rawRule, "||")) {
+            if (isScriptRule(alt)) continue
+            val rawResult = splitRule(alt, "&&").joinToString("") { term ->
+                val (ruleBody, regexParts) = splitRegexSuffix(term)
+                val selector = ruleBody.trim()
+                val value = when {
+                    selector.startsWith("@text:", ignoreCase = true) -> selector.substring(6)
+                    jsonPath(selector) != null -> readJson(root.json, selector)
+                        .filter { it.isJsonPrimitive }
+                        .joinToString(if (preserveParagraphs) "\n\n" else " ") { it.asString }
+                    root.html != null -> {
+                        val path = xpath(selector)
+                        if (path != null) extractXPath(root.html, path, preserveParagraphs)
+                        else evaluateStringChain(root.html, selector, baseUrl, preserveParagraphs)
+                    }
+                    else -> ""
+                }
+                applyInlineRegex(value, regexParts)
             }
+            if (rawResult.isNotBlank()) return rawResult.trim()
         }
         return ""
     }
+
+    private fun xpathEvaluation(root: Element, expression: String): Triple<W3CDom, Node, XPathExpression> {
+        require(expression.isNotBlank() && expression.length <= 2048)
+        val dom = W3CDom().namespaceAware(false)
+        // Convert only the relevant subtree; an absolute expression in a row cannot read its neighbors.
+        val context = dom.contextNode(dom.fromJsoup(if (root is Document) root else root.clone()))
+        val factory = XPathFactory.newInstance()
+        factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+        return Triple(dom, context, factory.newXPath().compile(expression))
+    }
+
+    private fun selectXPathElements(root: Element, expression: String): List<Element> =
+        runCatching {
+            val (dom, context, compiled) = xpathEvaluation(root, expression)
+            val nodes = compiled.evaluate(context, XPathConstants.NODESET) as NodeList
+            // At the document root the W3C nodes retain their associated Jsoup elements.
+            dom.sourceNodes(nodes, Element::class.java).take(MAX_RESULT_NODES)
+        }.getOrDefault(emptyList())
+
+    private fun extractXPath(root: Element, expression: String, preserveParagraphs: Boolean): String =
+        runCatching {
+            val (_, context, compiled) = xpathEvaluation(root, expression)
+            val nodes = runCatching { compiled.evaluate(context, XPathConstants.NODESET) as NodeList }.getOrNull()
+            if (nodes == null) compiled.evaluate(context)
+            else (0 until minOf(nodes.length, MAX_RESULT_NODES))
+                .joinToString(if (preserveParagraphs) "\n\n" else " ") { nodes.item(it).textContent.orEmpty().trim() }
+        }.getOrDefault("")
+
+    private fun xpath(selector: String): String? = when {
+        selector.startsWith("@xpath:", ignoreCase = true) -> selector.substring(7).trim()
+        selector.startsWith("/") || selector.startsWith("./") -> selector
+        else -> null
+    }
+
+    private fun jsonPath(selector: String): String? = when {
+        selector.startsWith("@json:", ignoreCase = true) -> selector.substring(6).trim()
+        selector.startsWith("@jsonpath:", ignoreCase = true) -> selector.substring(10).trim()
+        selector == "$" || selector.startsWith("$.") || selector.startsWith("$[") -> selector
+        else -> null
+    }
+
+    private fun readJson(root: JsonElement?, selector: String): List<JsonElement> {
+        val path = jsonPath(selector) ?: return emptyList()
+        // Regex filters use the JVM regex engine inside JsonPath; deny them for imported rules.
+        if (root == null || path.isBlank() || path.length > 2048 || path.contains("=~")) return emptyList()
+        // Nested repeated descents amplify work across the same JSON tree.
+        if (path.windowed(2).count { it == ".." } > 1) return emptyList()
+        val result = runCatching { JsonPath.using(jsonPathConfig).parse(root).read<Any?>(path) }.getOrNull()
+        return when (result) {
+            null -> emptyList()
+            is JsonElement -> if (result.isJsonArray) result.asJsonArray.take(MAX_RESULT_NODES) else listOf(result)
+            else -> listOf(gson.toJsonTree(result))
+        }
+    }
+
+    /**
+     * Explain why an imported source cannot use the declarative search path.
+     * A script branch may be ignored if a declarative fallback is also present.
+     */
+    fun searchRuleDiagnostic(rule: LegadoRuleSearch?): String? {
+        val required = listOf(
+            "结果列表" to rule?.bookList,
+            "书名" to rule?.name,
+            "链接" to rule?.bookUrl
+        )
+        required.forEach { (field, value) ->
+            if (value.isNullOrBlank()) return "书源缺少${field}规则"
+            if (value.length > MAX_RULE_LENGTH) return "书源的${field}规则过长"
+            if (splitRule(value, "||").all(::isScriptRule)) return "书源的${field}规则需要 JavaScript，未执行"
+        }
+        return null
+    }
+
+    private fun isScriptRule(rule: String): Boolean {
+        val normalized = rule.lowercase(Locale.ROOT)
+        return normalized.contains("<js>") || normalized.contains("@js:") ||
+            normalized.contains("{{") || normalized.startsWith("javascript:")
+    }
+
+    /** Split only at top level, not in CSS/XPath predicates or JSONPath filters and strings. */
+    private fun splitRule(rule: String, delimiter: String, keepEmpty: Boolean = false): List<String> {
+        val out = mutableListOf<String>()
+        var at = 0
+        var start = 0
+        var quote: Char? = null
+        var depth = 0
+        while (at < rule.length) {
+            val c = rule[at]
+            when {
+                c == '\\' -> { at += 2; continue }
+                quote != null -> if (c == quote) quote = null
+                c == '"' || c == '\'' -> quote = c
+                c == '[' || c == '(' -> depth++
+                c == ']' || c == ')' -> depth = (depth - 1).coerceAtLeast(0)
+                depth == 0 && rule.startsWith(delimiter, at) -> {
+                    out.add(rule.substring(start, at))
+                    at += delimiter.length
+                    start = at
+                    continue
+                }
+            }
+            at++
+        }
+        out.add(rule.substring(start))
+        return (if (keepEmpty) out else out.map { it.trim() }.filter { it.isNotEmpty() }).take(MAX_RULE_TERMS)
+    }
+
+    private fun isHttpUrl(url: String): Boolean = runCatching {
+        val uri = URI(url)
+        uri.host != null && (uri.scheme.equals("http", true) || uri.scheme.equals("https", true))
+    }.getOrDefault(false)
 
     fun resolveUrl(baseUrl: String, candidate: String): String {
         val c = candidate.trim()
@@ -432,11 +639,8 @@ object LegadoRuleEngine {
         return runCatching { URI(baseUrl.trim()).resolve(c).toString() }.getOrDefault(c)
     }
 
-    private fun splitFallbackAlternatives(rule: String): List<String> =
-        rule.split("||").map { it.trim() }.filter { it.isNotEmpty() }
-
     private fun splitRegexSuffix(rule: String): Pair<String, List<String>> {
-        val parts = rule.split("##")
+        val parts = splitRule(rule, "##", keepEmpty = true)
         return if (parts.size <= 1) {
             rule to emptyList()
         } else {
@@ -447,21 +651,42 @@ object LegadoRuleEngine {
     private fun applyInlineRegex(text: String, regexParts: List<String>): String {
         if (regexParts.isEmpty()) return text
         val pattern = regexParts.getOrNull(0).orEmpty()
-        if (pattern.isEmpty()) return text
         val replacement = regexParts.getOrNull(1).orEmpty()
-        return runCatching { text.replace(Regex(pattern), replacement) }.getOrDefault(text)
+        return replaceBounded(text, pattern, replacement)
+    }
+
+    private fun replaceBounded(text: String, pattern: String, replacement: String): String {
+        if (pattern.isBlank() || pattern.length > MAX_REGEX_LENGTH ||
+            replacement.length > MAX_REGEX_LENGTH || text.length > MAX_BODY_CHARS
+        ) return text
+        // Imported regexes must not stall a search or amplify output without a bound.
+        return runCatching {
+            val matcher = Pattern.compile(pattern).matcher(text)
+            val buffer = StringBuffer()
+            val groupRefs = replacement.count { it == '$' }
+            var prevEnd = 0
+            while (matcher.find()) {
+                val projected = buffer.length.toLong() + matcher.start() - prevEnd + replacement.length +
+                    (matcher.end() - matcher.start()).toLong() * groupRefs
+                if (projected > MAX_BODY_CHARS) return text
+                matcher.appendReplacement(buffer, replacement)
+                prevEnd = matcher.end()
+            }
+            if (buffer.length + text.length - prevEnd > MAX_BODY_CHARS) return text
+            matcher.appendTail(buffer).toString()
+        }.getOrDefault(text)
     }
 
     private fun applyReplaceRegexList(text: String, rawReplace: String): String {
         var result = text
-        for (line in rawReplace.split("\n")) {
+        for (line in rawReplace.lineSequence().take(MAX_RULE_TERMS)) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
             val parts = trimmed.removePrefix("##").split("##")
             val pattern = parts.getOrNull(0).orEmpty()
             val repl = parts.getOrNull(1).orEmpty()
             if (pattern.isNotEmpty()) {
-                result = runCatching { result.replace(Regex(pattern), repl) }.getOrDefault(result)
+                result = replaceBounded(result, pattern, repl)
             }
         }
         return result
@@ -475,7 +700,7 @@ object LegadoRuleEngine {
             return runCatching { root.select(normalized).toList() }.getOrDefault(emptyList())
         }
 
-        val segments = normalized.split("@").map { it.trim() }.filter { it.isNotEmpty() }
+        val segments = splitRule(normalized, "@")
         var current: List<Element> = listOf(root)
         for (seg in segments) {
             if (isTerminalExtractor(seg)) break
@@ -483,7 +708,7 @@ object LegadoRuleEngine {
             for (el in current) {
                 next.addAll(selectSingleSegment(el, seg))
             }
-            current = next
+            current = next.distinct().take(MAX_RESULT_NODES)
             if (current.isEmpty()) break
         }
         return current
@@ -497,7 +722,7 @@ object LegadoRuleEngine {
     ): String {
         if (rule.isEmpty()) return ""
         val normalized = rule.removePrefix("@css:").trim()
-        val segments = normalized.split("@").map { it.trim() }.filter { it.isNotEmpty() }
+        val segments = splitRule(normalized, "@")
         if (segments.isEmpty()) return ""
 
         val last = segments.last()
@@ -511,7 +736,7 @@ object LegadoRuleEngine {
             for (el in nodes) {
                 next.addAll(selectSingleSegment(el, seg))
             }
-            nodes = next
+            nodes = next.distinct().take(MAX_RESULT_NODES)
             if (nodes.isEmpty()) return ""
         }
 
@@ -701,7 +926,10 @@ data class DomainHealthEntry(
     val consecutiveFailures: Int = 0,
     val lastReason: String = "",
     val blockedUntilMs: Long = 0L,
-    val lastSuccessAtMs: Long = 0L
+    val lastSuccessAtMs: Long = 0L,
+    val lastObservedAtMs: Long = 0L,
+    val successScore: Int = 500,
+    val smoothedLatencyMs: Long = 0L
 )
 
 /**
@@ -774,16 +1002,37 @@ class DomainHealthStore(context: Context? = null) {
         return entry.lastSuccessAtMs > 0L && (now - entry.lastSuccessAtMs) < SUCCESS_MEMORY_MS && entry.blockedUntilMs <= now
     }
 
+    /** Recent successes precede untested sources, with low latency as a secondary signal. */
+    fun rankSearchSources(
+        sources: List<LegadoBookSource>,
+        now: Long = System.currentTimeMillis()
+    ): List<LegadoBookSource> {
+        fun current(source: LegadoBookSource): DomainHealthEntry? =
+            map[normalizeHost(source.bookSourceUrl)]?.takeIf {
+                it.lastObservedAtMs > 0L && now - it.lastObservedAtMs in 0L until SUCCESS_MEMORY_MS
+            }
+
+        return sources
+            .filter { it.enabled && !isBlocked(it.bookSourceUrl, now) }
+            .sortedWith(
+                compareByDescending<LegadoBookSource> { current(it)?.successScore ?: 500 }
+                    .thenBy { current(it)?.consecutiveFailures ?: 0 }
+                    .thenBy { current(it)?.smoothedLatencyMs?.takeIf { ms -> ms > 0L } ?: 3_000L }
+            )
+    }
+
+    @Synchronized
     fun recordFailure(
         urlOrHost: String,
         reason: String,
         isHardBlock: Boolean,
-        now: Long = System.currentTimeMillis()
+        now: Long = System.currentTimeMillis(),
+        elapsedMs: Long? = null
     ) {
         val host = normalizeHost(urlOrHost)
         if (host.isEmpty()) return
         val prev = map[host]
-        val failures = (prev?.consecutiveFailures ?: 0) + 1
+        val failures = ((prev?.consecutiveFailures ?: 0).coerceIn(0, 100)) + 1
         val cooldown = when {
             isHardBlock -> HARD_BLOCK_COOLDOWN_MS
             failures >= 2 -> SOFT_BLOCK_COOLDOWN_MS
@@ -794,24 +1043,50 @@ class DomainHealthStore(context: Context? = null) {
             consecutiveFailures = failures,
             lastReason = reason.take(120),
             blockedUntilMs = if (cooldown > 0L) now + cooldown else (prev?.blockedUntilMs ?: 0L),
-            lastSuccessAtMs = prev?.lastSuccessAtMs ?: 0L
+            lastSuccessAtMs = prev?.lastSuccessAtMs ?: 0L,
+            lastObservedAtMs = now,
+            successScore = scoreAfter(prev, now, 0),
+            smoothedLatencyMs = latencyAfter(prev, now, elapsedMs)
         )
         refreshBlockedCount(now)
         saveSync()
     }
 
-    fun recordSuccess(urlOrHost: String, now: Long = System.currentTimeMillis()) {
+    @Synchronized
+    fun recordSuccess(
+        urlOrHost: String,
+        now: Long = System.currentTimeMillis(),
+        elapsedMs: Long? = null
+    ) {
         val host = normalizeHost(urlOrHost)
         if (host.isEmpty()) return
+        val prev = map[host]
         map[host] = DomainHealthEntry(
             host = host,
             consecutiveFailures = 0,
             lastReason = "",
             blockedUntilMs = 0L,
-            lastSuccessAtMs = now
+            lastSuccessAtMs = now,
+            lastObservedAtMs = now,
+            successScore = scoreAfter(prev, now, 1_000),
+            smoothedLatencyMs = latencyAfter(prev, now, elapsedMs)
         )
         refreshBlockedCount(now)
         saveSync()
+    }
+
+    private fun scoreAfter(previous: DomainHealthEntry?, now: Long, outcome: Int): Int {
+        val last = previous?.takeIf {
+            it.lastObservedAtMs > 0L && now - it.lastObservedAtMs in 0L until SUCCESS_MEMORY_MS
+        }?.successScore?.coerceIn(0, 1_000) ?: 500
+        return (last * 3 + outcome) / 4
+    }
+
+    private fun latencyAfter(previous: DomainHealthEntry?, now: Long, elapsedMs: Long?): Long {
+        val last = previous?.takeIf { now - it.lastObservedAtMs in 0L until SUCCESS_MEMORY_MS }
+            ?.smoothedLatencyMs?.coerceIn(0L, 120_000L) ?: 0L
+        val sample = elapsedMs?.coerceIn(1L, 120_000L) ?: return last
+        return if (last > 0L) (last * 3L + sample) / 4L else sample
     }
 
     fun listActiveBlockedHosts(now: Long = System.currentTimeMillis()): List<DomainHealthEntry> =

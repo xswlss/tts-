@@ -11,17 +11,23 @@ import {
   fetchFanqieBookDetail,
 } from "./bookSearchEngine.js";
 import { setBookCover } from "./bookCover.js";
+import { searchBookMetadata } from "./bookMetadataSearch.js";
+import { registerResearchTools } from "./research/api.js";
+import type { ResearchService } from "./research/service.js";
 
 export function createAudiobookMcpServer(
   store: JsonStore,
   scanner: LocalLibraryScanner,
   cloudStorage: CloudStorageManager,
-  booksDir: string
+  booksDir: string,
+  research?: ResearchService,
 ): McpServer {
   const server = new McpServer({
     name: "ai-free-audiobook-mcp",
     version: "2.2.0",
   });
+
+  if (research) registerResearchTools(server, research);
 
   // 1. Primary AI Delivery Tool: Import full novel from URL (dual-mode with optional phone fallback)
   server.tool(
@@ -864,6 +870,25 @@ export function createAudiobookMcpServer(
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       } catch (err: any) {
         return { isError: true, content: [{ type: "text", text: `按标签搜书失败：${err?.message ?? String(err)}` }] };
+      }
+    }
+  );
+
+  server.tool(
+    "search_books_by_title_author",
+    "【按书名/作者搜书】并行查询 Open Library 与 Project Gutenberg 公开目录，精确匹配优先，并保留同一本书的各来源记录。只返回书目元数据与目录页链接，不抓取正文。按题材搜书请用 discover_books_by_tags。",
+    {
+      title: z.string().trim().max(200).optional().describe("书名，可选"),
+      author: z.string().trim().max(200).optional().describe("作者，可选；与书名至少填一项"),
+      limit: z.number().int().min(1).max(25).default(15),
+    },
+    async (args) => {
+      try {
+        const res = await searchBookMetadata(args);
+        return { isError: !res.ok, content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `书目检索失败：${message}` }] };
       }
     }
   );

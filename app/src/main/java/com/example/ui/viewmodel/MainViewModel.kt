@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import com.example.agent.keepBookResultOrder
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -1178,8 +1179,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     data class BookSearchUiState(
         val query: String = "",
+        val mode: com.example.agent.BookSearchMode = com.example.agent.BookSearchMode.TITLE,
+        val author: String = "",
         val isSearching: Boolean = false,
         val hasSearched: Boolean = false,
+        val wasStopped: Boolean = false,
         val statusMessage: String = "",
         val items: List<com.example.agent.DiscoveredBookItem> = emptyList(),
         val diagnostics: List<com.example.agent.SourceSearchDiagnostic> = emptyList(),
@@ -1189,48 +1193,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _bookSearchState = MutableStateFlow(BookSearchUiState())
     val bookSearchState: StateFlow<BookSearchUiState> = _bookSearchState.asStateFlow()
 
-    private val uiBookSearchEngine by lazy {
-        com.example.agent.BookSearchEngine(
-            client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                .build(),
-            gson = com.google.gson.Gson()
-        )
-    }
     private var bookSearchJob: Job? = null
+    private var bookSearchGeneration = 0L
 
-    fun searchBooks(query: String) {
+    fun searchBooks(
+        query: String,
+        mode: com.example.agent.BookSearchMode = com.example.agent.BookSearchMode.TITLE,
+        author: String = ""
+    ) {
         val clean = query.trim()
-        if (clean.isEmpty()) return
+        val cleanAuthor = author.trim()
+        if (clean.isEmpty() && cleanAuthor.isEmpty()) return
+        val generation = ++bookSearchGeneration
         bookSearchJob?.cancel()
         _bookSearchState.value = BookSearchUiState(
-            query = clean,
-            isSearching = true,
-            hasSearched = true,
-            statusMessage = "正在并发检索书源..."
+            query = clean, mode = mode, author = cleanAuthor,
+            isSearching = true, hasSearched = true, statusMessage = "正在并发检索书源..."
         )
-        bookSearchJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val res = uiBookSearchEngine.searchBooksForUi(
-                query = clean,
-                limit = 20,
-                onStatus = { msg ->
-                    _bookSearchState.value = _bookSearchState.value.copy(statusMessage = msg)
+        bookSearchJob = viewModelScope.launch {
+            val result = app.bookAgentTools.searchBooksForUi(
+                query = clean, mode = mode, author = cleanAuthor, limit = 20,
+                onPartial = { partial ->
+                    if (isActive && generation == bookSearchGeneration) {
+                        _bookSearchState.update { current ->
+                            current.copy(
+                                items = keepBookResultOrder(current.items, partial.items),
+                                diagnostics = partial.diagnostics
+                            )
+                        }
+                    }
+                },
+                onStatus = { message ->
+                    if (generation == bookSearchGeneration) {
+                        _bookSearchState.update { it.copy(statusMessage = message) }
+                    }
                 }
             )
-            _bookSearchState.value = BookSearchUiState(
-                query = clean,
-                isSearching = false,
-                hasSearched = true,
-                statusMessage = "",
-                items = res.items,
-                diagnostics = res.diagnostics,
-                errorMessage = res.errorMessage
-            )
+            if (!isActive || generation != bookSearchGeneration) return@launch
+            _bookSearchState.update { current ->
+                val evaluationFailed = result.errorMessage != null && result.diagnostics.isEmpty()
+                current.copy(
+                    isSearching = false,
+                    items = if (evaluationFailed) current.items else keepBookResultOrder(current.items, result.items),
+                    diagnostics = if (evaluationFailed) current.diagnostics else result.diagnostics,
+                    errorMessage = result.errorMessage
+                )
+            }
         }
     }
 
+    fun stopBookSearch() {
+        if (!_bookSearchState.value.isSearching) return
+        bookSearchGeneration++
+        bookSearchJob?.cancel()
+        _bookSearchState.update { it.copy(isSearching = false, wasStopped = true) }
+    }
+
     fun clearBookSearch() {
+        bookSearchGeneration++
         bookSearchJob?.cancel()
         _bookSearchState.value = BookSearchUiState()
     }

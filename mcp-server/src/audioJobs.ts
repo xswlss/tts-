@@ -129,6 +129,23 @@ interface PersistedAudioJobsState {
 
 const STALLED_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes without heartbeat -> warn user to prevent CU burn
 
+function acceptsHeartbeat(
+  job: AudioSynthJob,
+  status: AudioJobStatus | undefined,
+  completedChapters: number | undefined
+): boolean {
+  if (job.status === "completed" || job.status === "failed") return false;
+  if (status === "pending" && job.status !== "pending") return false;
+  return status === "completed" || status === "failed" ||
+    completedChapters === undefined || !Number.isFinite(completedChapters) || completedChapters >= job.completedChapters;
+}
+
+function updateCompletedChapters(job: AudioSynthJob, count: number | undefined): void {
+  if (typeof count === "number" && Number.isFinite(count)) {
+    job.completedChapters = Math.max(job.completedChapters, Math.min(job.totalChapters, Math.floor(count)));
+  }
+}
+
 export class AudioJobManager {
   private readonly statePath: string;
   private readonly cloudStorage: CloudStorageManager;
@@ -207,6 +224,16 @@ export class AudioJobManager {
       .map((j) => this.withStalledCheck(j))
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, limit);
+  }
+
+  getNextPendingJob(): AudioSynthJob | undefined {
+    let oldest: AudioSynthJob | undefined;
+    for (const job of Object.values(this.state.jobs)) {
+      if (job.status === "pending" && (!oldest || job.createdAt < oldest.createdAt)) {
+        oldest = job;
+      }
+    }
+    return oldest;
   }
 
   getJob(jobId: string): AudioSynthJob | undefined {
@@ -377,11 +404,10 @@ export class AudioJobManager {
   ): AudioSynthJob | null {
     const job = this.state.jobs[jobId];
     if (!job) return null;
+    if (!acceptsHeartbeat(job, patch.status, patch.completedChapters)) return this.withStalledCheck(job);
     const now = Date.now();
     if (patch.status) job.status = patch.status;
-    if (typeof patch.completedChapters === "number") {
-      job.completedChapters = Math.max(0, Math.min(job.totalChapters, Math.floor(patch.completedChapters)));
-    }
+    updateCompletedChapters(job, patch.completedChapters);
     if (typeof patch.currentChapterIndex === "number") {
       job.currentChapterIndex = patch.currentChapterIndex;
     }
@@ -439,16 +465,10 @@ export class AudioJobManager {
         const local = this.state.jobs[remoteJob.jobId];
         if (!local) continue;
         const remoteUpdated = Number(remoteJob.updatedAt ?? 0);
-        if (remoteUpdated >= local.updatedAt) {
-          local.status =
-            folder === "done"
-              ? "completed"
-              : folder === "failed"
-                ? "failed"
-                : (remoteJob.status ?? "running");
-          if (typeof remoteJob.completedChapters === "number") {
-            local.completedChapters = remoteJob.completedChapters;
-          }
+        const status = folder === "done" ? "completed" : folder === "failed" ? "failed" : (remoteJob.status ?? "running");
+        if (remoteUpdated >= local.updatedAt && acceptsHeartbeat(local, status, remoteJob.completedChapters)) {
+          local.status = status;
+          updateCompletedChapters(local, remoteJob.completedChapters);
           if (typeof remoteJob.currentChapterIndex === "number") {
             local.currentChapterIndex = remoteJob.currentChapterIndex;
           }

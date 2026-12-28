@@ -539,7 +539,13 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun updateMcpConfig(serverUrl: String, authToken: String = "") {
         context.appDataStore.edit { prefs ->
-            prefs[Keys.MCP_URL] = serverUrl.trim().trimEnd('/')
+            val url = serverUrl.trim().trimEnd('/')
+            if (url != prefs[Keys.MCP_URL].orEmpty()) {
+                prefs[Keys.DEVICE_STATUS] = "unregistered"
+                prefs[Keys.DEVICE_TOKEN] = ""
+                prefs[Keys.PAIRING_CODE] = ""
+            }
+            prefs[Keys.MCP_URL] = url
             if (authToken.isNotBlank()) {
                 prefs[Keys.MCP_TOKEN] = authToken.trim()
             }

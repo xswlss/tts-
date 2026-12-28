@@ -77,6 +77,11 @@ interface BookDao {
     @Query("UPDATE books SET audioChaptersCount = :count WHERE id = :bookId")
     suspend fun updateAudioChaptersCount(bookId: String, count: Int)
 
+    @Query(
+        "UPDATE books SET totalChapters = :totalChapters, audioChaptersCount = :audioChaptersCount WHERE id = :bookId"
+    )
+    suspend fun updateTocCounts(bookId: String, totalChapters: Int, audioChaptersCount: Int)
+
     @Query("UPDATE books SET sourceType = :sourceType WHERE id = :bookId")
     suspend fun updateSourceType(bookId: String, sourceType: String)
 

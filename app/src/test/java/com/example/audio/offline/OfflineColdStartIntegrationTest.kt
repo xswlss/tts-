@@ -19,6 +19,7 @@ import com.example.data.repository.BookRepository
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -128,6 +129,22 @@ class OfflineColdStartIntegrationTest {
             assertEquals(listOf(0), playedChapters)
             assertEquals("离线听书（免流量）", controller2.state.value.activeSourceBadge)
             assertTrue(controller2.state.value.paragraphs.isNotEmpty())
+
+            repo2.saveProgress("b_remote", 0, 0, scrollOffset = 73)
+            val tickMs = 1_250L
+            controller2.handleChapterAudioTick(tickMs, controller2.state.value.audioDurationMs)
+            withTimeout(5_000) {
+                while (db2.chapterDao().getChapter("b_remote", 0)?.lastAudioPositionMs != tickMs ||
+                    db2.bookDao().getBookById("b_remote")?.scrollOffset == 73
+                ) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(10L)
+                }
+            }
+            assertEquals(0, db2.bookDao().getBookById("b_remote")?.scrollOffset)
+            repo2.saveProgress("b_remote", 0, 1, scrollOffset = 61)
+            assertEquals(61, db2.bookDao().getBookById("b_remote")?.scrollOffset)
+            assertEquals(tickMs, db2.chapterDao().getChapter("b_remote", 0)?.lastAudioPositionMs)
 
             // Mid-chapter seek
             controller2.seekAudioPosition(2000L)

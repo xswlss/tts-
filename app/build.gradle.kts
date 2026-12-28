@@ -139,6 +139,8 @@ dependencies {
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   implementation(libs.jsoup)
+  implementation(libs.json.path)
+  implementation(libs.re2j)
   implementation(libs.gson)
   implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
   implementation("org.apache.commons:commons-compress:1.27.1")

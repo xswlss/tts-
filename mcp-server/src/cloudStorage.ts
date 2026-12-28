@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { BookRecord } from "./types.js";
@@ -87,6 +88,17 @@ export class CloudStorageManager {
     );
   }
 
+  private async downloadBookFile(cloudPath: string, dest: string): Promise<void> {
+    const temp = dest + "." + randomUUID() + ".tmp";
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    try {
+      await this.rcloneCopyTo(this.remoteTarget(cloudPath), temp);
+      fs.renameSync(temp, dest);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+  }
+
   private async rcloneDeleteFile(target: string): Promise<void> {
     try {
       await execFileAsync("rclone", ["deletefile", target], { timeout: 60_000 });
@@ -166,35 +178,28 @@ export class CloudStorageManager {
     }
 
     const task = (async () => {
-      const configured = await this.isConfigured();
-      if (!configured) return false;
       try {
+        if (!(await this.isConfigured())) return false;
+        let mainPath = book.localFilePath;
+        let chaptersPath = book.chaptersJsonPath;
         if (needsMainFile && book.cloudFilePath) {
-          const dest = book.localFilePath
-            ? path.resolve(book.localFilePath)
-            : path.join(this.booksDir, book.cloudFilePath);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          await this.rcloneCopyTo(this.remoteTarget(book.cloudFilePath), dest);
-          book.localFilePath = dest;
+          mainPath = mainPath ? path.resolve(mainPath) : path.join(this.booksDir, book.cloudFilePath);
+          await this.downloadBookFile(book.cloudFilePath, mainPath);
         }
         if (needsChaptersJson && book.cloudChaptersJsonPath) {
-          const dest = book.chaptersJsonPath
-            ? path.resolve(book.chaptersJsonPath)
-            : path.join(this.booksDir, book.cloudChaptersJsonPath);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          await this.rcloneCopyTo(this.remoteTarget(book.cloudChaptersJsonPath), dest);
-          book.chaptersJsonPath = dest;
+          chaptersPath = chaptersPath ? path.resolve(chaptersPath) : path.join(this.booksDir, book.cloudChaptersJsonPath);
+          await this.downloadBookFile(book.cloudChaptersJsonPath, chaptersPath);
         }
+        book.localFilePath = mainPath;
+        book.chaptersJsonPath = chaptersPath;
         this.touchAccess(book.id);
         this.pruneLocalCache(store, book.id);
         return true;
       } catch (err: any) {
         console.error(`[CloudStorage] Download from Google Drive failed for ${book.id}:`, err?.message ?? err);
         return false;
-      } finally {
-        this.inFlightDownloads.delete(book.id);
       }
-    })();
+    })().finally(() => this.inFlightDownloads.delete(book.id));
 
     this.inFlightDownloads.set(book.id, task);
     return task;

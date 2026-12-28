@@ -107,8 +107,6 @@ class BookAgentTools(
         .followSslRedirects(true)
         .build()
 
-    private val searchEngine = BookSearchEngine(crawlClient, gson)
-
     // Fast short-timeout client for concurrent pre-probing candidate novel mirrors
     private val probeClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
@@ -118,6 +116,20 @@ class BookAgentTools(
         .followSslRedirects(true)
         .build()
 
+    private val importedSearchProvider = LegadoBookSearchProvider(
+        probeClient, bookSourceStore::getEnabledSources, domainHealthStore
+    )
+    private val searchEngine = BookSearchEngine(crawlClient, gson, importedSearchProvider)
+
+    suspend fun searchBooksForUi(
+        query: String,
+        mode: BookSearchMode,
+        author: String = "",
+        limit: Int = 20,
+        onPartial: ((BookUiSearchResponse) -> Unit)? = null,
+        onStatus: (String) -> Unit = {}
+    ): BookUiSearchResponse = searchEngine.searchBooksForUi(query, mode, author, limit, onPartial, onStatus)
+
     fun humanLabel(toolName: String): String = when (toolName) {
         "web_search" -> "全网联网搜索"
         "search_novel_sources" -> "并发探活找可用书源"
@@ -125,6 +137,7 @@ class BookAgentTools(
         "search_comics_and_mirrors" -> "搜漫画与镜像/盗版书源"
         "crawl_fanqie_novel" -> "番茄解码直抓（含镜像补全）"
         "search_book_sources" -> "自定义书源检索"
+        "search_books_by_title_author", "search_books_by_metadata" -> "按书名或作者搜索书目"
         "fetch_webpage" -> "智能解析网页与目录"
         "crawl_novel_to_local" -> "按站点/书源规则爬书"
         "download_url_to_local" -> "直链下载到本地书架"
@@ -190,11 +203,23 @@ class BookAgentTools(
         )
         arr.add(
             fnTool(
+                name = "search_books_by_title_author",
+                description = "在公开图书目录和已启用的自定义书源按书名、作者或两者一起检索。返回聚合书目及可选来源；不检索正文，不将书名当标签。",
+                props = mapOf(
+                    "title" to prop("string", "可选：明确的书名或书名片段"),
+                    "author" to prop("string", "可选：作者名，可与书名同时指定"),
+                    "max_results" to prop("integer", "可选：最多返回 30 本")
+                )
+            )
+        )
+        arr.add(
+            fnTool(
                 name = "search_book_sources",
                 description = "直接在用户已导入的自定义书源（Legado JSON 书源）中并发搜索书名或按标签浏览分类发现页，准确率最高、无搜索引擎垃圾站。若用户已导入书源，找书/按标签发现时应优先调用。",
                 props = mapOf(
-                    "query" to prop("string", "可选：书名或作者关键词（走各书源 searchUrl）"),
-                    "tags" to propArray("string", "可选：按标签匹配各书源的分类发现页 exploreUrl，例如 ['玄幻', '完本']"),
+                    "query" to prop("string", "可选：书名关键词（走各书源 searchUrl）"),
+                    "author" to prop("string", "可选：作者名或与书名同时限定"),
+                    "tags" to propArray("string", "可选：未提供书名或作者时进入分类发现模式，例如 ['玄幻', '完本']"),
                     "source_name" to prop("string", "可选：仅检索指定名称的书源"),
                     "max_results" to prop("integer", "最大返回条数，默认 15，最大 30")
                 )
@@ -421,6 +446,7 @@ class BookAgentTools(
                 "crawl_fanqie_novel" -> execCrawlFanqieNovel(args, onStatusUpdate)
                 "search_comics_and_mirrors" -> execSearchComicsAndMirrors(args, onStatusUpdate)
                 "search_book_sources" -> execSearchBookSources(args, onStatusUpdate)
+                "search_books_by_title_author", "search_books_by_metadata" -> execSearchBooksByMetadata(args, onStatusUpdate)
                 "web_search" -> execWebSearch(args, onStatusUpdate)
                 "search_novel_sources" -> execSearchNovelSources(args, onStatusUpdate)
                 "search_book_cover" -> execSearchBookCover(args, onStatusUpdate)
@@ -438,7 +464,7 @@ class BookAgentTools(
                 "server_queue_tts_audio" -> execServerQueueTtsAudio(args)
                 else -> error("未知工具：$toolName")
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     // ==================== 0A. Discover New Books by Real Platform Tags (Fanqie/JJWXC/Bangumi/MangaDex + Legado Sources) ====================
@@ -464,47 +490,25 @@ class BookAgentTools(
         }
         val effectiveTags = (rawTags + listOfNotNull(statusKeyword.takeIf { it.isNotBlank() })).distinct()
 
-        // Step 1 (Primary): Real Structured Tag Databases (concurrent across Fanqie / JJWXC / Bangumi / MangaDex / Gutendex)
+        // The same coordinator also queries imported Legado explore rules. Keep legacy
+        // response keys for existing Agent prompts, and expose the single ranked set.
         val structuredResult = searchEngine.discoverByTagsAsync(
-            tags = rawTags,
-            mediaType = mediaType,
-            status = engineStatus,
-            sort = sort,
-            page = page,
-            limit = maxResults,
-            excludeTags = excludeTags,
-            onStatus = onStatus
+            tags = rawTags, mediaType = mediaType, status = engineStatus, sort = sort,
+            page = page, limit = maxResults, excludeTags = excludeTags, onStatus = onStatus
         )
         val structuredOk = structuredResult["ok"] as? Boolean ?: false
 
         @Suppress("UNCHECKED_CAST")
-        val platformBooks = (structuredResult["books"] as? List<Map<String, Any>>).orEmpty()
-        @Suppress("UNCHECKED_CAST")
-        val sourceDiagnostics = (structuredResult["sourceDiagnostics"] as? List<Map<String, Any>>).orEmpty()
-
-        // Step 2: Query matching exploreUrl categories from enabled custom Legado book sources
-        val sourceHits = mutableListOf<Map<String, Any>>()
-        val enabledSources = bookSourceStore.getEnabledSources()
-        if (enabledSources.isNotEmpty() && mediaType != "comic") {
-            onStatus("正在检索已导入书源的分类发现页（${effectiveTags.joinToString("/")}）...")
-            val explored = queryBookSourcesByTags(enabledSources, effectiveTags, limitPerSource = 8)
-            for (item in explored) {
-                val combined = "${item.title} ${item.kind} ${item.intro}".lowercase(Locale.US)
-                if (excludeTags.any { ex -> combined.contains(ex.lowercase(Locale.US)) }) continue
-                sourceHits.add(
-                    mapOf(
-                        "title" to item.title,
-                        "author" to item.author,
-                        "kind" to item.kind,
-                        "intro" to item.intro,
-                        "bookUrl" to item.bookUrl,
-                        "sourceName" to item.sourceName,
-                        "sourceType" to "imported_book_source",
-                        "verifiedCrawlable" to true
-                    )
-                )
-            }
+        val allBooks = (structuredResult["books"] as? List<Map<String, Any>>).orEmpty()
+        val platformBooks = allBooks.filter { it["imported"] != true }
+        val sourceHits = allBooks.filter { it["imported"] == true }.map { item ->
+            item + mapOf(
+                "bookUrl" to item["url"].toString(),
+                "sourceName" to item["platform"].toString(),
+                "sourceType" to "imported_book_source"
+            )
         }
+        val sourceDiagnostics = structuredResult["sourceDiagnostics"] ?: emptyList<Map<String, Any>>()
 
         // Step 3 (Fallback only when structured real-tag databases returned < 4 results): targeted web booklists
         val discoveredFromWeb = if (platformBooks.size + sourceHits.size < 4 && mediaType != "comic") {
@@ -545,9 +549,10 @@ class BookAgentTools(
                 "matchedPlatformTags" to (structuredResult["matchedPlatformTags"] ?: emptyList<String>()),
                 "sourceStats" to (structuredResult["sourceStats"] ?: emptyMap<String, Int>()),
                 "sourceDiagnostics" to sourceDiagnostics,
+                "books" to allBooks,
                 "platformTagBooksCount" to platformBooks.size,
                 "platformTagBooks" to platformBooks.take(maxResults),
-                "importedSourceCount" to enabledSources.size,
+                "importedSourceCount" to bookSourceStore.getEnabledSources().size,
                 "fromBookSourcesCount" to sourceHits.size,
                 "fromBookSources" to sourceHits.take(maxResults),
                 "webDiscoveredCount" to discoveredFromWeb.size,
@@ -969,41 +974,41 @@ class BookAgentTools(
         )
     }
 
+    private suspend fun execSearchBooksByMetadata(args: JsonObject, onStatus: (String) -> Unit): String {
+        val title = args.str("title").trim()
+        val author = args.str("author").trim()
+        require(title.isNotEmpty() || author.isNotEmpty()) { "请提供书名或作者" }
+        val request = BookSearchRequest(
+            query = title.ifBlank { author },
+            mode = if (title.isBlank()) BookSearchMode.AUTHOR else BookSearchMode.TITLE,
+            author = author, limit = args.int("max_results", 20).coerceIn(1, 30)
+        )
+        val result = searchEngine.searchCatalog(request, onStatus)
+        val error = searchEngine.searchError(result)
+        return gson.toJson(linkedMapOf(
+            "ok" to (error == null), "error" to error, "count" to result.items.size,
+            "books" to with(searchEngine) { result.items.map { it.toMap() } },
+            "sourceDiagnostics" to result.diagnostics.map { it.toMap() }
+        ))
+    }
+
     // ==================== 0B. Search Imported Custom Legado Book Sources ====================
     private suspend fun execSearchBookSources(args: JsonObject, onStatus: (String) -> Unit): String {
-        val query = args.str("query")
+        val query = args.str("query").trim()
+        val author = args.str("author").trim()
         val tags = args.stringList("tags")
-        val sourceNameFilter = args.str("source_name")
-        val maxResults = args.int("max_results", 15).coerceIn(1, 30)
-
-        val enabled = bookSourceStore.getEnabledSources().filter { src ->
-            sourceNameFilter.isBlank() || src.bookSourceName.contains(sourceNameFilter, ignoreCase = true)
+        val sourceName = args.str("source_name").takeIf { it.isNotBlank() }
+        val limit = args.int("max_results", 15).coerceIn(1, 30)
+        val enabled = bookSourceStore.getEnabledSources().filter { source ->
+            sourceName == null || source.bookSourceName.contains(sourceName, ignoreCase = true)
         }
-        if (enabled.isEmpty()) {
-            return gson.toJson(
-                mapOf(
-                    "ok" to false,
-                    "error" to "当前尚未导入或启用任何自定义书源。可提示用户在「Agent 设置 → 自定义书源管理」中粘贴 Legado 书源 JSON 或导入书源链接。",
-                    "importedSourceCount" to 0
-                )
-            )
-        }
-
-        val items = mutableListOf<BookSourceSearchItem>()
-        if (query.isNotBlank()) {
-            onStatus("正在并发检索 ${enabled.size} 个自定义书源：「$query」...")
-            items.addAll(queryBookSourcesByKeyword(enabled, query, limitPerSource = 6))
-        }
-        if (tags.isNotEmpty()) {
-            onStatus("正在按标签浏览自定义书源分类页：${tags.joinToString("/")}...")
-            items.addAll(queryBookSourcesByTags(enabled, tags, limitPerSource = 8))
-        }
-        if (query.isBlank() && tags.isEmpty()) {
-            // Return summary of available sources and their explore categories/tags
+        if (enabled.isEmpty()) return gson.toJson(mapOf(
+            "ok" to false, "error" to "未找到已启用的自定义书源", "importedSourceCount" to 0
+        ))
+        if (query.isBlank() && author.isBlank() && tags.isEmpty()) {
             val summary = enabled.map { src ->
                 mapOf(
-                    "name" to src.bookSourceName,
-                    "url" to src.bookSourceUrl,
+                    "name" to src.bookSourceName, "url" to src.bookSourceUrl,
                     "group" to src.bookSourceGroup.orEmpty(),
                     "hasSearch" to !src.searchUrl.isNullOrBlank(),
                     "exploreTags" to LegadoRuleEngine.parseExploreCategories(src).map { it.title }.take(20)
@@ -1012,100 +1017,45 @@ class BookAgentTools(
             return gson.toJson(mapOf("ok" to true, "enabledCount" to enabled.size, "sources" to summary))
         }
 
-        val deduped = items.distinctBy { it.bookUrl }.take(maxResults)
-        return gson.toJson(
-            mapOf(
-                "ok" to true,
-                "enabledSourcesChecked" to enabled.size,
-                "count" to deduped.size,
-                "results" to deduped.map {
-                    mapOf(
-                        "title" to it.title,
-                        "author" to it.author,
-                        "bookUrl" to it.bookUrl,
-                        "kind" to it.kind,
-                        "intro" to it.intro,
-                        "lastChapter" to it.lastChapter,
-                        "coverUrl" to it.coverUrl,
-                        "sourceName" to it.sourceName,
-                        "sourceUrl" to it.sourceUrl
+        val request = BookSearchRequest(
+            query = query.ifBlank { author }.ifBlank { tags.joinToString(" ") },
+            mode = when {
+                query.isNotBlank() -> BookSearchMode.TITLE
+                author.isNotBlank() -> BookSearchMode.AUTHOR
+                else -> BookSearchMode.TAGS
+            },
+            author = author, tags = tags, limit = limit, sourceName = sourceName
+        )
+        onStatus("正在检索已启用的自定义书源...")
+        val result = importedSearchProvider.search(request)
+        val aligned = if (request.mode != BookSearchMode.TAGS) result.items else result.items.map { item ->
+            val match = searchEngine.evaluateTagAlignment(tags, item.tags, item.summary, item.title)
+            item.copy(matchedQueryTags = match.matchedQueryTags, unverifiedQueryTags = match.unverifiedQueryTags, matchScore = match.matchScore)
+        }
+        val books = aggregateBookResults(aligned, request)
+        val error = searchEngine.searchError(result.copy(items = books))
+        return gson.toJson(mapOf(
+            "ok" to (error == null), "error" to error,
+            "enabledSourcesChecked" to result.diagnostics.count { it.status == "ok" || it.status == "empty" },
+            "count" to books.size, "sourceDiagnostics" to result.diagnostics.map { it.toMap() },
+            "results" to with(searchEngine) {
+                books.map {
+                    it.toMap() + mapOf(
+                        "bookUrl" to it.url, "kind" to it.tags.joinToString(" "), "intro" to it.summary,
+                        "sourceName" to it.platform
                     )
                 }
-            )
-        )
+            }
+        ))
     }
 
     private suspend fun queryBookSourcesByKeyword(
         sources: List<LegadoBookSource>,
         keyword: String,
         limitPerSource: Int
-    ): List<BookSourceSearchItem> = coroutineScope {
-        val sem = Semaphore(5)
-        sources
-            .filter { !it.searchUrl.isNullOrBlank() && !domainHealthStore.isBlocked(it.bookSourceUrl) }
-            .take(12)
-            .map { src ->
-                async(Dispatchers.IO) {
-                    sem.withPermit {
-                        runCatching {
-                            val reqSpec = LegadoRuleEngine.buildSearchRequest(src, keyword) ?: return@withPermit emptyList()
-                            val fetched = executeCustomSearchRequest(reqSpec, probeClient)
-                            if (fetched.statusCode !in 200..299 || WebViewPageFetcher.detectCaptchaOrBotGate(fetched.text)) {
-                                domainHealthStore.recordFailure(
-                                    src.bookSourceUrl,
-                                    if (fetched.statusCode !in 200..299) "HTTP ${fetched.statusCode}" else "验证码拦截",
-                                    isHardBlock = fetched.statusCode in listOf(403, 429) || WebViewPageFetcher.detectCaptchaOrBotGate(fetched.text)
-                                )
-                                return@withPermit emptyList()
-                            }
-                            val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
-                            val found = LegadoRuleEngine.extractSearchItems(doc, fetched.finalUrl, src, src.ruleSearch, limitPerSource)
-                            if (found.isNotEmpty()) domainHealthStore.recordSuccess(src.bookSourceUrl)
-                            found
-                        }.getOrDefault(emptyList())
-                    }
-                }
-            }
-            .awaitAll()
-            .flatten()
-    }
-
-    private suspend fun queryBookSourcesByTags(
-        sources: List<LegadoBookSource>,
-        tags: List<String>,
-        limitPerSource: Int
-    ): List<BookSourceSearchItem> = coroutineScope {
-        val sem = Semaphore(5)
-        val lowerTags = tags.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }
-        val targets = sources
-            .filter { it.enabledExplore && !it.exploreUrl.isNullOrBlank() && !domainHealthStore.isBlocked(it.bookSourceUrl) }
-            .flatMap { src ->
-                val cats = LegadoRuleEngine.parseExploreCategories(src)
-                cats.filter { cat ->
-                    val ct = cat.title.lowercase(Locale.US)
-                    lowerTags.any { t -> ct.contains(t) || t.contains(ct) }
-                }.take(2).map { cat -> src to cat }
-            }
-            .take(10)
-
-        targets.map { (src, cat) ->
-            async(Dispatchers.IO) {
-                sem.withPermit {
-                    runCatching {
-                        val fetched = fetchTextAutoCharset(cat.url, client = probeClient, customHeaders = LegadoRuleEngine.parseHeadersJson(src.header))
-                        if (fetched.statusCode !in 200..299 || WebViewPageFetcher.detectCaptchaOrBotGate(fetched.text)) {
-                            return@withPermit emptyList()
-                        }
-                        val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
-                        val rule = src.ruleExplore ?: src.ruleSearch
-                        val found = LegadoRuleEngine.extractSearchItems(doc, fetched.finalUrl, src, rule, limitPerSource)
-                        if (found.isNotEmpty()) domainHealthStore.recordSuccess(src.bookSourceUrl)
-                        found
-                    }.getOrDefault(emptyList())
-                }
-            }
-        }.awaitAll().flatten()
-    }
+    ): List<BookSourceSearchItem> = importedSearchProvider.searchRaw(
+        BookSearchRequest(keyword, BookSearchMode.TITLE), sources, limitPerSource
+    ).items
 
     // ==================== 1. Web Search (Bing CN + Sogou + DuckDuckGo, Anti-Pollution & Blocklist-Aware) ====================
     private fun execWebSearch(args: JsonObject, onStatus: (String) -> Unit): String {
@@ -1417,9 +1367,9 @@ class BookAgentTools(
                         val doc = Jsoup.parse(fetched.text, fetched.finalUrl)
                         val rule = NovelSiteRules.matchRule(fetched.finalUrl)
                         val customSource = bookSourceStore.findMatchingSource(fetched.finalUrl)
-                        val catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it) }
+                        val catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
                             ?: NovelSiteRules.extractCatalog(doc, fetched.finalUrl, rule)
-                        val chapter = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it) }
+                        val chapter = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
                             ?: NovelSiteRules.extractChapter(doc, fetched.finalUrl, rule)
                         val block = NovelSiteRules.analyzeBlockOrProtection(
                             url = fetched.finalUrl,
@@ -2129,9 +2079,9 @@ class BookAgentTools(
         }
 
         var doc = Jsoup.parse(fetched.text, fetched.finalUrl)
-        var catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it) }
+        var catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
             ?: NovelSiteRules.extractCatalog(doc, fetched.finalUrl, rule)
-        var chapter = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it) }
+        var chapter = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
             ?: NovelSiteRules.extractChapter(doc, fetched.finalUrl, rule)
         var block = NovelSiteRules.analyzeBlockOrProtection(
             url = fetched.finalUrl,
@@ -2161,9 +2111,9 @@ class BookAgentTools(
             } else if (wv.html.isNotBlank()) {
                 fetched = HttpFetchResult(text = wv.html, finalUrl = wv.finalUrl, statusCode = 200, usedWebView = true)
                 doc = Jsoup.parse(fetched.text, fetched.finalUrl)
-                catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it) }
+                catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
                     ?: NovelSiteRules.extractCatalog(doc, fetched.finalUrl, rule)
-                chapter = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it) }
+                chapter = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
                     ?: NovelSiteRules.extractChapter(doc, fetched.finalUrl, rule)
                 block = NovelSiteRules.analyzeBlockOrProtection(
                     url = fetched.finalUrl,
@@ -2293,7 +2243,7 @@ class BookAgentTools(
                 val customHeaders = customSource?.let { LegadoRuleEngine.parseHeadersJson(it.header) } ?: emptyMap()
                 var fetched = fetchTextAutoCharset(tocUrl, customHeaders = customHeaders)
                 var doc = Jsoup.parse(fetched.text, fetched.finalUrl)
-                var catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it) }
+                var catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
                     ?: NovelSiteRules.extractCatalog(doc, fetched.finalUrl, rule)
 
                 // If TOC page is a JS-rendered shell, try headless WebView fallback once
@@ -2310,7 +2260,7 @@ class BookAgentTools(
                     if (!wv.isCaptchaOrBotGate && wv.html.isNotBlank()) {
                         fetched = HttpFetchResult(text = wv.html, finalUrl = wv.finalUrl, statusCode = 200, usedWebView = true)
                         doc = Jsoup.parse(fetched.text, fetched.finalUrl)
-                        catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it) }
+                        catalog = customSource?.let { LegadoRuleEngine.extractCatalogWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
                             ?: NovelSiteRules.extractCatalog(doc, fetched.finalUrl, rule)
                     }
                 }
@@ -2553,7 +2503,7 @@ class BookAgentTools(
             }.getOrNull() ?: break
 
             var doc = Jsoup.parse(fetched.text, fetched.finalUrl)
-            var extracted = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it) }
+            var extracted = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
                 ?: NovelSiteRules.extractChapter(doc, fetched.finalUrl, rule)
 
             // Automatic WebView fallback for JS-rendered chapter body (never triggered on CAPTCHA)
@@ -2578,7 +2528,7 @@ class BookAgentTools(
                 if (wv.html.isNotBlank()) {
                     fetched = HttpFetchResult(text = wv.html, finalUrl = wv.finalUrl, statusCode = 200, usedWebView = true)
                     doc = Jsoup.parse(fetched.text, fetched.finalUrl)
-                    extracted = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it) }
+                    extracted = customSource?.let { LegadoRuleEngine.extractChapterWithSource(doc, fetched.finalUrl, it, rawBody = fetched.text) }
                         ?: NovelSiteRules.extractChapter(doc, fetched.finalUrl, rule)
                 }
             }
@@ -3043,43 +2993,6 @@ class BookAgentTools(
             }
         }
         return lastResult ?: error("请求失败：$url")
-    }
-
-    private fun executeCustomSearchRequest(
-        spec: ParsedSearchRequestSpec,
-        client: OkHttpClient = probeClient
-    ): HttpFetchResult {
-        val fallbackRef = runCatching {
-            val u = URI(spec.url)
-            "${u.scheme}://${u.authority}/"
-        }.getOrNull()
-
-        val reqBuilder = Request.Builder()
-            .url(spec.url)
-            .header("User-Agent", DESKTOP_CHROME_UA)
-            .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
-            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-            .apply {
-                if (!fallbackRef.isNullOrBlank()) header("Referer", fallbackRef)
-                for ((k, v) in spec.headers) {
-                    if (k.isNotBlank() && v.isNotBlank()) header(k, v)
-                }
-            }
-
-        if (spec.method.equals("POST", ignoreCase = true)) {
-            val mediaType = (spec.contentType ?: "application/x-www-form-urlencoded; charset=${spec.charset}").toMediaType()
-            reqBuilder.post((spec.body ?: "").toRequestBody(mediaType))
-        } else {
-            reqBuilder.get()
-        }
-
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            val bytes = resp.body?.bytes() ?: ByteArray(0)
-            val finalUrl = resp.request.url.toString()
-            val headerCharset = resp.body?.contentType()?.charset()?.name() ?: spec.charset
-            val text = decodeHtmlBytes(bytes, headerCharset)
-            return HttpFetchResult(text = text, finalUrl = finalUrl, statusCode = resp.code)
-        }
     }
 
     private fun decodeHtmlBytes(bytes: ByteArray, headerCharset: String?): String {

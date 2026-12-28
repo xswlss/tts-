@@ -378,7 +378,95 @@ export interface PushBookTextParams {
   aiRating?: number;
 }
 
+function writePushedBookFiles(
+  scanner: LocalLibraryScanner,
+  txtPath: string,
+  text: string,
+  jsonPath: string | undefined,
+  json: string | undefined,
+  chapterRegex: string | undefined,
+  minimumChapters: number
+) {
+  const suffix = `.${crypto.randomBytes(6).toString("hex")}`;
+  const files = [{ dest: txtPath, content: text }];
+  if (jsonPath && json !== undefined) files.push({ dest: jsonPath, content: json });
+  const staged = files.map(({ dest, content }) => ({
+    dest, content, temp: `${dest}${suffix}.tmp`, backup: `${dest}${suffix}.bak`,
+    backedUp: false, published: false,
+  }));
+
+  try {
+    for (const file of staged) {
+      fs.writeFileSync(file.temp, file.content, { encoding: "utf8", flag: "wx" });
+    }
+    const parsed = scanner.parseBookFile(staged[0].temp, staged[1]?.temp, chapterRegex);
+    if (parsed.totalWordCount === 0 || parsed.chapters.length < minimumChapters) {
+      throw new Error("推送后的正文为空或章节不完整");
+    }
+    for (const file of staged) {
+      if (fs.existsSync(file.dest)) {
+        fs.linkSync(file.dest, file.backup);
+        file.backedUp = true;
+      }
+    }
+    for (const file of staged) {
+      fs.renameSync(file.temp, file.dest);
+      file.published = true;
+      scanner.invalidateCache(file.dest);
+    }
+    return parsed;
+  } catch (err) {
+    for (const file of staged) {
+      if (!file.published) continue;
+      try {
+        if (file.backedUp) fs.renameSync(file.backup, file.dest);
+        else fs.rmSync(file.dest);
+      } catch (rollbackError) {
+        // Retain the backup if the filesystem also refuses the rollback.
+        file.backedUp = false;
+        console.error("[Downloader] Failed to roll back " + file.dest, rollbackError);
+      }
+    }
+    throw err;
+  } finally {
+    for (const file of staged) {
+      scanner.invalidateCache(file.temp);
+      fs.rmSync(file.temp, { force: true });
+      if (file.backedUp) fs.rmSync(file.backup, { force: true });
+    }
+  }
+}
+
+const bookTextWrites = new WeakMap<JsonStore, Map<string, Promise<unknown>>>();
+
 export async function pushBookText(
+  store: JsonStore,
+  scanner: LocalLibraryScanner,
+  params: PushBookTextParams,
+  cloudStorage?: CloudStorageManager
+) {
+  const bookId = params.bookId?.trim();
+  if (!bookId) return writeBookText(store, scanner, params, cloudStorage);
+
+  // Serialize a book's local publish and upload so an older append cannot finish uploading last.
+  let writes = bookTextWrites.get(store);
+  if (!writes) {
+    writes = new Map();
+    bookTextWrites.set(store, writes);
+  }
+  const previous = writes.get(bookId);
+  const task = (previous ?? Promise.resolve())
+    .catch(() => {})
+    .then(() => writeBookText(store, scanner, params, cloudStorage));
+  writes.set(bookId, task);
+  try {
+    return await task;
+  } finally {
+    if (writes.get(bookId) === task) writes.delete(bookId);
+  }
+}
+
+async function writeBookText(
   store: JsonStore,
   scanner: LocalLibraryScanner,
   params: PushBookTextParams,
@@ -399,139 +487,82 @@ export async function pushBookText(
 
   const requestedBookId = params.bookId?.trim();
   const existing = requestedBookId ? store.getBook(requestedBookId) : undefined;
-  const effectiveMode: "create" | "append" | "replace" =
-    params.mode ?? (existing ? "append" : "create");
-
-  // If appending to a book whose local cache was evicted to Google Drive, hydrate it first
-  if (existing && effectiveMode === "append" && cloudStorage) {
-    await cloudStorage.ensureBookLocal(existing, store);
-  }
-
-  const bookId =
-    requestedBookId || `ai_txt_${crypto.randomBytes(6).toString("hex")}`;
+  const effectiveMode = params.mode ?? (existing ? "append" : "create");
+  const appending = existing && effectiveMode === "append" ? existing : undefined;
+  const bookId = requestedBookId || `ai_txt_${crypto.randomBytes(6).toString("hex")}`;
   const bookTitle = params.title?.trim() || existing?.title || "AI 投喂小说";
   const bookAuthor = params.author?.trim() || existing?.author || "佚名";
+  const regex = params.chapterRegex ? scanner.compileRegex(params.chapterRegex) : undefined;
 
-  const txtFilePath =
-    existing?.localFilePath && existing.localFilePath.endsWith(".txt")
-      ? existing.localFilePath
-      : path.join(textsDir, `${sanitizeFileSlug(bookId)}.txt`);
-
-  let chaptersJsonPath: string | undefined = existing?.chaptersJsonPath;
-
-  if (hasStructuredChapters) {
-    chaptersJsonPath = chaptersJsonPath ?? path.join(textsDir, `${sanitizeFileSlug(bookId)}.chapters.json`);
-    let existingChapters: Array<{ title: string; content: string }> = [];
-
-    if (effectiveMode === "append") {
-      if (fs.existsSync(chaptersJsonPath)) {
-        const prev = JSON.parse(fs.readFileSync(chaptersJsonPath, "utf-8")) as {
-          chapters?: Array<{ title: string; content: string }>;
-        };
-        existingChapters = prev.chapters ?? [];
-      } else if (existing?.localFilePath && fs.existsSync(existing.localFilePath)) {
-        // Migrate previously raw-text book into structured chapters seamlessly
-        const prevParsed = scanner.parseBookFile(existing.localFilePath);
-        existingChapters = prevParsed.chapters.map((c) => ({ title: c.title, content: c.content }));
-      }
+  let previous: ReturnType<LocalLibraryScanner["parseBookFile"]> | undefined;
+  let oldChapters: Array<{ title: string; content: string }> = [];
+  let previousIsTxt = false;
+  if (appending) {
+    const usesStructured = Boolean(appending.chaptersJsonPath || appending.cloudChaptersJsonPath);
+    let sourcePath = usesStructured ? appending.chaptersJsonPath : appending.localFilePath;
+    if ((!sourcePath || !fs.existsSync(sourcePath)) && cloudStorage) {
+      const restored = await cloudStorage.ensureBookLocal(appending, store);
+      if (!restored) throw new Error("无法恢复原书正文，取消追加");
+      if (store.getBook(bookId) !== appending) throw new Error("原书在恢复期间发生变更，请重试追加");
+      sourcePath = usesStructured ? appending.chaptersJsonPath : appending.localFilePath;
     }
-
-    const mergedChapters = [
-      ...existingChapters,
-      ...params.chapters!
-        .map((c, idx) => ({
-          title: String(c.title || `第 ${existingChapters.length + idx + 1} 章`).trim(),
-          content: String(c.content ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim(),
-        }))
-        .filter((c) => c.content.length > 0),
-    ];
-
-    if (mergedChapters.length === 0) {
-      throw new Error("chapters 中没有有效正文内容");
+    if (!sourcePath || !fs.existsSync(sourcePath)) throw new Error("原书正文缺失，取消追加");
+    previousIsTxt = !usesStructured && path.extname(sourcePath).toLowerCase() === ".txt";
+    try {
+      previous = scanner.parseBookFile(sourcePath, usesStructured ? sourcePath : undefined, params.chapterRegex);
+      oldChapters = usesStructured
+        ? JSON.parse(fs.readFileSync(sourcePath, "utf8")).chapters
+        : previous.chapters.map(({ title, content }) => ({ title, content }));
+    } catch (err) {
+      throw new Error("原书正文无法读取，取消追加", { cause: err });
     }
-
-    fs.writeFileSync(
-      chaptersJsonPath,
-      JSON.stringify(
-        {
-          title: bookTitle,
-          author: bookAuthor,
-          description: params.description?.trim() || existing?.description || "",
-          chapters: mergedChapters,
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    // Also keep a readable UTF-8 .txt backup copy on disk
-    const readableTxt = mergedChapters.map((c) => `${c.title}\n\n${c.content}`).join("\n\n");
-    fs.writeFileSync(txtFilePath, readableTxt, "utf-8");
-    scanner.invalidateCache(chaptersJsonPath);
-    scanner.invalidateCache(txtFilePath);
-  } else {
-    // Raw text mode: auto-parse chapters with chapterRegex
-    const cleanIncoming = params.content!.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-
-    if (effectiveMode === "append" && chaptersJsonPath && fs.existsSync(chaptersJsonPath)) {
-      // Book already uses structured JSON: parse incoming raw text and append parsed chapters
-      const parsedChunk = scanner.parseTxtText(
-        cleanIncoming,
-        bookTitle,
-        params.chapterRegex ? scanner.compileRegex(params.chapterRegex) : undefined
-      );
-      const prev = JSON.parse(fs.readFileSync(chaptersJsonPath, "utf-8")) as {
-        title?: string;
-        author?: string;
-        description?: string;
-        chapters?: Array<{ title: string; content: string }>;
-      };
-      const merged = [
-        ...(prev.chapters ?? []),
-        ...parsedChunk.chapters.map((c) => ({ title: c.title, content: c.content })),
-      ];
-      fs.writeFileSync(
-        chaptersJsonPath,
-        JSON.stringify(
-          {
-            title: bookTitle,
-            author: bookAuthor,
-            description: params.description?.trim() || prev.description || "",
-            chapters: merged,
-          },
-          null,
-          2
-        ),
-        "utf-8"
-      );
-      const readableTxt = merged.map((c) => `${c.title}\n\n${c.content}`).join("\n\n");
-      fs.writeFileSync(txtFilePath, readableTxt, "utf-8");
-      scanner.invalidateCache(chaptersJsonPath);
-      scanner.invalidateCache(txtFilePath);
-    } else {
-      // Remove stale chaptersJsonPath if replacing with raw text
-      if (effectiveMode === "replace" && chaptersJsonPath && fs.existsSync(chaptersJsonPath)) {
-        try {
-          fs.unlinkSync(chaptersJsonPath);
-        } catch {
-          // ignore
-        }
-        chaptersJsonPath = undefined;
-      }
-
-      if (effectiveMode === "append" && fs.existsSync(txtFilePath)) {
-        fs.appendFileSync(txtFilePath, `\n\n${cleanIncoming}`, "utf-8");
-      } else {
-        fs.writeFileSync(txtFilePath, cleanIncoming, "utf-8");
-      }
-      scanner.invalidateCache(txtFilePath);
+    if (previous.totalWordCount === 0 || previous.chapters.length < appending.totalChapters) {
+      throw new Error("原书正文为空或章节不完整，取消追加");
     }
   }
 
-  const parsed = scanner.parseBookFile(txtFilePath, chaptersJsonPath, params.chapterRegex);
-  if (parsed.chapters.length === 0) {
-    throw new Error("未能从推送的文本中解析出任何有效内容");
+  const txtFilePath = existing?.localFilePath?.toLowerCase().endsWith(".txt")
+    ? existing.localFilePath
+    : path.join(textsDir, `${sanitizeFileSlug(bookId)}.txt`);
+  const cleanIncoming = hasRawContent ? params.content!.replace(/\r\n?/g, "\n").trim() : "";
+  const useStructured = hasStructuredChapters || (appending && !previousIsTxt);
+  const chaptersJsonPath = useStructured
+    ? existing?.chaptersJsonPath ?? path.join(textsDir, `${sanitizeFileSlug(bookId)}.chapters.json`)
+    : undefined;
+
+  let txt = cleanIncoming;
+  let chaptersJson: string | undefined;
+  if (chaptersJsonPath) {
+    const newChapters = hasStructuredChapters
+      ? params.chapters!.map((ch, index) => ({
+          title: String(ch.title || `第 ${oldChapters.length + index + 1} 章`).trim(),
+          content: String(ch.content ?? "").replace(/\r\n?/g, "\n").trim(),
+        })).filter((ch) => ch.content.length > 0)
+      : scanner.parseTxtText(cleanIncoming, bookTitle, regex).chapters;
+    if (newChapters.length === 0) throw new Error("追加或推送的章节没有有效正文内容");
+    const chapters = [...oldChapters, ...newChapters.map(({ title, content }) => ({ title, content }))];
+    chaptersJson = JSON.stringify({
+      title: bookTitle,
+      author: bookAuthor,
+      description: params.description?.trim() || previous?.description || existing?.description || "",
+      chapters,
+    }, null, 2);
+    txt = chapters.map(({ title, content }) => `${title}\n\n${content}`).join("\n\n");
+  } else if (appending) {
+    const original = scanner.decodeBufferAuto(fs.readFileSync(txtFilePath));
+    txt = `${original}\n\n${cleanIncoming}`;
+  }
+
+  const parsed = writePushedBookFiles(
+    scanner, txtFilePath, txt, chaptersJsonPath, chaptersJson, params.chapterRegex, previous?.chapters.length ?? 0
+  );
+  if (effectiveMode === "replace" && !chaptersJsonPath && existing?.chaptersJsonPath) {
+    try {
+      fs.rmSync(existing.chaptersJsonPath, { force: true });
+      scanner.invalidateCache(existing.chaptersJsonPath);
+    } catch {
+      // Match the existing best-effort cleanup of the superseded chapter file.
+    }
   }
 
   const now = Date.now();

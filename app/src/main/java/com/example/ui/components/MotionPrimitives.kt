@@ -53,6 +53,9 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -291,7 +294,8 @@ fun SlidingSegmentedControl(
     unselectedTextColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     badgeCounts: List<Int> = emptyList(),
     badgeActiveColor: Color = MaterialTheme.colorScheme.primary,
-    itemTestTags: List<String> = emptyList()
+    itemTestTags: List<String> = emptyList(),
+    exposeTabSelection: Boolean = false
 ) {
     if (items.isEmpty()) return
     val clampedIndex = selectedIndex.coerceIn(0, items.lastIndex)
@@ -337,8 +341,10 @@ fun SlidingSegmentedControl(
                         .clickable(
                             interactionSource = interactionSource,
                             indication = null,
+                            role = if (exposeTabSelection) Role.Tab else null,
                             onClick = { onSelect(index) }
-                        ),
+                        )
+                        .then(if (exposeTabSelection) Modifier.semantics { selected = isSelected } else Modifier),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(

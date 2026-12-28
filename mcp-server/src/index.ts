@@ -5,11 +5,16 @@ import { Readable } from "node:stream";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { JsonStore } from "./store.js";
+import { deviceBookId, JsonStore } from "./store.js";
 import { LocalLibraryScanner } from "./scanner.js";
 import { CloudStorageManager } from "./cloudStorage.js";
 import { AppUpdateManager } from "./appUpdate.js";
 import { createAudiobookMcpServer } from "./mcpTools.js";
+import { createResearchRouter } from "./research/api.js";
+import { publicCatalogueProviders } from "./research/catalogues.js";
+import { configuredResearchModel } from "./research/modelGateway.js";
+import { ResearchService } from "./research/service.js";
+import { ResearchStore } from "./research/store.js";
 import { fetchWebPageSafe, importBookFromUrl, pushBookText } from "./downloader.js";
 import {
   crawlFanqieBookToServer,
@@ -41,6 +46,9 @@ const GITHUB_UPDATE_REPO = (process.env.GITHUB_UPDATE_REPO ?? "xswlss/tts-").tri
 const GITHUB_TOKEN = (process.env.GITHUB_TOKEN ?? "").trim();
 
 const store = new JsonStore(DATA_DIR);
+const research = new ResearchService(new ResearchStore(path.join(DATA_DIR, "research")), publicCatalogueProviders(),
+  { model: configuredResearchModel(process.env) });
+const mcpResearchEnabled = Boolean(AUTH_TOKEN) && process.env.MCP_RESEARCH_ENABLED === "1";
 const scanner = new LocalLibraryScanner(BOOKS_DIR, CHAPTER_REGEX);
 const cloudStorage = new CloudStorageManager(BOOKS_DIR, GDRIVE_RCLONE_REMOTE, LOCAL_CACHE_MAX_MB);
 const audioJobs = new AudioJobManager(DATA_DIR, cloudStorage, process.env.COLAB_NOTEBOOK_URL ?? "");
@@ -145,6 +153,8 @@ function deviceAuthMiddleware(req: Request, res: Response, next: NextFunction): 
   next();
 }
 
+app.use("/api/research", createResearchRouter(research, deviceAuthMiddleware));
+
 // 3. Health Auth (allows either approved mobile device OR MCP_AUTH_TOKEN for server monitoring)
 function healthAuthMiddleware(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearerOrQueryToken(req);
@@ -161,7 +171,8 @@ async function handleMcpPost(req: Request, res: Response): Promise<void> {
     const rpcMethod = typeof req.body?.method === "string" ? req.body.method : "unknown";
     const toolName = typeof req.body?.params?.name === "string" ? ` (${req.body.params.name})` : "";
     console.log(`[MCP] POST /mcp -> ${rpcMethod}${toolName}`);
-    const server = createAudiobookMcpServer(store, scanner, cloudStorage, BOOKS_DIR);
+    const server = createAudiobookMcpServer(store, scanner, cloudStorage, BOOKS_DIR,
+      mcpResearchEnabled && req.headers.authorization === `Bearer ${AUTH_TOKEN}` ? research : undefined);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -389,21 +400,20 @@ app.post("/api/scan", deviceAuthMiddleware, (_req: Request, res: Response) => {
 });
 
 app.post("/api/sync", deviceAuthMiddleware, async (req: Request, res: Response) => {
-  const incomingBooks = (req.body?.books ?? []) as BookRecord[];
-  const incomingDeleted = (req.body?.deletedBookIds ?? []) as string[];
+  const incomingBooks: unknown[] = Array.isArray(req.body?.books) ? req.body.books : [];
+  const incomingDeleted: unknown[] = Array.isArray(req.body?.deletedBookIds) ? req.body.deletedBookIds : [];
 
   for (const deletedId of incomingDeleted) {
-    if (typeof deletedId === "string" && deletedId.trim()) {
-      const existing = store.getBook(deletedId.trim());
-      if (existing) await cloudStorage.deleteCloudFiles(existing);
-      store.deleteBook(deletedId.trim(), { deleteLocalFiles: true, emitReason: "book_deleted" });
-    }
+    const bookId = deviceBookId(deletedId);
+    if (!bookId) continue;
+    const existing = store.getBook(bookId);
+    if (existing) await cloudStorage.deleteCloudFiles(existing);
+    store.deleteBook(bookId, { deleteLocalFiles: true, emitReason: "book_deleted" });
   }
 
-  for (const book of incomingBooks) {
-    if (book?.id && book?.title) {
-      store.upsertBook(book);
-    }
+  for (const input of incomingBooks) {
+    const book = store.readDeviceBook(input);
+    if (book?.id && book.title) store.upsertBook(book);
   }
 
   const mergedBooks = store.getAllBooks().map((b) => {
@@ -813,10 +823,10 @@ app.post("/api/tasks/:taskId/complete", deviceAuthMiddleware, async (req: Reques
       return;
     }
 
-    const incomingBook = req.body?.book as BookRecord | undefined;
+    const incomingBook = store.readDeviceBook(req.body?.book);
     const incomingChapters = req.body?.chapters as Array<{ title: string; content: string }> | undefined;
 
-    let finalBookId = incomingBook?.id ?? task.bookId;
+    let finalBookId = incomingBook?.id || deviceBookId(task.bookId);
 
     if (incomingChapters && incomingChapters.length > 0) {
       const { book } = await pushBookText(
@@ -1648,6 +1658,7 @@ function startLocalAdminSocket(): void {
   });
 }
 
+research.recover();
 app.listen(PORT, "0.0.0.0", async () => {
   const gdriveReady = await cloudStorage.isConfigured(true);
   console.log(`[AI 自由听书 MCP Server v2.1] Listening on http://0.0.0.0:${PORT}`);

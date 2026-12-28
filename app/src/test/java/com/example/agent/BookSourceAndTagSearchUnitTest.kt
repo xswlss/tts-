@@ -248,7 +248,7 @@ class BookSourceAndTagSearchUnitTest {
     }
 
     @Test
-    fun dedupeDiscoveredBooks_preservesSameTitleDifferentAuthorAndMergesUnknownAuthor() {
+    fun dedupeDiscoveredBooks_keepsDifferentAuthorsAndUnidentifiedBooksSeparate() {
         val engine = BookSearchEngine(OkHttpClient(), Gson())
         val items = listOf(
             DiscoveredBookItem(
@@ -294,11 +294,11 @@ class BookSourceAndTagSearchUnitTest {
         )
 
         val deduped = engine.dedupeDiscoveredBooks(items, limit = 10)
-        assertEquals(3, deduped.size)
+        assertEquals(4, deduped.size)
         val authorsForChonglai = deduped.filter { it.title == "重来" }.map { it.author }.toSet()
         assertEquals(setOf("作者甲", "作者乙"), authorsForChonglai)
-        val tenDays = deduped.first { it.title == "十日终焉" }
-        assertEquals("杀虫队队员", tenDays.author)
+        val tenDays = deduped.filter { it.title == "十日终焉" }
+        assertEquals(setOf("书籍", "杀虫队队员"), tenDays.map { it.author }.toSet())
     }
 
     @Test

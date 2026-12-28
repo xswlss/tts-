@@ -10,6 +10,7 @@ import com.example.audio.cleanup.SpeechTextPipeline
 import com.example.audio.cleanup.TextCleanupConfig
 import com.example.data.local.ActivitySessionType
 import com.example.data.local.AppPreferences
+import com.example.data.local.BookEntity
 import com.example.data.local.ChapterContentFingerprint
 import com.example.data.local.CloudTtsModels
 import com.example.data.local.EdgeTtsStylePreset
@@ -22,6 +23,7 @@ import com.example.data.repository.BookRepository
 import com.example.data.repository.ResolvedChapterAudio
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +37,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 enum class ChapterCraftAudioState {
     READY_LOCAL,
@@ -99,6 +102,8 @@ class TtsPlaybackController(
     @Volatile
     private var preferRealtimeOverrideBookChapter: Pair<String, Int>? = null
     internal val onlineCircuitBreaker = OnlineTtsCircuitBreaker()
+
+    internal var chapterBookLookupForTest: (suspend (String) -> BookEntity?)? = null
 
     /**
      * Test-only hook invoked right before real-time audio synthesis dispatch so unit tests can
@@ -437,6 +442,7 @@ class TtsPlaybackController(
         replayNow: Boolean = true,
         segConfig: SmartSegmentationConfig = lastSegmentationConfig
     ) {
+        if (activeChapterLoadJob?.isActive == true) return
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank() || s.paragraphs.isEmpty()) return
         val newSig = combinedConfigSignature(s.bookId, config, pronConfig, segConfig)
@@ -793,65 +799,87 @@ class TtsPlaybackController(
         }
     }
 
+    private fun cancelChapterLoad() {
+        val previous = activeChapterLoadJob
+        activeChapterLoadJob = null
+        previous?.cancel()
+    }
+
+    private fun launchChapterLoad(
+        saveOutgoingProgress: Boolean = true,
+        load: suspend (Long) -> Unit
+    ) {
+        val version = playbackLoadVersion.incrementAndGet()
+        val replacingLoad = activeChapterLoadJob?.isActive == true
+        cancelChapterLoad()
+
+        // Main.immediate can enter the loader before launch returns. Register its Job first.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (!isCurrentChapterLoad(version)) return@launch
+                activeRuleReloadJob?.cancel()
+                segmentPauseJob?.cancel()
+                if (saveOutgoingProgress && !replacingLoad) persistCurrentChapterAudioProgress()
+                engineManager.stopCurrent()
+                _state.update { it.copy(isPlaying = false, isBuffering = true, errorMessage = null) }
+                if (isCurrentChapterLoad(version)) load(version)
+            } finally {
+                if (activeChapterLoadJob === coroutineContext[Job]) {
+                    activeChapterLoadJob = null
+                    if (version != playbackLoadVersion.get() && !_state.value.isPlaying) {
+                        _state.update { it.copy(isBuffering = false) }
+                    }
+                }
+            }
+        }
+        activeChapterLoadJob = job
+        job.start()
+    }
+
+    private suspend fun isCurrentChapterLoad(version: Long): Boolean =
+        coroutineContext.isActive && version == playbackLoadVersion.get()
+
     fun startBookPlayback(
         bookId: String,
         chapterIndex: Int? = null,
         paragraphIndex: Int? = null
     ) {
-        scope.launch {
-            persistCurrentChapterAudioProgress()
-            val book = repository.getBookById(bookId) ?: return@launch
-            val targetChapter = (chapterIndex ?: book.currentChapterIndex).coerceAtLeast(0)
-            val fallbackParagraph = (paragraphIndex ?: book.currentParagraphIndex).coerceAtLeast(0)
-
-            _state.update {
-                it.copy(
-                    isActive = true,
-                    bookId = book.id,
-                    bookTitle = book.title,
-                    bookAuthor = book.author,
-                    coverUrl = book.coverUrl,
-                    coverColorSeed = book.coverColorSeed,
-                    totalChapters = book.totalChapters,
-                    isBuffering = true,
-                    errorMessage = null
-                )
-            }
-
+        launchChapterLoad { version ->
             loadAndPlayChapter(
-                bookId = book.id,
-                chapterIndex = targetChapter,
+                version = version,
+                bookId = bookId,
+                requestedChapterIndex = chapterIndex,
                 explicitStartParagraph = paragraphIndex,
-                fallbackParagraph = fallbackParagraph,
-                autoStart = true,
-                resumeSavedChapterProgress = (paragraphIndex == null)
+                fallbackToBookProgress = true,
+                resumeSavedChapterProgress = paragraphIndex == null
             )
         }
     }
 
     private suspend fun loadAndPlayChapter(
+        version: Long,
         bookId: String,
-        chapterIndex: Int,
+        requestedChapterIndex: Int?,
         explicitStartParagraph: Int? = null,
-        fallbackParagraph: Int = 0,
+        fallbackToBookProgress: Boolean = false,
         autoStart: Boolean = true,
         resumeSavedChapterProgress: Boolean = true
     ) {
-        val myVersion = playbackLoadVersion.incrementAndGet()
-        activeRuleReloadJob?.cancel()
-        segmentPauseJob?.cancel()
-        activeSegmentIndex = -1
-        activeMultiVoiceUtteranceIndex = -1
-        activeMultiVoiceChapter = null
-        currentTimeline = null
-        activeResolvedAudio = null
-        activeOfflineChapter = null
-        lastSavedParagraph = -1
-        lastSavedChapterSecond = -1L
+        val lookup = chapterBookLookupForTest
+        val book = if (lookup != null) lookup(bookId) else repository.getBookById(bookId)
+        if (!isCurrentChapterLoad(version)) return
+        if (book == null) {
+            _state.update { it.copy(isBuffering = false) }
+            return
+        }
+        val chapterIndex = (requestedChapterIndex ?: book.currentChapterIndex).coerceAtLeast(0)
+        val fallbackParagraph = (explicitStartParagraph ?: if (fallbackToBookProgress) book.currentParagraphIndex else 0)
+            .coerceAtLeast(0)
 
         // Tier 0 (PRE-NETWORK): Check verified persistent offline package BEFORE calling repository.loadChapterContent()
         // so zero remote content / silent prefetch / metadata / audio calls occur on cold-start offline playback.
         val earlyPrefs = repository.preferences.preferencesFlow.first()
+        if (!isCurrentChapterLoad(version)) return
         val earlyIsMv = earlyPrefs.multiVoiceConfig.isEnabledForBook(bookId)
         val earlyOfflinePkg = offlineAudioManager?.resolveReadyPackageByChapter(
             bookId = bookId,
@@ -860,8 +888,10 @@ class TtsPlaybackController(
                 earlyPrefs.copy(preferCloudChapterAudio = false) else earlyPrefs,
             isMultiVoice = earlyIsMv
         )
-        if (earlyOfflinePkg != null && myVersion == playbackLoadVersion.get()) {
+        if (!isCurrentChapterLoad(version)) return
+        if (earlyOfflinePkg != null) {
             val localChapter = repository.getLocalChapterOnly(bookId, chapterIndex)
+            if (!isCurrentChapterLoad(version)) return
             val manifestParas = earlyOfflinePkg.manifest.rawParagraphs.ifEmpty {
                 val localRaw = earlyOfflinePkg.manifest.rawContentText.ifBlank {
                     localChapter?.content.orEmpty()
@@ -879,7 +909,8 @@ class TtsPlaybackController(
                         segmentationConfig = earlyPrefs.smartSegmentationConfig
                     )
                 }
-                if (myVersion != playbackLoadVersion.get()) return
+                if (!isCurrentChapterLoad(version)) return
+                resetChapterPlayback()
                 activeOfflineChapter = earlyOfflinePkg
                 activeRawTitle = earlyOfflinePkg.manifest.chapterTitle
                 activePreparedChapter = preparedOffline
@@ -931,14 +962,17 @@ class TtsPlaybackController(
                 val savedCraft = earlyOfflinePkg.entity.engineType == "CRAFT_AUDIO"
                 val initialSpeaker = if (earlyIsMv) resolveOfflineSpeakerName(earlyOfflinePkg.manifest, startChunkIdx) else null
                 activeTimelineIdentity = expectedIdentity
-                val book = repository.getBookById(bookId)
                 _state.update {
                     it.copy(
                         isActive = true,
                         bookId = bookId,
+                        bookTitle = book.title,
+                        bookAuthor = book.author,
+                        coverUrl = book.coverUrl,
+                        coverColorSeed = book.coverColorSeed,
                         chapterIndex = chapterIndex,
                         chapterTitle = earlyOfflinePkg.manifest.chapterTitle,
-                        totalChapters = book?.totalChapters ?: it.totalChapters,
+                        totalChapters = book.totalChapters,
                         paragraphs = manifestParas,
                         playbackMode = AudioPlaybackMode.CHAPTER_AUDIO,
                         isCraftChapterAudio = savedCraft,
@@ -963,19 +997,20 @@ class TtsPlaybackController(
                     startChunkIdx,
                     offsetInChunkMs
                 ) == true
-                if (intercepted) return
+                if (intercepted || !isCurrentChapterLoad(version)) return
                 if (autoStart) {
                     ensurePlaybackServiceStarted()
-                    playOfflineChunk(earlyOfflinePkg, startChunkIdx, offsetInChunkMs, earlyPrefs.ttsSpeechRate, totalDur, myVersion)
+                    playOfflineChunk(earlyOfflinePkg, startChunkIdx, offsetInChunkMs, earlyPrefs.ttsSpeechRate, totalDur, version)
                 }
                 return
             }
         }
 
         val result = repository.loadChapterContent(bookId, chapterIndex)
-        if (myVersion != playbackLoadVersion.get()) return
+        if (!isCurrentChapterLoad(version)) return
         result.onSuccess { chapter ->
             val prefs = repository.preferences.preferencesFlow.first()
+            if (!isCurrentChapterLoad(version)) return@onSuccess
             val (paragraphs, prepared) = withContext(Dispatchers.Default) {
                 val rawParas = TextSegmenter.splitParagraphs(chapter.content)
                 val prep = speechTextPipeline.prepareChapter(
@@ -988,18 +1023,9 @@ class TtsPlaybackController(
                 )
                 rawParas to prep
             }
-            if (myVersion != playbackLoadVersion.get()) return@onSuccess
+            if (!isCurrentChapterLoad(version)) return@onSuccess
 
             val contentHash = prepared.rawContentFingerprint
-            activeRawTitle = chapter.title
-            activePreparedChapter = prepared
-            activeChapterContentHash = contentHash
-            activeSpokenContentHash = prepared.spokenContentFingerprint
-            activeCleanupSignature = combinedConfigSignature(bookId, prefs.textCleanupConfig, prefs.pronunciationConfig, prefs.smartSegmentationConfig)
-            lastCleanupConfig = prefs.textCleanupConfig
-            lastPronunciationConfig = prefs.pronunciationConfig
-            lastSegmentationConfig = prefs.smartSegmentationConfig
-
             val maxParaIdx = (paragraphs.size - 1).coerceAtLeast(0)
             val progKey = chapterProgressKey(bookId, chapterIndex)
             val rawCached = chapterProgressCache[progKey]
@@ -1017,13 +1043,57 @@ class TtsPlaybackController(
                 else -> fallbackParagraph.coerceIn(0, maxParaIdx)
             }
 
-            val book = repository.getBookById(bookId)
-            if (myVersion != playbackLoadVersion.get()) return@onSuccess
-            val totalChapters = book?.totalChapters ?: _state.value.totalChapters
+            val currentBook = repository.getBookById(bookId)
+            if (!isCurrentChapterLoad(version)) return@onSuccess
+            if (currentBook == null) {
+                _state.update { it.copy(isBuffering = false) }
+                return@onSuccess
+            }
+            val totalChapters = currentBook.totalChapters
+
+            val realtimeOverride = preferRealtimeOverrideBookChapter == (bookId to chapterIndex)
+            val isMvEnabled = prefs.multiVoiceConfig.isEnabledForBook(bookId)
+            // Tier 0: Verified Persistent Offline Package (zero network calls!)
+            val offlinePkg = offlineAudioManager?.resolveReadyPackage(
+                bookId = bookId,
+                rawContent = chapter.content.orEmpty(),
+                spokenContentHash = prepared.spokenContentFingerprint.orEmpty(),
+                prefs = prefs,
+                isMultiVoice = isMvEnabled,
+                chapterTitle = chapter.title,
+                chapterIndex = chapterIndex
+            )
+            if (!isCurrentChapterLoad(version)) return@onSuccess
+
+            val resolvedAudio = if (offlinePkg == null && prefs.preferCloudChapterAudio && !realtimeOverride) {
+                repository.resolveChapterAudio(
+                    bookId = bookId,
+                    chapterIndex = chapterIndex,
+                    forceCheckRemote = chapter.hasCloudAudio || currentBook.audioChaptersCount > 0
+                )
+            } else {
+                null
+            }
+            if (!isCurrentChapterLoad(version)) return@onSuccess
+
+            resetChapterPlayback()
+            activeRawTitle = chapter.title
+            activePreparedChapter = prepared
+            activeChapterContentHash = contentHash
+            activeSpokenContentHash = prepared.spokenContentFingerprint
+            activeCleanupSignature = combinedConfigSignature(bookId, prefs.textCleanupConfig, prefs.pronunciationConfig, prefs.smartSegmentationConfig)
+            lastCleanupConfig = prefs.textCleanupConfig
+            lastPronunciationConfig = prefs.pronunciationConfig
+            lastSegmentationConfig = prefs.smartSegmentationConfig
 
             _state.update {
                 it.copy(
                     isActive = true,
+                    bookId = currentBook.id,
+                    bookTitle = currentBook.title,
+                    bookAuthor = currentBook.author,
+                    coverUrl = currentBook.coverUrl,
+                    coverColorSeed = currentBook.coverColorSeed,
                     chapterIndex = chapterIndex,
                     chapterTitle = chapter.title,
                     totalChapters = totalChapters,
@@ -1049,19 +1119,7 @@ class TtsPlaybackController(
                 )
             }
 
-            val realtimeOverride = preferRealtimeOverrideBookChapter == (bookId to chapterIndex)
-            val isMvEnabled = prefs.multiVoiceConfig.isEnabledForBook(bookId)
-            // Tier 0: Verified Persistent Offline Package (zero network calls!)
-            val offlinePkg = offlineAudioManager?.resolveReadyPackage(
-                bookId = bookId,
-                rawContent = chapter.content.orEmpty(),
-                spokenContentHash = prepared.spokenContentFingerprint.orEmpty(),
-                prefs = prefs,
-                isMultiVoice = isMvEnabled,
-                chapterTitle = chapter.title,
-                chapterIndex = chapterIndex
-            )
-            if (offlinePkg != null && myVersion == playbackLoadVersion.get()) {
+            if (offlinePkg != null) {
                 activeOfflineChapter = offlinePkg
                 val allCues = offlinePkg.allCues()
                 val totalDur = offlinePkg.manifest.chunks.sumOf { it.estimatedDurationMs.coerceAtLeast(100L) }
@@ -1108,27 +1166,13 @@ class TtsPlaybackController(
                     startChunkIdx,
                     offsetInChunkMs
                 ) == true
-                if (intercepted) return@onSuccess
+                if (intercepted || !isCurrentChapterLoad(version)) return@onSuccess
                 if (autoStart) {
                     ensurePlaybackServiceStarted()
-                    playOfflineChunk(offlinePkg, startChunkIdx, offsetInChunkMs, prefs.ttsSpeechRate, totalDur, myVersion)
+                    playOfflineChunk(offlinePkg, startChunkIdx, offsetInChunkMs, prefs.ttsSpeechRate, totalDur, version)
                 }
                 return@onSuccess
-            } else {
-                activeOfflineChapter = null
             }
-
-            // Tier 1: Cloud/AI Pre-rendered Chapter Audio with Zero-Drift Timeline
-            val resolvedAudio = if (prefs.preferCloudChapterAudio && !realtimeOverride) {
-                repository.resolveChapterAudio(
-                    bookId = bookId,
-                    chapterIndex = chapterIndex,
-                    forceCheckRemote = chapter.hasCloudAudio || (book?.audioChaptersCount ?: 0) > 0
-                )
-            } else {
-                null
-            }
-            if (myVersion != playbackLoadVersion.get()) return@onSuccess
 
             // Strictly reuse millisecond position ONLY when exact timeline identity matches
             // (in memory OR persisted in SQLite). Legacy null identity or cross-source/voice/tuning
@@ -1157,6 +1201,7 @@ class TtsPlaybackController(
                 0L
             }
             _state.update { it.copy(audioPositionMs = resumePosMs) }
+            if (!isCurrentChapterLoad(version)) return@onSuccess
 
             if (resolvedAudio != null && autoStart) {
                 consecutiveFullyFilteredChapters = 0
@@ -1208,6 +1253,7 @@ class TtsPlaybackController(
                 }
             }
         }.onFailure { err ->
+            if (err is CancellationException) throw err
             _state.update {
                 it.copy(
                     isPlaying = false,
@@ -1216,6 +1262,17 @@ class TtsPlaybackController(
                 )
             }
         }
+    }
+
+    private fun resetChapterPlayback() {
+        activeSegmentIndex = -1
+        activeMultiVoiceUtteranceIndex = -1
+        activeMultiVoiceChapter = null
+        currentTimeline = null
+        activeResolvedAudio = null
+        activeOfflineChapter = null
+        lastSavedParagraph = -1
+        lastSavedChapterSecond = -1L
     }
 
     private fun startChapterAudioPlayback(
@@ -1483,7 +1540,7 @@ class TtsPlaybackController(
         )
     }
 
-    private fun handleChapterAudioTick(posMs: Long, durMs: Long) {
+    internal fun handleChapterAudioTick(posMs: Long, durMs: Long) {
         val timeline = currentTimeline ?: return
         val seg = timeline.findSegmentAt(posMs)
         val s = _state.value
@@ -1526,7 +1583,7 @@ class TtsPlaybackController(
             lastSavedParagraph = newPara
             lastProgressSaveAt = now
             scope.launch {
-                repository.saveProgress(s.bookId, s.chapterIndex, newPara, posMs.toInt())
+                repository.saveProgress(s.bookId, s.chapterIndex, newPara, scrollOffset = 0)
             }
         }
     }
@@ -1545,6 +1602,10 @@ class TtsPlaybackController(
     }
 
     fun togglePlayPause() {
+        if (activeChapterLoadJob?.isActive == true) {
+            pause()
+            return
+        }
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank()) return
         if (s.isPlaying) {
@@ -1555,6 +1616,7 @@ class TtsPlaybackController(
     }
 
     fun resume() {
+        if (activeChapterLoadJob?.isActive == true) return
         val s = _state.value
         if (!s.isActive || s.isPlaying) return
         if (s.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && engineManager.isChapterAudioActive) {
@@ -1635,10 +1697,12 @@ class TtsPlaybackController(
 
     fun pause() {
         // Resuming an active audio file reuses its callbacks; invalidate only replaced sessions.
-        if (!(_state.value.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && engineManager.isChapterAudioActive)) {
+        if (activeChapterLoadJob?.isActive == true ||
+            !(_state.value.playbackMode == AudioPlaybackMode.CHAPTER_AUDIO && engineManager.isChapterAudioActive)
+        ) {
             playbackLoadVersion.incrementAndGet()
         }
-        activeChapterLoadJob?.cancel()
+        cancelChapterLoad()
         activeRuleReloadJob?.cancel()
         segmentPauseJob?.cancel()
         val s = _state.value
@@ -1654,7 +1718,7 @@ class TtsPlaybackController(
 
     fun stopAndDismiss() {
         playbackLoadVersion.incrementAndGet()
-        activeChapterLoadJob?.cancel()
+        cancelChapterLoad()
         activeRuleReloadJob?.cancel()
         segmentPauseJob?.cancel()
         activeSegmentIndex = -1
@@ -1681,6 +1745,7 @@ class TtsPlaybackController(
     }
 
     fun jumpToParagraph(index: Int) {
+        if (activeChapterLoadJob?.isActive == true) return
         val s = _state.value
         if (!s.isActive || s.paragraphs.isEmpty()) return
         playbackLoadVersion.incrementAndGet()
@@ -1742,6 +1807,7 @@ class TtsPlaybackController(
     }
 
     fun seekAudioPosition(positionMs: Long) {
+        if (activeChapterLoadJob?.isActive == true) return
         val s = _state.value
         if (!s.isActive || s.playbackMode != AudioPlaybackMode.CHAPTER_AUDIO) return
         val timeline = currentTimeline ?: return
@@ -1934,67 +2000,31 @@ class TtsPlaybackController(
     fun nextChapter(saveOutgoingProgress: Boolean = true) {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank()) return
-        if (saveOutgoingProgress) {
-            persistCurrentChapterAudioProgress()
-        }
         val next = s.chapterIndex + 1
         if (s.totalChapters > 0 && next >= s.totalChapters) {
             pause()
             _state.update { it.copy(errorMessage = "已是最后一章") }
             return
         }
-        onlineCircuitBreaker.onChapterBoundary()
-        scope.launch {
-            engineManager.stopCurrent()
-            _state.update { it.copy(isBuffering = true, errorMessage = null) }
-            loadAndPlayChapter(
-                bookId = s.bookId,
-                chapterIndex = next,
-                explicitStartParagraph = null,
-                fallbackParagraph = 0,
-                autoStart = true,
-                resumeSavedChapterProgress = true
-            )
-        }
+        selectChapter(s.bookId, next, saveOutgoingProgress)
     }
 
     fun previousChapter() {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank()) return
-        persistCurrentChapterAudioProgress()
-        val prev = (s.chapterIndex - 1).coerceAtLeast(0)
-        onlineCircuitBreaker.onChapterBoundary()
-        scope.launch {
-            engineManager.stopCurrent()
-            _state.update { it.copy(isBuffering = true, errorMessage = null) }
-            loadAndPlayChapter(
-                bookId = s.bookId,
-                chapterIndex = prev,
-                explicitStartParagraph = null,
-                fallbackParagraph = 0,
-                autoStart = true,
-                resumeSavedChapterProgress = true
-            )
-        }
+        selectChapter(s.bookId, (s.chapterIndex - 1).coerceAtLeast(0))
     }
 
     fun jumpToChapter(chapterIndex: Int) {
         val s = _state.value
         if (!s.isActive || s.bookId.isBlank()) return
-        persistCurrentChapterAudioProgress()
-        val safeIdx = chapterIndex.coerceAtLeast(0)
+        selectChapter(s.bookId, chapterIndex.coerceAtLeast(0))
+    }
+
+    private fun selectChapter(bookId: String, chapterIndex: Int, saveOutgoingProgress: Boolean = true) {
         onlineCircuitBreaker.onChapterBoundary()
-        scope.launch {
-            engineManager.stopCurrent()
-            _state.update { it.copy(isBuffering = true, errorMessage = null) }
-            loadAndPlayChapter(
-                bookId = s.bookId,
-                chapterIndex = safeIdx,
-                explicitStartParagraph = null,
-                fallbackParagraph = 0,
-                autoStart = true,
-                resumeSavedChapterProgress = true
-            )
+        launchChapterLoad(saveOutgoingProgress) { version ->
+            loadAndPlayChapter(version, bookId, chapterIndex)
         }
     }
 
@@ -2522,27 +2552,22 @@ class TtsPlaybackController(
 
     fun switchToSingleVoice() {
         val s = _state.value
-        if (s.bookId.isBlank()) return
-        playbackLoadVersion.incrementAndGet()
-        segmentPauseJob?.cancel()
-        activeMultiVoiceUtteranceIndex = -1
-        activeMultiVoiceChapter = null
-        scope.launch {
+        if (!s.isActive || s.bookId.isBlank()) return
+        launchChapterLoad { version ->
             val prefs = repository.preferences.preferencesFlow.first()
+            if (!isCurrentChapterLoad(version)) return@launchChapterLoad
             val curCfg = prefs.multiVoiceConfig
             repository.preferences.updateMultiVoiceConfig(curCfg.withBookEnabled(s.bookId, false))
-            _state.update {
-                it.copy(multiVoiceActive = false, activeSpeakerName = null)
-            }
-            if (s.isActive) {
-                loadAndPlayChapter(
-                    bookId = s.bookId,
-                    chapterIndex = s.chapterIndex,
-                    explicitStartParagraph = s.currentParagraphIndex,
-                    autoStart = s.isPlaying,
-                    resumeSavedChapterProgress = false
-                )
-            }
+            if (!isCurrentChapterLoad(version)) return@launchChapterLoad
+            _state.update { it.copy(multiVoiceActive = false, activeSpeakerName = null) }
+            loadAndPlayChapter(
+                version = version,
+                bookId = s.bookId,
+                requestedChapterIndex = s.chapterIndex,
+                explicitStartParagraph = s.currentParagraphIndex,
+                autoStart = s.isPlaying,
+                resumeSavedChapterProgress = false
+            )
         }
     }
 
@@ -2637,7 +2662,9 @@ class TtsPlaybackController(
         val requestVersion = playbackLoadVersion.get()
 
         scope.launch {
-            repository.saveProgress(s.bookId, s.chapterIndex, idx, 0)
+            if (requestVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@launch
+            repository.saveProgress(s.bookId, s.chapterIndex, idx, scrollOffset = 0)
+            if (requestVersion != playbackLoadVersion.get() || !_state.value.isPlaying) return@launch
             val key = chapterProgressKey(s.bookId, s.chapterIndex)
             val keepPosMs = chapterProgressCache[key]
                 ?.takeIf {
