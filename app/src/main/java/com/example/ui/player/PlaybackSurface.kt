@@ -79,13 +79,16 @@ internal fun PlaybackSurface(
         val travel = (maxH - dockPx - safeDockPx).coerceAtLeast(1f)
         motion.dragBy(-delta / travel)
     }
-    val handle = Modifier.draggable(
-        state = drag,
-        orientation = Orientation.Vertical,
-        onDragStarted = { motion.stop() },
-        startDragImmediately = motion.position != motion.destination,
-        onDragStopped = { velocity -> motion.settle(playbackAnchor(motion.position, -velocity), reduced) }
-    )
+    val inFlight = position != motion.destination
+    val handle = remember(drag, motion, reduced, inFlight) {
+        Modifier.draggable(
+            state = drag,
+            orientation = Orientation.Vertical,
+            onDragStarted = { motion.stop() },
+            startDragImmediately = inFlight,
+            onDragStopped = { velocity -> motion.settle(playbackAnchor(motion.position, -velocity), reduced) }
+        )
+    }
 
     Box(
         Modifier

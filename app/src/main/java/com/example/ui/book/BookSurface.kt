@@ -134,8 +134,12 @@ internal class BookSurfaceState(val motion: SurfaceMotion, val readerTurn: Surfa
         private set
 
     val reading: Boolean get() = readerTurn.destination == FullPose
-    val readerInteractive: Boolean get() = reading && readerTurn.position >= .999f
-    val visible: Boolean get() = request != null && (motion.position > 0f || motion.destination > 0f)
+    val readerInteractive: Boolean by derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+        reading && readerTurn.position >= .999f
+    }
+    val visible: Boolean by derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+        request != null && (motion.position > 0f || motion.destination > 0f)
+    }
 
     fun open(
         book: BookEntity,
